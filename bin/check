@@ -43,6 +43,12 @@ if [[ " ${crates[*]} " == *" cloudmail-gtk "* ]]; then
   CLOUDMAIL_QA_SHOTS=target/qa crates/cloudmail-gtk/dev/qa.sh target/debug/cloudmail-gtk crates/cloudmail-gtk/dev/qa/*.jsonl
 fi
 
+# The binaries built above link nothing an older Omarchy ring lacks; the PKGBUILD holds the package's own to the same.
+step "links (packaging/check-links.sh)"
+binaries=(target/debug/cloudmail)
+[[ " ${crates[*]} " != *" cloudmail-gtk "* ]] || binaries+=(target/debug/cloudmail-gtk)
+bash packaging/check-links.sh "${binaries[@]}"
+
 step "worker"
 # The cf CLI that typecheck runs needs Node.js: without a node on PATH, bun runs it itself, and it refuses to load
 # cloudflare.config.ts under Bun.
@@ -52,6 +58,7 @@ command -v node >/dev/null || { echo "error: node (Node.js 22.18 or later) is ne
 step "packaging"
 bash packaging/repo/test.sh
 python3 packaging/repo/test_arch.py
+bash packaging/test-check-links.sh
 bash -n bin/build-package bin/release bin/release-on-tag bin/verify-release install.sh .githooks/pre-push
 
 printf '\nAll checks passed.\n'

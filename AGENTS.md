@@ -18,7 +18,7 @@ CONTRIBUTING.md.
 | `worker/` | the Worker (TypeScript, `cf` CLI): `src/api.ts` (bearer-token JSON API under `/api/*`, plus `/health`), `src/ingest.ts` (incoming email), `src/store.ts`, `src/mailboxes.ts`, `src/users.ts` (tokens, invites; the `API_TOKEN` secret is the admin, user `owner`). D1 schema in `migrations/`; tests in `test/` (bun) |
 | `skills/cloudmail/SKILL.md` | the agent skill; compiled into the CLI (`include_str!` in `docs.rs`) and printed by `cloudmail skill`; `skill install|remove` and the startup refresh live in `src/agent_skill.rs`, shared verbatim with our other product CLIs |
 | `bin/` | `check` (every check), release and package scripts |
-| `packaging/` | Arch repo and AUR packaging, with their tests |
+| `packaging/` | Arch repo and AUR packaging, with their tests. `check-links.sh` lists the shared libraries a binary may link and the newest glibc it may need, so that a package built on the newest ring loads on the older ones: the PKGBUILD's `package()` runs it over all it ships, `bin/check` over its own builds |
 
 ## Commands
 
