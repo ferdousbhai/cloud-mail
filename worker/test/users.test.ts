@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { beforeEach, expect, test } from "bun:test";
+import { beforeEach, expect, setSystemTime, test } from "bun:test";
 import { handleApi } from "../src/api";
 import { handleEmail } from "../src/ingest";
 import { d1, migrate, r2, request } from "./support";
@@ -137,6 +137,21 @@ test("you add your own machines: each gets its own token, and one can be signed 
   expect((await api(OWNER_TOKEN, "DELETE", "/api/users/sara")).status).toBe(200);
   expect((await api(sara, "GET", "/api/me")).status).toBe(401);
   expect((await api(saras, "GET", "/api/me")).status).toBe(401);
+});
+
+test("machines that signed in within one millisecond are still listed in the order they did", async () => {
+  // The clock stands still, as it does when two sign in at once: only the order they were kept in tells them apart.
+  setSystemTime(new Date());
+  try {
+    const names = ["laptop", "desk", "tower", "phone", "tablet"];
+    for (const machine of names) {
+      const code = (await api<{ invite: { code: string } }>(OWNER_TOKEN, "POST", "/api/machines")).body.invite.code;
+      expect((await api("", "POST", "/api/connect", { code, machine })).status).toBe(200);
+    }
+    expect((await api<Machines>(OWNER_TOKEN, "GET", "/api/machines")).body.machines.map((k) => k.name)).toEqual(names);
+  } finally {
+    setSystemTime();
+  }
 });
 
 test("a token from before machines had their own keeps working", async () => {

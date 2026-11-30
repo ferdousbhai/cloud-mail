@@ -102,9 +102,12 @@ function machineName(name: string): string {
   return name.replace(/[^\x20-\x7e]/g, "").trim().slice(0, 64);
 }
 
-/** The machines signed in as this user, oldest first. The API_TOKEN secret isn't one of them. */
+/**
+ * The machines signed in as this user, oldest first. The API_TOKEN secret isn't one of them. Two that signed in
+ * within one millisecond come in the order they were kept (rowid): their ids are random, and say nothing of it.
+ */
 export async function listMachines(env: Env, caller: Caller) {
-  const rows = await env.DB.prepare("SELECT id, name, created_at FROM tokens WHERE user_id = ? ORDER BY created_at, id")
+  const rows = await env.DB.prepare("SELECT id, name, created_at FROM tokens WHERE user_id = ? ORDER BY created_at, rowid")
     .bind(caller.id)
     .all<{ id: string; name: string; created_at: number }>();
   return rows.results.map((k) => ({ ...k, current: k.id === caller.machine }));
