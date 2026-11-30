@@ -24,6 +24,7 @@ CONTRIBUTING.md.
 
 ```sh
 bin/check                                   # everything below, plus the app's QA and packaging tests
+bin/check --changed                         # only what the change can affect; .githooks/pre-push runs it so, against what the remote has
 cargo fmt --all -- --check
 cargo clippy --locked -p cloudmail-api -p cloudmail --all-targets -- -D warnings   # add -p cloudmail-gtk with gtk4 + webkitgtk-6.0
 cargo test --locked -p cloudmail-api -p cloudmail
@@ -34,6 +35,21 @@ cd worker && bun install --frozen-lockfile && bun test && bun run typecheck
 push too (`.github/workflows/check.yml`, in an Arch container). A missing GTK 4 or WebKitGTK 6.0 fails `bin/check`
 rather than skipping the app; `CLOUDMAIL_CHECK_NO_GTK=1` leaves the app out on purpose. GitHub also builds release
 packages and CLI archives.
+
+`bin/check --changed [BASE]` runs only the groups of checks (`rust`: clippy and the tests; `qa`: the app's QA;
+`worker`: the worker's tests and types) that the files differing between BASE and the working tree can affect, and
+says first which and why (`--list`: says it and runs nothing; BASE defaults to where HEAD left origin's main). The
+rules are the table in `bin/check-changed.rules`, one line a path pattern, with the links folders do not show
+(README.md's table of desktop keys is held to the shortcuts by `src/ui/shortcuts.rs`; SKILL.md is compiled into the
+CLI; the app's QA signs in to `crates/cloudmail/tests/fake-gws`): a new such link is a new line there and an example
+in `bin/check-changed.cases`. A path no rule covers, a base this clone lacks, and anything the build or the check is
+made of (Cargo.toml, the lockfiles, bin/check, the workflows, the copies shared with the other apps) run everything,
+as `CHECK_ALL=1` does; `bin/test-check-changed`, which bin/check always runs, holds it to that. `bin/check-changed`
+and `bin/test-check-changed` are the same file in each Cloud app. The hook checks a push so, and CI a push to main,
+against the commit main was at when that commit's own run passed. Everything still runs for a version tag, a pull
+request, by hand (Actions, "Run workflow") and on main every night; a group that was skipped is named in the last
+line and in the run's summary, and has not passed. `bin/release` waits for the tag's own Check run, which is always
+the full check, and refuses without it.
 
 Changes land on `main` directly: once `bin/check` passes, rebase onto `main` and push the commits there as a
 fast-forward. Don't open a pull request for the maintainer's own work; those are for outside contributors.

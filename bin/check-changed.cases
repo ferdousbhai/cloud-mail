@@ -1,0 +1,118 @@
+# Examples for bin/check-changed.rules, which bin/test-check-changed holds it to: changed paths, `=>`, and what
+# runs for them: groups, `nothing`, or `everything`. Every line of the rules needs a path here that it matches.
+
+# Three crates, built as one and driven by the app's QA.
+crates/cloudmail-api/src/unified.rs                     => rust qa
+crates/cloudmail-api/Cargo.toml                         => rust qa
+crates/cloudmail/src/mail.rs                            => rust qa
+crates/cloudmail/Cargo.toml                             => rust qa
+crates/cloudmail/tests/cli.rs                           => rust qa
+crates/cloudmail/tests/support/mod.rs                   => rust qa
+crates/cloudmail/tests/fake-hey                         => rust qa
+crates/cloudmail-gtk/Cargo.toml                         => rust qa
+crates/cloudmail-gtk/src/ui/compose.rs                  => rust qa
+crates/cloudmail-gtk/src/style.css                      => rust qa
+crates/cloudmail-gtk/src/i18n/en.json                   => rust qa
+crates/cloudmail-gtk/data/cloudmail.desktop             => rust qa
+crates/cloudmail-gtk/data/cloudmail-gtk                 => rust qa
+# The Google the app's QA signs in to is the command line's tests' own.
+crates/cloudmail/tests/fake-gws                         => rust qa
+
+# The app's QA's own.
+crates/cloudmail-gtk/dev/qa.sh                          => qa
+crates/cloudmail-gtk/dev/qa/mail.jsonl                  => qa
+crates/cloudmail-gtk/dev/qa/da.json                     => qa
+crates/cloudmail-gtk/dev/qa/gmail-choose.google         => qa
+crates/cloudmail-gtk/dev/qa/drafts.state-after          => qa
+crates/cloudmail-gtk/dev/qa/drafts.state/cloudmail/drafts/001795000000-000000000-1-0.json => qa
+crates/cloudmail-gtk/dev/fake-worker                    => qa
+crates/cloudmail-gtk/dev/qa/mail.jsonl crates/cloudmail-gtk/dev/qa/people.jsonl => qa
+
+# Read by a crate from outside its folder.
+README.md                                               => rust
+skills/cloudmail/SKILL.md                               => rust
+packaging/check-links.sh                                => rust qa
+
+# The worker.
+worker/src/api.ts                                       => worker
+worker/test/users.test.ts                               => worker
+worker/test/support.ts                                  => worker
+worker/migrations/0007_machines.sql                     => worker
+worker/package.json                                     => worker
+worker/tsconfig.json                                    => worker
+worker/cloudflare.config.ts                             => worker
+worker/vite.config.ts                                   => worker
+worker/.gitignore                                       => worker
+worker/src/api.ts worker/test/auth.test.ts docs/API.md  => worker
+
+# What the build and the check are made of, and the copies shared with the other apps.
+Cargo.toml                                              => everything
+Cargo.lock                                              => everything
+rustfmt.toml                                            => everything
+worker/bun.lock                                         => everything
+crates/cloudmail/src/agent_skill.rs                     => everything
+crates/cloudmail-gtk/src/recall_client.rs               => everything
+bin/check                                               => everything
+bin/check-changed                                       => everything
+bin/check-changed.rules                                 => everything
+bin/check-changed.cases                                 => everything
+bin/test-check-changed                                  => everything
+.githooks/pre-push                                      => everything
+.github/workflows/check.yml                             => everything
+.github/workflows/packages.yml                          => everything
+.github/workflows/release-binaries.yml                  => everything
+.github/workflows/verify-release.yml                    => everything
+
+# What always runs covers these, or nothing does.
+AGENTS.md                                               => nothing
+CLAUDE.md                                               => nothing
+CONTRIBUTING.md                                         => nothing
+SHARED_SUPPORT.md                                       => nothing
+THIRD_PARTY_NOTICES.md                                  => nothing
+LICENSE                                                 => nothing
+docs/API.md                                             => nothing
+docs/images/cloudmail-inbox.webp                        => nothing
+.agents/skills/faster-ci/SKILL.md                       => nothing
+.agents/skills/faster-ci/scripts/ci-times               => nothing
+.claude/skills/faster-ci                                => nothing
+.agents/skills/faster-ci/SKILL.md .claude/skills/faster-ci README.md => rust
+.gitignore                                              => nothing
+.git-blame-ignore-revs                                  => nothing
+.github/FUNDING.yml                                     => nothing
+crates/cloudmail-gtk/dev/preview.sh                     => nothing
+shared-support.json                                     => nothing
+bin/check-shared-support                                => nothing
+bin/build-package                                       => nothing
+bin/release                                             => nothing
+bin/release-on-tag                                      => nothing
+bin/verify-release                                      => nothing
+install.sh                                              => nothing
+packaging/repo/install.sh                               => nothing
+packaging/repo/test_arch.py                             => nothing
+packaging/repo/add_signed_repo.sha256                   => nothing
+packaging/aur/cloudmail/PKGBUILD                        => nothing
+packaging/aur/cloudmail/.SRCINFO                        => nothing
+packaging/test-check-links.sh                           => nothing
+
+# Together: every rule a path matches counts, and one path that means everything decides.
+AGENTS.md README.md                                     => rust
+README.md crates/cloudmail-gtk/dev/qa/mail.jsonl        => rust qa
+AGENTS.md crates/cloudmail-gtk/dev/qa/mail.jsonl docs/API.md => qa
+crates/cloudmail/src/setup.rs worker/src/api.ts         => rust qa worker
+skills/cloudmail/SKILL.md worker/src/users.ts           => rust worker
+crates/cloudmail-gtk/dev/qa.sh worker/src/store.ts      => qa worker
+AGENTS.md Cargo.lock                                    => everything
+worker/src/api.ts .github/workflows/check.yml           => everything
+worker/package.json worker/bun.lock                     => everything
+
+# A path no rule covers is everything, alone or among others, and so is a file beside one that has a rule.
+web/index.html                                          => everything
+AGENTS.md scripts/new.sh                                => everything
+crates/cloudmail-web/src/lib.rs                         => everything
+crates/cloudmail-gtk/build.rs                           => everything
+crates/cloudmail-gtk/dev/new-tool.sh                    => everything
+packaging/aur/cloudmail/cloudmail.install               => everything
+packaging/new.sh                                        => everything
+bin/new-script                                          => everything
+README.md.orig                                          => everything
+Makefile                                                => everything

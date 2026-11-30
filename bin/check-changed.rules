@@ -1,0 +1,79 @@
+# What `bin/check --changed` runs for a changed path: this repository's rules, read by bin/check-changed (whose
+# header has the form). Every rule a path matches counts; a path no rule matches runs everything, so a new folder is
+# checked in full until it has a line here. bin/check-changed.cases has an example for each line, and
+# bin/test-check-changed fails a line that has none.
+#
+# What bin/check runs whatever changed is not here: the shared support, rustfmt, the packaging's tests (the
+# installers, the release scripts, the old command's launcher, check-links.sh's own), the scripts' syntax and the test
+# of these rules, a few seconds together.
+#
+#   rust    clippy and cargo test over the three crates, and the libraries the built cloudmail links
+#   qa      the app built with feature `qa` and driven through dev/qa, and the libraries that build links
+#   worker  the worker's tests (bun) and its types (cf, tsc)
+
+groups: rust qa worker
+
+# Three crates built as one: Cargo is given all of them at once so that the library is compiled a single time, and
+# the QA's build is of all three too. A new crate has no line here, and runs everything until it has.
+crates/cloudmail-api/*                    rust qa
+crates/cloudmail/*                        rust qa  # tests/fake-gws is also the Google the app's QA signs in to
+crates/cloudmail-gtk/Cargo.toml           rust qa
+crates/cloudmail-gtk/src/*                rust qa
+crates/cloudmail-gtk/data/*               rust qa  # no crate reads them (the package installs them); with the crate, to be safe
+
+# The app's QA's own: its scripts with their state directories and Google sign-ins, and the stand-in worker. The
+# stand-in Danish (dev/qa/da.json) is compiled into the app under feature `qa` alone, which only the QA's build has.
+crates/cloudmail-gtk/dev/qa.sh            qa
+crates/cloudmail-gtk/dev/qa/*             qa
+crates/cloudmail-gtk/dev/fake-worker      qa
+
+# Read by a crate from outside its folder.
+README.md                                 rust     # cloudmail-gtk's src/ui/shortcuts.rs holds its table of desktop keys to the shortcuts
+skills/*                                  rust     # cloudmail's src/docs.rs compiles SKILL.md into the command
+packaging/check-links.sh                  rust qa  # run over the binaries those two build
+
+# The worker: its source, tests, migrations (test/support.ts applies them) and what cf and tsc are configured by.
+# No check here runs the crates against it: their tests answer with stand-ins written by hand.
+worker/*                                  worker
+
+# What the build and the check themselves are made of, and the copies shared with the other apps.
+Cargo.toml                                everything
+Cargo.lock                                everything
+rustfmt.toml                              everything
+worker/bun.lock                           everything
+crates/cloudmail/src/agent_skill.rs       everything
+crates/cloudmail-gtk/src/recall_client.rs everything
+bin/check                                 everything
+bin/check-changed*                        everything
+bin/test-check-changed                    everything
+.githooks/*                               everything
+.github/workflows/*                       everything
+
+# Checked by what always runs, or by nothing bin/check has: prose, pictures, dev/preview.sh, the installers, the
+# PKGBUILD and the release scripts (packaging/repo's tests and bash -n), the shared support's record
+# (bin/check-shared-support), and agent skills kept for working here (.agents/skills, with Claude Code's links to
+# them in .claude/skills), which nothing builds, ships or tests: the skill the command installs is skills/, above.
+AGENTS.md                                 nothing
+CLAUDE.md                                 nothing
+CONTRIBUTING.md                           nothing
+SHARED_SUPPORT.md                         nothing
+THIRD_PARTY_NOTICES.md                    nothing
+LICENSE                                   nothing
+docs/*                                    nothing
+.agents/*                                 nothing
+.claude/*                                 nothing
+.gitignore                                nothing
+.git-blame-ignore-revs                    nothing
+.github/FUNDING.yml                       nothing
+crates/cloudmail-gtk/dev/preview.sh       nothing
+shared-support.json                       nothing
+bin/check-shared-support                  nothing
+bin/build-package                         nothing
+bin/release                               nothing
+bin/release-on-tag                        nothing
+bin/verify-release                        nothing
+install.sh                                nothing
+packaging/repo/*                          nothing
+packaging/aur/cloudmail/PKGBUILD          nothing
+packaging/aur/cloudmail/.SRCINFO          nothing
+packaging/test-check-links.sh             nothing

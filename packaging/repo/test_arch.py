@@ -153,9 +153,19 @@ case "$1 $2" in
   'api '*/artifacts) [[ "$*" == *cloudmail-aarch64* ]] && echo 2 || echo 1 ;;
   'api '*) echo "$COMMIT" ;;
   'auth token') echo token ;;
-  'run list') echo 123 ;;
-  'run watch') [[ $FAILURE != ci ]] ;;
-  'run view') printf '%s\\tpush\\tsuccess\\tNative packages\\n' "$COMMIT" ;;
+  'run list')
+    # The tag's own run of Check, which is always everything, and the packages' run.
+    if [[ "$*" == *'--workflow check.yml'* ]]; then
+      [[ "$*" == *'--branch v0.4.2'* && $FAILURE != unchecked ]] && echo 456
+    else echo 123; fi ;;
+  'run watch')
+    if [[ $3 == 456 ]]; then [[ $FAILURE != check ]]; else [[ $FAILURE != ci ]]; fi ;;
+  'run view')
+    if [[ $3 == 456 ]]; then
+      branch=v0.4.2
+      [[ $FAILURE != branch ]] || branch=main
+      printf '%s\\t%s\\tpush\\tsuccess\\tCheck\\n' "$COMMIT" "$branch"
+    else printf '%s\\tpush\\tsuccess\\tNative packages\\n' "$COMMIT"; fi ;;
   'release upload') for f in "${@:5}"; do
       sum=$(sha256sum "$f" | cut -d' ' -f1)
       [[ $FAILURE != mixed || $f != ./cloudmail.db ]] || sum=0000
@@ -183,6 +193,7 @@ rm -r "$dest/meta"
 (cd "$dest" && python3 -c 'import sys, zipfile; z = zipfile.ZipFile(sys.argv[1], "w"); [z.write(f) for f in sys.argv[2:]]' "$zip" *)
 ''')
             executable(binary / 'bsdtar', 'exec tar "$@"\n')
+            executable(binary / 'sleep', 'exit 0\n')
             executable(binary / 'gpg', '''
 echo "gpg $*" >> "$CALL_LOG"
 if [[ "$*" == *--detach-sign* ]]; then
@@ -221,8 +232,11 @@ done
                 else:
                     self.assertNotIn('gh release upload', calls)
                 self.assertNotIn('gh release edit', calls)
-                if failure in ('source', 'architecture', 'ci'):
+                if failure in ('source', 'architecture', 'ci', 'unchecked', 'check', 'branch'):
                     self.assertNotIn('--detach-sign', calls)
+                if failure in ('unchecked', 'check', 'branch'):
+                    # Refused before the packages are so much as looked for.
+                    self.assertNotIn('--workflow packages.yml', calls)
             else:
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 assets = next(root.glob('target/release-repo-*/assets'))
@@ -237,6 +251,10 @@ done
     def test_wrong_source(self): self.run_release('source')
     def test_wrong_architecture(self): self.run_release('architecture')
     def test_ci_failure(self): self.run_release('ci')
+    # A release needs the tag's own run of Check, which is always everything, to have passed.
+    def test_no_full_check(self): self.run_release('unchecked')
+    def test_full_check_failure(self): self.run_release('check')
+    def test_a_branch_check_is_not_the_tags(self): self.run_release('branch')
     def test_signing_failure(self): self.run_release('signing')
     def test_mixed_upload_is_not_published(self): self.run_release('mixed')
     def test_one_release_at_a_time(self): self.run_release('locked')

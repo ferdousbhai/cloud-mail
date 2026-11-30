@@ -25,6 +25,22 @@ gpg --batch --list-secret-keys "$fingerprint" >/dev/null 2>&1 \
   || { echo "The package-signing key $fingerprint is not in this keyring." >&2; exit 1; }
 gh release view "$tag" --repo "$gh_repo" >/dev/null \
   || { echo "No GitHub release for $tag; draft one first (bin/release-on-tag does)." >&2; exit 1; }
+# A push to main may have been checked only by what it changed (bin/check --changed); the tag's own run of Check is
+# always everything, so that is the run a release needs, on the release's commit.
+step "Waiting for the full check of $tag"
+check=""
+for _ in {1..24}; do
+  check=$(gh run list --repo "$gh_repo" --workflow check.yml --commit "$source_commit" --branch "$tag" --event push \
+    --json databaseId --jq '.[0].databaseId // empty')
+  [[ -z $check ]] || break
+  sleep 5
+done
+[[ $check =~ ^[0-9]+$ ]] || { echo "No Check run found for the tag $tag." >&2; exit 1; }
+gh run watch "$check" --repo "$gh_repo" --exit-status
+check_info=$(gh run view "$check" --repo "$gh_repo" --json headSha,headBranch,event,conclusion,workflowName \
+  --jq '[.headSha,.headBranch,.event,.conclusion,.workflowName] | @tsv')
+[[ $check_info == "$source_commit"$'\t'"$tag"$'\tpush\tsuccess\tCheck' ]] \
+  || { echo "The full check must be a successful Check run for the tag $tag on the exact release commit." >&2; exit 1; }
 step "Waiting for native package CI for $tag"
 run=${2:-}
 if [[ -z $run ]]; then

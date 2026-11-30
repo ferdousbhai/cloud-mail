@@ -1,17 +1,58 @@
 #!/bin/bash
-# Every check a change must pass. .githooks/pre-push runs it on this machine before a push (set NO_CHECK=1 to push
-# without it), and GitHub runs it on every push (.github/workflows/check.yml).
+# Every check a change must pass. .githooks/pre-push runs it on this machine before a push, with --changed (set
+# NO_CHECK=1 to push without it), and GitHub runs it on every push (.github/workflows/check.yml).
 #
 #   bin/check                        # Rust (format, clippy, tests), the app's QA, the worker (tests, types), packaging
+#   bin/check --changed [BASE]       # only the groups of checks the change can affect
 #   CLOUDMAIL_CHECK_NO_GTK=1 bin/check   # the same without the desktop app, on a machine without GTK 4 and WebKitGTK
+#
+# `bin/check --changed [BASE]` runs only the groups of checks that the files differing between BASE and the working
+# tree can affect, by the table in bin/check-changed.rules, and first says which and why; `--list` says it and runs
+# nothing. BASE defaults to where HEAD left the remote's default branch. In any doubt it runs everything, as
+# CHECK_ALL=1 makes it. The hook and a push to main in CI run it so; a tag's run, the nightly one and a release are
+# checked in full.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
 
+step() { printf '\n==> %s\n' "$*"; }
+
+usage() { echo "usage: bin/check [--changed [--list] [BASE]]" >&2; exit 2; }
+changed=0 list=0 base=""
+for argument in "$@"; do
+  case $argument in
+    --changed) changed=1 ;;
+    --list) list=1 ;;
+    -*) usage ;;
+    *) [[ -z $base ]] || usage; base=$argument ;;
+  esac
+done
+((changed)) || [[ $list == 0 && -z $base ]] || usage
+
+# Whether a group of checks runs: all do, unless --changed found that the change cannot affect one. A selector that
+# cannot be read, or fails, leaves all of them running.
+CHANGED_RUN=everything CHANGED_GROUPS=()
+selected() { [[ $CHANGED_RUN == everything || " $CHANGED_RUN " == *" $1 "* || " ${CHANGED_GROUPS[*]} " != *" $1 "* ]]; }
+if ((changed)); then
+  step "what this change affects (bin/check-changed.rules)"
+  # shellcheck source=bin/check-changed
+  if source bin/check-changed 2>/dev/null; then
+    changed_select bin/check-changed.rules "$base" || { CHANGED_RUN=everything; echo "everything: the selector failed"; }
+  else
+    CHANGED_RUN=everything
+    echo "everything: bin/check-changed cannot be read"
+  fi
+  # What the checks below go by, said from it, so that the decision above cannot say one thing and the run do another.
+  echo "selected: $CHANGED_RUN"
+  ((list == 0)) || exit 0
+fi
+
 # Validate vendored support before the more expensive product checks.
+step "shared support"
 python3 bin/check-shared-support
 
-step() { printf '\n==> %s\n' "$*"; }
+step "what --changed runs (bin/test-check-changed)"
+bin/test-check-changed
 
 # The desktop app needs GTK 4 and WebKitGTK 6.0 to build. Without them the check fails rather than pass having never
 # built the app: a green run must mean every crate was checked. Leaving the app out is a choice made out loud, with
@@ -28,37 +69,64 @@ fi
 
 step "rustfmt (fix with: cargo fmt --all)"
 cargo fmt --all -- --check
-step "clippy"
-cargo clippy --locked "${crates[@]}" --all-targets -- -D warnings
-step "cargo test"
-cargo test --locked "${crates[@]}"
+skipped=()
+if selected rust; then
+  step "clippy"
+  cargo clippy --locked "${crates[@]}" --all-targets -- -D warnings
+  step "cargo test"
+  cargo test --locked "${crates[@]}"
+else
+  skipped+=(rust)
+fi
 
 # The app's flows on stand-in mail, driven by omui's scripted QA on a hidden broadway display (dev/qa.sh); its shots
 # of the main window land in target/qa/.
+qa=0
 if [[ " ${crates[*]} " == *" cloudmail-gtk "* ]]; then
-  step "app QA (crates/cloudmail-gtk/dev/qa)"
-  # Built with the same crates as the tests, or Cargo, choosing features for the app alone, builds the library and
-  # half its dependencies a second time.
-  cargo build --locked "${crates[@]}" --features cloudmail-gtk/qa
-  CLOUDMAIL_QA_SHOTS=target/qa crates/cloudmail-gtk/dev/qa.sh target/debug/cloudmail-gtk crates/cloudmail-gtk/dev/qa/*.jsonl
+  if selected qa; then
+    qa=1
+    step "app QA (crates/cloudmail-gtk/dev/qa)"
+    # Built with the same crates as the tests, or Cargo, choosing features for the app alone, builds the library and
+    # half its dependencies a second time.
+    cargo build --locked "${crates[@]}" --features cloudmail-gtk/qa
+    CLOUDMAIL_QA_SHOTS=target/qa crates/cloudmail-gtk/dev/qa.sh target/debug/cloudmail-gtk crates/cloudmail-gtk/dev/qa/*.jsonl
+  else
+    skipped+=(qa)
+  fi
 fi
 
 # The binaries built above link nothing an older Omarchy ring lacks; the PKGBUILD holds the package's own to the same.
-step "links (packaging/check-links.sh)"
-binaries=(target/debug/cloudmail)
-[[ " ${crates[*]} " != *" cloudmail-gtk "* ]] || binaries+=(target/debug/cloudmail-gtk)
-bash packaging/check-links.sh "${binaries[@]}"
+# Either group builds cloudmail and the QA alone the app, so with neither there is nothing new to look at.
+if selected rust || ((qa)); then
+  step "links (packaging/check-links.sh)"
+  binaries=(target/debug/cloudmail)
+  ((qa == 0)) || binaries+=(target/debug/cloudmail-gtk)
+  bash packaging/check-links.sh "${binaries[@]}"
+fi
 
-step "worker"
-# The cf CLI that typecheck runs needs Node.js: without a node on PATH, bun runs it itself, and it refuses to load
-# cloudflare.config.ts under Bun.
-command -v node >/dev/null || { echo "error: node (Node.js 22.18 or later) is needed for the worker's typecheck" >&2; exit 1; }
-(cd worker && { [[ -d node_modules ]] || bun install --frozen-lockfile; } && bun test && bun run typecheck)
+if selected worker; then
+  step "worker"
+  # The cf CLI that typecheck runs needs Node.js: without a node on PATH, bun runs it itself, and it refuses to load
+  # cloudflare.config.ts under Bun.
+  command -v node >/dev/null || { echo "error: node (Node.js 22.18 or later) is needed for the worker's typecheck" >&2; exit 1; }
+  (cd worker && { [[ -d node_modules ]] || bun install --frozen-lockfile; } && bun test && bun run typecheck)
+else
+  skipped+=(worker)
+fi
 
 step "packaging"
 bash packaging/repo/test.sh
 python3 packaging/repo/test_arch.py
 bash packaging/test-check-links.sh
-bash -n bin/build-package bin/release bin/release-on-tag bin/verify-release install.sh .githooks/pre-push
+# bash -n reads one script (the rest would be its arguments), so one at a time.
+for script in bin/build-package bin/release bin/release-on-tag bin/verify-release install.sh .githooks/pre-push \
+  bin/check-changed bin/test-check-changed; do
+  bash -n "$script"
+done
 
-printf '\nAll checks passed.\n'
+if ((${#skipped[@]})); then
+  # Not the full run's line: what was skipped has not passed.
+  printf '\nThe checks this change affects passed. Not run: %s (bin/check runs everything).\n' "${skipped[*]}"
+else
+  printf '\nAll checks passed.\n'
+fi

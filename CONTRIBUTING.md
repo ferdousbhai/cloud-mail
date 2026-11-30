@@ -22,6 +22,11 @@ Arch Linux container with GTK 4 and WebKitGTK 6.0. Without those two `bin/check`
 app; `CLOUDMAIL_CHECK_NO_GTK=1 bin/check` checks the rest on a machine that cannot build it. GitHub also
 builds releases: the packages on a version tag, and the CLI archives once a release is published.
 
+The hook, and GitHub for a push to `main`, run it as `bin/check --changed`: only the groups of checks the push can
+affect, by the table in `bin/check-changed.rules`, named first with those it skips. Anything it cannot place runs
+everything, and `CHECK_ALL=1` asks for that. Everything still runs for a version tag, a pull request, and on `main`
+every night.
+
 ## The worker
 
 The worker deploys with Cloudflare's `cf` CLI from `worker/cloudflare.config.ts`, which reads the
@@ -91,7 +96,7 @@ git tag -a v0.3.2 -F notes.md --cleanup=verbatim && git push origin main v0.3.2
 Pushing the tag is the release: the pre-push hook starts `bin/release-on-tag` in the background.
 It drafts the GitHub release from the tag's message, then runs `bin/release`. The native
 package workflow, which runs only for version tags, builds and tests unsigned x86_64 and aarch64 packages. The release command
-waits for that exact commit's successful CI run, verifies each artifact's source commit and
+waits for the tag's own Check run, which is always the full check, and for that exact commit's successful package run, verifies each artifact's source commit and
 package metadata, and signs the packages and both repository databases locally. The private
 signing key never goes to GitHub. `[cloudmail]` serves x86_64; `[cloudmail-aarch64]` serves ARM,
 and the installer chooses the native repository automatically.
