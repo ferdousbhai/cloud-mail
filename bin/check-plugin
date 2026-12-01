@@ -61,6 +61,10 @@ fi
 [ "$(grep -c 'Timer {' "$plugin/Widget.qml")" = 1 ] && ! grep -q 'Timer {' "$plugin/Card.qml" \
   || { echo "check-plugin: the widget has one timer, and the card none" >&2; exit 1; }
 grep -q 'every fifteen minutes' "$root/README.md" || { echo "check-plugin: the README does not state the timer's period" >&2; exit 1; }
+# The picture the plugin marketplace shows (tests/plugin/preview.sh draws it): a file of its own at the root, which
+# the README shows too.
+[ -f "$root/preview.png" ] && [ ! -L "$root/preview.png" ] && grep -q '<img src="preview.png"' "$root/README.md" \
+  || { echo "check-plugin: preview.png is missing, is a link, or is not in the README" >&2; exit 1; }
 # Omarchy's own check of the manifest, where there is an Omarchy. It takes the folder a plugin is installed as:
 # the repository, without what a plugin must not hold (the checkout's own links and build output).
 if command -v omarchy-plugin-validate >/dev/null; then

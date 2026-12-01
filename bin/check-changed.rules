@@ -67,6 +67,7 @@ SHARED_SUPPORT.md                         nothing
 THIRD_PARTY_NOTICES.md                    nothing
 LICENSE                                   nothing
 docs/*                                    nothing
+preview.png                               nothing  # the bar widget's picture for the plugin marketplace, drawn by tests/plugin/preview.sh
 .agents/*                                 nothing
 .claude/*                                 nothing
 .gitignore                                nothing

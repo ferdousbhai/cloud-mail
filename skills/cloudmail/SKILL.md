@@ -36,8 +36,8 @@ Installing does not authorize deploying mail infrastructure or changing DNS.
 Arch/Omarchy (the second line runs the installer only if its SHA-256 is the one written here):
 
 ```sh
-curl -fsSLO https://github.com/ferdousbhai/cloud-mail/releases/download/v0.8.3/install.sh
-echo "fccfd14360cee9308338b1f4c4e1739008370827ffe2a152dce7dd74c8ce99cb  install.sh" | sha256sum -c && sudo bash install.sh
+curl -fsSLO https://github.com/ferdousbhai/cloud-mail/releases/download/v0.8.5/install.sh
+echo "25d6d7b6bdb7eff249a2ca745abb86f3b27e9ae5f4cce6a6a0541fc340da80e1  install.sh" | sha256sum -c && sudo bash install.sh
 ```
 
 Elsewhere clone github.com/ferdousbhai/cloud-mail and run `./install.sh` (needs Rust; Node.js only to set up).

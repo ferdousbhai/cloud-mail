@@ -2,13 +2,19 @@
 # Install Cloudmail (the cloudmail CLI, its cmail alias, and the cloudmail-gtk
 # app) from its signed package repository, and keep it updating with the system:
 #
-#   curl -fsSL https://ferdousbhai.com/cloudmail/install.sh | sudo bash
+#   sudo bash install.sh
+#
+# The README gives the two lines that download a release's copy of this file
+# and run it only if its SHA-256 is the one written there.
 #
 # Every step is idempotent, so re-running is safe. It trusts the
 # package-signing key (checked against the fingerprint pinned below), adds the
 # [cloudmail] repository, installs an Omarchy hook that restores it after
 # `omarchy refresh pacman` rewrites /etc/pacman.conf, and installs the package
-# plus npm, which `cloudmail setup` uses to deploy your mail worker.
+# plus npm, which `cloudmail setup` uses to deploy your mail worker. A Cloudmail
+# that was already installed is brought up to the repository's version, and the
+# agent skill is installed for the desktop user (`cloudmail skill remove` takes
+# it out).
 set -euo pipefail
 
 REPO=cloudmail
@@ -131,15 +137,18 @@ echo "Adding the [$REPO] repository"
 add_signed_repo "$REPO" "$RELEASES" "$SIGNING_KEY_FINGERPRINT"
 
 echo "Installing ${PACKAGES[*]}"
+sudo=''
+(( EUID == 0 )) || sudo=sudo
 if command -v omarchy-pkg-add >/dev/null; then
   # Omarchy refuses direct `pacman -Syu` (system upgrades go through `omarchy update`), so install
   # the way Omarchy installs its own apps; the next `omarchy update` brings everything current.
   omarchy-pkg-add "${PACKAGES[@]}"
+  # omarchy-pkg-add only adds what is missing. A Cloudmail that was already installed is brought to
+  # this repository's version (nothing is done where it is current).
+  $sudo pacman -S --needed --noconfirm "${PACKAGES[@]}"
 else
   # Upgrade and install in one transaction: add_signed_repo has just synced every database, and
   # installing from those without upgrading is a partial upgrade.
-  sudo=''
-  (( EUID == 0 )) || sudo=sudo
   $sudo pacman -Syu --needed --noconfirm "${PACKAGES[@]}"
 fi
 
@@ -160,6 +169,25 @@ warn_earlier_install() {
 }
 warn_earlier_install
 
+# The agent skill, for the desktop user and as them, in their home: coding agents then know how to
+# read and send mail with cloudmail. It is the package's /usr/bin/cloudmail that installs it, not an
+# earlier copy on PATH. A skill of that name that cloudmail did not write is left alone, and that is
+# a note, not a failure.
+install_skill() {
+  local user="${SUDO_USER:-${USER:-$(id -un)}}" home as_user=()
+  home="$(getent passwd "$user" | cut -d: -f6)" || home=''
+  if (( EUID == 0 )) && [[ -n $home && $(id -u "$user") != 0 ]]; then
+    as_user=(runuser -u "$user" --)
+  fi
+  if [[ -n $home ]] && "${as_user[@]}" env HOME="$home" /usr/bin/cloudmail skill install >/dev/null 2>&1; then
+    skill_note='Coding agents have the cloudmail skill (take it out with: cloudmail skill remove)'
+  else
+    skill_note='The agent skill was not installed. To see why: cloudmail skill install'
+  fi
+}
+skill_note=''
+install_skill
+
 # Get started right away when someone is at a terminal: `cloudmail init` asks for an invite link,
 # your own domains, then Gmail, iCloud Mail and HEY. It runs as you, not root, in your desktop
 # session, so sign-ins open in your browser and tokens land in your keyring; it is the package's
@@ -167,7 +195,7 @@ warn_earlier_install
 # terminal) it's skipped: the agent runs `cloudmail init --json` itself. CLOUDMAIL_NO_INIT=1 skips it.
 run_init() {
   [[ -z ${CLOUDMAIL_NO_INIT:-} && -t 1 ]] || return 1
-  # `curl … | sudo bash` reads this script from the pipe, so answers come from the terminal itself.
+  # Answers come from the terminal itself, whatever this script's own input is.
   { : </dev/tty; } 2>/dev/null || return 1
   local user="${SUDO_USER:-${USER:-$(id -un)}}" uid runtime wayland
   if (( EUID != 0 )); then
@@ -188,6 +216,7 @@ run_init() {
 echo
 if run_init; then
   echo
+  echo "$skill_note"
   echo "Run \`cloudmail init\` again any time to add more. Updates arrive with the rest of the system: omarchy update (or pacman -Syu elsewhere)"
 else
   cat <<EOT
@@ -198,6 +227,7 @@ Or straight to one:
   cloudmail setup you@yourdomain.com          # your own domains, on your Cloudflare account
   cloudmail account add gmail                 # or: icloud, hey
 AI agents: \`cloudmail init --json\` says what's set up and what to run next.
+$skill_note
 Updates arrive with the rest of the system: omarchy update (or pacman -Syu elsewhere)
 EOT
 fi

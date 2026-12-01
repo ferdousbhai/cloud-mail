@@ -122,4 +122,6 @@ manifest.json                                           => nothing
 plugin/Widget.qml                                       => nothing
 plugin/i18n/en.json                                     => nothing
 tests/plugin/qs/Ui/WidgetButton.qml                     => nothing
+tests/plugin/preview.sh                                 => nothing
+preview.png                                             => nothing
 bin/check-plugin                                        => nothing

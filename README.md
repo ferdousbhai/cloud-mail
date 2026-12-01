@@ -95,8 +95,8 @@ To install only this app:
 **Omarchy or any Arch Linux (x86_64 and aarch64):**
 
 ```sh
-curl -fsSLO https://github.com/ferdousbhai/cloud-mail/releases/download/v0.8.3/install.sh
-echo "fccfd14360cee9308338b1f4c4e1739008370827ffe2a152dce7dd74c8ce99cb  install.sh" | sha256sum -c && sudo bash install.sh
+curl -fsSLO https://github.com/ferdousbhai/cloud-mail/releases/download/v0.8.5/install.sh
+echo "25d6d7b6bdb7eff249a2ca745abb86f3b27e9ae5f4cce6a6a0541fc340da80e1  install.sh" | sha256sum -c && sudo bash install.sh
 ```
 
 The second line runs the installer only if it is the file this page was written for (its SHA-256), so
@@ -104,8 +104,10 @@ nothing unchecked runs as root. Run from a terminal, it ends by starting `cloudm
 [what to set up](#get-started). This trusts Cloudmail's package-signing key (checked against the pinned fingerprint
 `52130299581DAD685226900CA89CA1A6A1E74251`), adds the signed pacman repository for your
 architecture (`[cloudmail]` on x86_64, `[cloudmail-aarch64]` on ARM), and installs `cloudmail` and
-`npm`. On Omarchy it also adds a hook so the repository survives `omarchy refresh pacman`. Updates
-arrive with `omarchy update` (or `pacman -Syu`). The script is
+`npm`. On Omarchy it also adds a hook so the repository survives `omarchy refresh pacman`. Run again
+on a computer that already has Cloudmail, it brings it up to the newest version. It also installs
+Cloudmail's [agent skill](skills/cloudmail/SKILL.md) for your coding agents (`cloudmail skill remove`
+takes it out). Updates arrive with `omarchy update` (or `pacman -Syu`). The script is
 [`packaging/repo/install.sh`](packaging/repo/install.sh), if you'd rather read it first or do the
 same steps by hand:
 
@@ -291,7 +293,7 @@ Inbox, lit in the bar's active colour when there is unread mail or a sender wait
 plain when there is neither, and dimmed with the letter struck through until an account is set up.
 
 <p align="center">
-  <img src="docs/images/bar-widget.png" alt="The card under the bar: 3 unread, 1 sender waiting, then three threads as sender and subject, and the buttons Open Cloudmail and Open Screener" width="372">
+  <img src="preview.png" alt="Cloudmail in the bar, a letter and the number 3, and the card under it: 3 unread, 1 sender waiting, then three threads as sender and subject, and the buttons Open Cloudmail and Open Screener" width="400">
 </p>
 
 A click drops a card from the bar, as Omarchy's own widgets do. It says in one line how things

@@ -20,7 +20,7 @@ def executable(path, content):
 
 
 class InstallerTests(unittest.TestCase):
-    def run_installer(self, arch, earlier=False):
+    def run_installer(self, arch, earlier=False, skill_refused=False, omarchy=True):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             binary = root / 'bin'
@@ -44,15 +44,29 @@ class InstallerTests(unittest.TestCase):
             executable(binary / 'curl', 'while [[ $1 != -o ]]; do shift; done; echo public-key > "$2"\n')
             executable(binary / 'gpg', "printf 'pub:u:4096:1:A89CA1A6A1E74251:1:::u:::scESC:\\nfpr:::::::::52130299581DAD685226900CA89CA1A6A1E74251:\\n'\n")
             executable(binary / 'getent', f"echo 'root:x:0:0::{home}:/bin/bash'\n")
-            for command in ('pacman-key', 'pacman', 'omarchy-pkg-add'):
-                executable(binary / command, 'echo "$0 $*" >> "$CALL_LOG"\n')
+            for command in ('pacman-key', 'pacman') + (('omarchy-pkg-add',) if omarchy else ()):
+                executable(binary / command, 'echo "$(basename "$0") $*" >> "$CALL_LOG"\n')
+            # The package's cloudmail, asked for its skill; it may refuse (a skill it did not write).
+            executable(binary / 'cloudmail', 'echo "cloudmail $* HOME=$HOME" >> "$CALL_LOG"\n' + ('exit 1\n' if skill_refused else ''))
             source = (ROOT / 'packaging/repo/install.sh').read_text().replace('/etc/', f'{etc}/')
+            self.assertIn('/usr/bin/cloudmail skill install', source)
+            source = source.replace('/usr/bin/cloudmail', f'{binary}/cloudmail')
             # Existing include must use the same fixture path as the transformed installer.
             (etc / 'pacman.conf').write_text(f'Include = {etc}/pacman.d/cloudmail.conf\n[other]\n')
             script = root / 'install.sh'
             script.write_text(source)
             log = root / 'calls'
-            env = dict(os.environ, PATH=f'{binary}:{os.environ["PATH"]}', CALL_LOG=str(log), USER='root', SUDO_USER='root')
+            path = f'{binary}:{os.environ["PATH"]}'
+            if not omarchy:
+                # A system without Omarchy: its command is nowhere on the path, and everything else still is.
+                system = root / 'system'
+                system.mkdir()
+                for folder in os.environ['PATH'].split(os.pathsep):
+                    for tool in (Path(folder).iterdir() if Path(folder).is_dir() else ()):
+                        if tool.name != 'omarchy-pkg-add' and tool.is_file() and os.access(tool, os.X_OK) and not (system / tool.name).is_symlink():
+                            (system / tool.name).symlink_to(tool)
+                path = f'{binary}:{system}'
+            env = dict(os.environ, PATH=path, CALL_LOG=str(log), USER='root', SUDO_USER='root', HOME=str(root / 'elsewhere'))
             result = subprocess.run(['bash', str(script)], env=env, capture_output=True, text=True)
             if arch not in ('x86_64', 'aarch64'):
                 self.assertNotEqual(result.returncode, 0)
@@ -62,7 +76,21 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             repo = 'cloudmail-aarch64' if arch == 'aarch64' else 'cloudmail'
             self.assertIn(f'[{repo}]', (etc / f'pacman.d/{repo}.conf').read_text())
-            self.assertIn('cloudmail npm', log.read_text())
+            calls = log.read_text()
+            if omarchy:
+                # Omarchy's command adds what is missing; pacman then brings a Cloudmail that was already
+                # installed up to the repository's version, with no question asked.
+                self.assertIn('omarchy-pkg-add cloudmail npm\n', calls)
+                self.assertIn('pacman -S --needed --noconfirm cloudmail npm\n', calls)
+                self.assertLess(calls.index('omarchy-pkg-add'), calls.index('pacman -S --needed'))
+            else:
+                self.assertIn('pacman -Syu --needed --noconfirm cloudmail npm\n', calls)
+                self.assertNotIn('pacman -S --needed', calls)
+            # The agent skill is installed after the package, for the desktop user and in their home.
+            self.assertIn(f'cloudmail skill install HOME={home}\n', calls)
+            self.assertLess(calls.index('--needed --noconfirm'), calls.index('cloudmail skill install'))
+            self.assertEqual('Coding agents have the cloudmail skill (take it out with: cloudmail skill remove)\n' in result.stdout, not skill_refused)
+            self.assertEqual('The agent skill was not installed. To see why: cloudmail skill install\n' in result.stdout, skill_refused)
             self.assertTrue((hook / repo).exists())
             if earlier:
                 self.assertIn(f"rm {home}/.local/bin/cloudmail {home}/.local/bin/cmail\n", result.stdout)
@@ -78,6 +106,16 @@ class InstallerTests(unittest.TestCase):
     def test_arm_migration(self): self.run_installer('aarch64')
     def test_unsupported(self): self.run_installer('riscv64')
     def test_earlier_install_is_named_not_removed(self): self.run_installer('x86_64', earlier=True)
+    def test_without_omarchy_one_transaction_upgrades_and_installs(self): self.run_installer('x86_64', omarchy=False)
+
+    def test_a_skill_cloudmail_will_not_replace_is_said_and_stops_nothing(self):
+        self.run_installer('x86_64', skill_refused=True)
+        self.run_installer('aarch64', skill_refused=True)
+
+    def test_nothing_in_the_installer_pipes_a_download_into_a_shell(self):
+        for script in ('packaging/repo/install.sh', 'install.sh'):
+            for number, line in enumerate((ROOT / script).read_text().splitlines(), 1):
+                self.assertNotRegex(line, r'(curl|wget)\b.*\|\s*(sudo\s+)?(ba|z)?sh\b', f'{script}:{number}')
 
 
 class VerificationTests(unittest.TestCase):
