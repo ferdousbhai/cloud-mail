@@ -259,7 +259,7 @@ inbox "[$(thread 'Dana Lee' dana@example.com 'Lunch on Thursday?' 1000),$(thread
 screener "[$(sender new@example.com)]"
 look
 shows 5 'ok lit timed | 󰇮 3 | Cloudmail: 3 unread, 1 sender waiting'
-reads 5 'Cloudmail | 3 UNREAD, 1 SENDER WAITING | billing@example.org | Your invoice for November | Book Club | (no subject) | Dana Lee | Lunch on Thursday? | Open Cloudmail | Open Screener'
+reads 5 'Cloudmail | 3 UNREAD, 1 SENDER WAITING | billing@example.org | Your invoice for November | Book Club | (no subject) | Dana Lee | Lunch on Thursday? | Open Screener'
 # A click on a thread opens the app, and nothing of the thread is part of what runs.
 ask 'click Lunch on Thursday?'
 ran 5 "$open_app"
@@ -284,12 +284,12 @@ inbox "$(jq -cn '[range(1;10) | {id: "t\(.)", subject: "Subject \(.)", snippet: 
 screener '[]'
 look
 shows 5 'ok lit timed | 󰇮 9 | Cloudmail: 9 unread'
-reads 5 'Cloudmail | 9 UNREAD | Sender 1 | Subject 1 | Sender 2 | Subject 2 | Sender 3 | Subject 3 | Sender 4 | Subject 4 | Sender 5 | Subject 5 | Sender 6 | Subject 6 | and 3 more | Open Cloudmail'
+reads 5 'Cloudmail | 9 UNREAD | Sender 1 | Subject 1 | Sender 2 | Subject 2 | Sender 3 | Subject 3 | Sender 4 | Subject 4 | Sender 5 | Subject 5 | Sender 6 | Subject 6 | and 3 more'
 # As many as were asked for may not be all there are: the bar says so.
 inbox "$(jq -cn '[range(1;131) | {id: "t\(.)", subject: "Subject \(.)", from: {name: "Sender \(.)", email: "s\(.)@example.com"}, unread: true, last_at: (1000 - .)}]')"
 look
 shows 5 'ok lit timed | 󰇮 99+ | Cloudmail: 99+ unread'
-reads 5 'Cloudmail | 99+ UNREAD | Sender 1 | Subject 1 | Sender 2 | Subject 2 | Sender 3 | Subject 3 | Sender 4 | Subject 4 | Sender 5 | Subject 5 | Sender 6 | Subject 6 | and 94+ more | Open Cloudmail'
+reads 5 'Cloudmail | 99+ UNREAD | Sender 1 | Subject 1 | Sender 2 | Subject 2 | Sender 3 | Subject 3 | Sender 4 | Subject 4 | Sender 5 | Subject 5 | Sender 6 | Subject 6 | and 94+ more'
 
 # A sender and a subject are someone else's to choose: markup stays the text it is, a quote ends nothing, line ends
 # and control characters are a space, a long one is cut, and what is no text at all is passed over.
@@ -305,7 +305,7 @@ inbox "$(jq -cn --arg long "$long" --arg quote "'; touch $work/pwned; '" '[
 look
 cut="$(printf 'x%.0s' $(seq 99))…"
 shows 5 'ok lit timed | 󰇮 5 | Cloudmail: 5 unread'
-reads 5 "Cloudmail | 5 UNREAD | <a href=\"https://example.invalid\">Bank</a> | <img src=\"file:///etc/passwd\"> <b>Bold</b> | \$(touch /tmp/x) | '; touch $work/pwned; ' | plain@example.com | two lines and [31m a bell | $cut | $cut | Unknown sender | (no subject) | Open Cloudmail"
+reads 5 "Cloudmail | 5 UNREAD | <a href=\"https://example.invalid\">Bank</a> | <img src=\"file:///etc/passwd\"> <b>Bold</b> | \$(touch /tmp/x) | '; touch $work/pwned; ' | plain@example.com | two lines and [31m a bell | $cut | $cut | Unknown sender | (no subject)"
 ask "click '; touch $work/pwned; '"
 ran 5 "$open_app"
 plain
@@ -313,20 +313,20 @@ plain
 # A linked account that could not be read is said, and the rest shown; so is a Screener that could not be.
 inbox "[$(thread 'Dana Lee' dana@example.com 'Lunch on Thursday?' 1000)]" '{"warnings":[{"account":"gmail","code":"unauthorized","message":"NEVER SHOWN"}]}'
 look
-reads 5 "Cloudmail | 1 UNREAD | Dana Lee | Lunch on Thursday? | Some of your mail couldn't be checked. | Open Cloudmail"
+reads 5 "Cloudmail | 1 UNREAD | Dana Lee | Lunch on Thursday? | Some of your mail couldn't be checked."
 inbox "[$(thread 'Dana Lee' dana@example.com 'Lunch on Thursday?' 1000)]"
 look
-reads 5 'Cloudmail | 1 UNREAD | Dana Lee | Lunch on Thursday? | Open Cloudmail'
+reads 5 'Cloudmail | 1 UNREAD | Dana Lee | Lunch on Thursday?'
 fails screener network_error unavailable
 look
-reads 5 "Cloudmail | 1 UNREAD | Dana Lee | Lunch on Thursday? | Some of your mail couldn't be checked. | Open Cloudmail"
+reads 5 "Cloudmail | 1 UNREAD | Dana Lee | Lunch on Thursday? | Some of your mail couldn't be checked."
 screener '[]'
 
 # A look that fails says how, dimmed, and keeps what the one before it found; the timer goes on asking.
 fails inbox network_error unavailable
 look
 shows 5 "trouble dim timed | 󰛏 1 | Cloudmail: Couldn't reach your mail"
-reads 5 "Cloudmail | COULDN'T REACH YOUR MAIL | Dana Lee | Lunch on Thursday? | Open Cloudmail"
+reads 5 "Cloudmail | COULDN'T REACH YOUR MAIL | Dana Lee | Lunch on Thursday?"
 fails inbox unauthorized auth
 look
 shows 5 'trouble dim timed | 󰛏 1 | Cloudmail: Sign in again in Cloudmail'
@@ -393,7 +393,7 @@ if [ -d "$real/Ui" ] && [ -d "$real/Commons" ]; then
   looks=0
   start
   shows 15 'ok lit timed | 󰇮 2 | Cloudmail: 2 unread, 1 sender waiting'
-  reads 8 'Cloudmail | 2 UNREAD, 1 SENDER WAITING | <b>Dana</b> <img src=x> | Lunch on Thursday? | Book Club | <i>November</i> pick | Open Cloudmail | Open Screener'
+  reads 8 'Cloudmail | 2 UNREAD, 1 SENDER WAITING | <b>Dana</b> <img src=x> | Lunch on Thursday? | Book Club | <i>November</i> pick | Open Screener'
   fails inbox not_configured auth
   looks=1
   look

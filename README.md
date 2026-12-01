@@ -293,13 +293,13 @@ Inbox, lit in the bar's active colour when there is unread mail or a sender wait
 plain when there is neither, and dimmed with the letter struck through until an account is set up.
 
 <p align="center">
-  <img src="preview.png" alt="Cloudmail in the bar, a letter and the number 3, and the card under it: 3 unread, 1 sender waiting, then three threads as sender and subject, and the buttons Open Cloudmail and Open Screener" width="400">
+  <img src="preview.png" alt="Cloudmail in the bar, a letter and the number 3, and the card under it: 3 unread, 1 sender waiting, then three threads as sender and subject, and the button Open Screener" width="400">
 </p>
 
 A click drops a card from the bar, as Omarchy's own widgets do. It says in one line how things
 stand ("3 unread, 1 sender waiting"), then lists the six newest unread threads, each as who wrote
-and the subject, and counts the rest. A click on a thread, or on "Open Cloudmail", opens the app;
-"Open Screener" is there when someone is waiting. The card shows senders and subjects only, never
+and the subject, and counts the rest. A click on a thread opens the app, so "Open Cloudmail" is there
+only when no thread is listed; "Open Screener" is there when someone is waiting. The card shows senders and subjects only, never
 what a message says, and nothing in it marks mail read, archives it or screens a sender.
 
 ```sh

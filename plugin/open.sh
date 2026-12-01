@@ -1,6 +1,6 @@
 #!/bin/bash
-# What the Cloudmail card runs to open the app: for "Open Cloudmail" and a click on a thread, and for "Open
-# Screener". The app is one process: started again it shows the window it has, and a window that is open already is
+# What the Cloudmail card runs to open the app: for a click on a thread, for "Open Cloudmail" (which the card has
+# when it lists no thread), and for "Open Screener". The app is one process: started again it shows the window it has, and a window that is open already is
 # brought forward first, since the compositor does not let a program take the focus by itself.
 #
 #   open.sh app|screener

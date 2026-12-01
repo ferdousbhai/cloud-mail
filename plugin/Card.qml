@@ -132,10 +132,13 @@ Column {
 
   Flow {
     visible: card.widget.stand !== "missing"
+      && (card.widget.threads.length === 0 || (card.widget.stand === "ok" && card.widget.waiting > 0))
     width: parent.width
     spacing: Style.space(6)
 
+    // Only when no thread is listed: a click on any of them opens the app already.
     Button {
+      visible: card.widget.threads.length === 0
       text: card.words.t("card.open")
       bordered: true
       foreground: card.ink
