@@ -308,7 +308,7 @@ omarchy plugin remove ferdousbhai.cloudmail                                 # re
 
 It needs the `cloudmail` package ([Install](#install)) and an account set up in it; the widget is
 not part of the package. It reaches nothing itself: it runs `cloudmail inbox --unread` and
-`cloudmail screener`, which read your mail as the app does, when the bar starts, every five minutes
+`cloudmail screener`, which read your mail as the app does, when the bar starts, every fifteen minutes
 after that, and when you open the card. With no account set up it asks only when you open the
 card. If a look fails (you are offline, a sign-in ran out) it says so, dimmed, and keeps what it
 last knew. "Open Screener" opens the app at the Screener from version 0.8.4; before that it

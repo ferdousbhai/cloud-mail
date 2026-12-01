@@ -60,7 +60,7 @@ if grep -nE 'XMLHttpRequest|fetch\(|https?://|WebSocket' "$plugin"/*.qml "$plugi
 fi
 [ "$(grep -c 'Timer {' "$plugin/Widget.qml")" = 1 ] && ! grep -q 'Timer {' "$plugin/Card.qml" \
   || { echo "check-plugin: the widget has one timer, and the card none" >&2; exit 1; }
-grep -q 'every five minutes' "$root/README.md" || { echo "check-plugin: the README does not state the timer's period" >&2; exit 1; }
+grep -q 'every fifteen minutes' "$root/README.md" || { echo "check-plugin: the README does not state the timer's period" >&2; exit 1; }
 # Omarchy's own check of the manifest, where there is an Omarchy. It takes the folder a plugin is installed as:
 # the repository, without what a plugin must not hold (the checkout's own links and build output).
 if command -v omarchy-plugin-validate >/dev/null; then
@@ -223,7 +223,7 @@ there=$work/shell/plugin
 open_app="bash '$there/open.sh' app"
 open_screener="bash '$there/open.sh' screener"
 
-last timer 10 'every 300 s, repeating'
+last timer 10 'every 900 s, repeating'
 # No cloudmail: a quiet glyph of its own, nothing to open, and no timer.
 shows 10 "missing dim | 󱏤 | Cloudmail: Cloudmail isn't installed"
 reads 5 "Cloudmail | CLOUDMAIL ISN'T INSTALLED | Install the cloudmail package to see your mail here."

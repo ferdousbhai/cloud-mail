@@ -1,6 +1,6 @@
 // Cloudmail in the bar: how many unread threads the Inbox has, lit when there is unread mail or a sender waiting
 // in the Screener. Nothing here talks to a mail service: the widget asks the `cloudmail` command (check.sh), which
-// is what the app and its command line read mail with, as the bar starts, every five minutes after that, and when
+// is what the app and its command line read mail with, as the bar starts, every fifteen minutes after that, and when
 // its card is opened. With no cloudmail installed or no account set up there is nothing to ask again, and the
 // timer stops until the card is next opened.
 //
@@ -23,7 +23,7 @@ BarWidget {
   implicitHeight: button.implicitHeight
 
   // Seconds between two looks at the mail while an account is set up.
-  readonly property int period: 300
+  readonly property int period: 900
   // An open card asks again unless the last answer is younger than this, in seconds.
   readonly property int freshFor: 15
   // What the card lists at most, and how long a sender or a subject may be.
