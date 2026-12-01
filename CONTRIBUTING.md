@@ -19,7 +19,9 @@ bin/check                            # everything: rustfmt, clippy, Rust tests, 
 With `git config core.hooksPath .githooks`, every push of a branch runs `bin/check` first and stops if it
 fails (`NO_CHECK=1` skips it). GitHub runs the same script on every push (`.github/workflows/check.yml`), in an
 Arch Linux container with GTK 4 and WebKitGTK 6.0. Without those two `bin/check` fails rather than skip the desktop
-app; `CLOUDMAIL_CHECK_NO_GTK=1 bin/check` checks the rest on a machine that cannot build it. GitHub also
+app; `CLOUDMAIL_CHECK_NO_GTK=1 bin/check` checks the rest on a machine that cannot build it. The bar widget
+(`bin/check-plugin`) needs Omarchy's Quickshell the same way, and `CLOUDMAIL_CHECK_NO_SHELL=1` leaves it out, as
+GitHub's run does. GitHub also
 builds releases: the packages on a version tag, and the CLI archives once a release is published.
 
 The hook, and GitHub for a push to `main`, run it as `bin/check --changed`: only the groups of checks the push can

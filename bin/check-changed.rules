@@ -5,7 +5,7 @@
 #
 # What bin/check runs whatever changed is not here: the shared support, rustfmt, the packaging's tests (the
 # installers, the release scripts, the old command's launcher, check-links.sh's own), the scripts' syntax and the test
-# of these rules, a few seconds together.
+# of these rules and the bar widget's (bin/check-plugin), a few seconds together.
 #
 #   rust    clippy and cargo test over the three crates, and the libraries the built cloudmail links
 #   qa      the app built with feature `qa` and driven through dev/qa, and the libraries that build links
@@ -48,6 +48,13 @@ bin/check-changed*                        everything
 bin/test-check-changed                    everything
 .githooks/*                               everything
 .github/workflows/*                       everything
+
+# The Omarchy bar widget: run by bin/check-plugin, which bin/check always runs (a few seconds). It reads nothing of
+# the crates: its tests answer with a stand-in cloudmail.
+manifest.json                             nothing
+plugin/*                                  nothing
+tests/plugin/*                            nothing
+bin/check-plugin                          nothing
 
 # Checked by what always runs, or by nothing bin/check has: prose, pictures, dev/preview.sh, the installers, the
 # PKGBUILD and the release scripts (packaging/repo's tests and bash -n), the shared support's record

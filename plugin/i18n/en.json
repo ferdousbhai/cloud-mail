@@ -1,0 +1,22 @@
+{
+  "tooltip": "Cloudmail: %1",
+  "summary.missing": "Cloudmail isn't installed",
+  "summary.setup": "No account set up",
+  "summary.checking": "Checking mail",
+  "summary.none": "No unread mail",
+  "summary.unread": { "one": "%1 unread", "other": "%1 unread" },
+  "summary.waiting": { "one": "%1 sender waiting", "other": "%1 senders waiting" },
+  "summary.both": "%1, %2",
+  "trouble.signin": "Sign in again in Cloudmail",
+  "trouble.offline": "Couldn't reach your mail",
+  "trouble.failed": "Couldn't check mail",
+  "card.title": "Cloudmail",
+  "card.nobody": "Unknown sender",
+  "card.no subject": "(no subject)",
+  "card.more": "and %1 more",
+  "card.partial": "Some of your mail couldn't be checked.",
+  "card.missing": "Install the cloudmail package to see your mail here.",
+  "card.setup": "Open Cloudmail to connect or link an account.",
+  "card.open": "Open Cloudmail",
+  "card.screener": "Open Screener"
+}

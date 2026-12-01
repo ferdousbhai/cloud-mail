@@ -17,6 +17,7 @@ CONTRIBUTING.md.
 | `crates/cloudmail-gtk` | GTK 4 + WebKitGTK 6.0 app (`src/ui/`; the Accounts window in `accounts.rs`, the admin's People window in `people.rs`); needs Rust 1.95. Installed as `/usr/lib/cloudmail/cloudmail-gtk` and started by `cloudmail open` (`crates/cloudmail/src/app.rs`), so the CLI links no GTK (`/usr/bin/cloudmail-gtk` is `data/cloudmail-gtk`, a script for the old command that runs `cloudmail open`); to the desktop it is `cloudmail` (Wayland app id, set by `omui::name_window` from the prgname; `data/cloudmail.desktop`, icon), while its D-Bus id stays `com.ferdousbhai.Cloudmail` (GApplication needs a dot). Its look, icons, toasts, dialogs, keys, file chooser and language are [omui](https://github.com/ferdousbhai/omui)'s, a git dependency pinned by revision; `src/style.css` holds only what is Cloudmail's own, in omui's `@om_*` colours and `--om-radius` corners |
 | `worker/` | the Worker (TypeScript, `cf` CLI): `src/api.ts` (bearer-token JSON API under `/api/*`, plus `/health`), `src/ingest.ts` (incoming email), `src/store.ts`, `src/mailboxes.ts`, `src/users.ts` (tokens, invites; the `API_TOKEN` secret is the admin, user `owner`). D1 schema in `migrations/`; tests in `test/` (bun) |
 | `skills/cloudmail/SKILL.md` | the agent skill; compiled into the CLI (`include_str!` in `docs.rs`) and printed by `cloudmail skill`; `skill install|remove` and the startup refresh live in `src/agent_skill.rs`, shared verbatim with our other product CLIs |
+| `manifest.json`, `plugin/` | the Omarchy bar widget (plugin `ferdousbhai.cloudmail`, installed with `omarchy plugin add`, not part of the package): `Widget.qml` runs `check.sh` (`cloudmail inbox --unread` and `cloudmail screener`, as JSON) at start, every five minutes and as its card (`Card.qml`) opens, and `open.sh` starts the app (`cloudmail open cloudmail:screener` for the Screener). Everything read from the command is untrusted: plain text, bounded, never part of a command. `bin/check-plugin` runs it headless on a stand-in `cloudmail` and stand-ins for the shell's types (`tests/plugin/`) |
 | `bin/` | `check` (every check), release and package scripts |
 | `packaging/` | Arch repo and AUR packaging, with their tests. `check-links.sh` lists the shared libraries a binary may link and the newest glibc it may need, so that a package built on the newest ring loads on the older ones: the PKGBUILD's `package()` runs it over all it ships, `bin/check` over its own builds |
 
@@ -33,7 +34,8 @@ cd worker && bun install --frozen-lockfile && bun test && bun run typecheck
 
 `git config core.hooksPath .githooks` makes every branch push run `bin/check` first, and GitHub runs it on every
 push too (`.github/workflows/check.yml`, in an Arch container). A missing GTK 4 or WebKitGTK 6.0 fails `bin/check`
-rather than skipping the app; `CLOUDMAIL_CHECK_NO_GTK=1` leaves the app out on purpose. GitHub also builds release
+rather than skipping the app; `CLOUDMAIL_CHECK_NO_GTK=1` leaves the app out on purpose. The bar widget's check needs Omarchy's Quickshell in the same way;
+`CLOUDMAIL_CHECK_NO_SHELL=1` leaves it out, as GitHub's run does (Arch has no Quickshell package). GitHub also builds release
 packages and CLI archives.
 
 `bin/check --changed [BASE]` runs only the groups of checks (`rust`: clippy and the tests; `qa`: the app's QA;

@@ -5,6 +5,7 @@
 #   bin/check                        # Rust (format, clippy, tests), the app's QA, the worker (tests, types), packaging
 #   bin/check --changed [BASE]       # only the groups of checks the change can affect
 #   CLOUDMAIL_CHECK_NO_GTK=1 bin/check   # the same without the desktop app, on a machine without GTK 4 and WebKitGTK
+#   CLOUDMAIL_CHECK_NO_SHELL=1 bin/check # the same without running the bar widget, on a machine without Quickshell
 #
 # `bin/check --changed [BASE]` runs only the groups of checks that the files differing between BASE and the working
 # tree can affect, by the table in bin/check-changed.rules, and first says which and why; `--list` says it and runs
@@ -114,13 +115,26 @@ else
   skipped+=(worker)
 fi
 
+# The Omarchy bar widget (manifest.json, plugin/), run headless on made-up mail. It needs Omarchy's Quickshell, which
+# Arch itself does not package: without it the check fails rather than pass having never run the widget, and leaving
+# it out is a choice made out loud, with CLOUDMAIL_CHECK_NO_SHELL=1, as GitHub's run does.
+step "bar widget (bin/check-plugin)"
+if [[ ${CLOUDMAIL_CHECK_NO_SHELL:-} == 1 ]]; then
+  echo "note: CLOUDMAIL_CHECK_NO_SHELL=1, so the bar widget is not run" >&2
+  sh -n plugin/check.sh
+  bash -n plugin/open.sh
+  python3 -c 'import json, sys; [json.load(open(p)) for p in sys.argv[1:]]' manifest.json plugin/i18n/*.json
+else
+  bin/check-plugin
+fi
+
 step "packaging"
 bash packaging/repo/test.sh
 python3 packaging/repo/test_arch.py
 bash packaging/test-check-links.sh
 # bash -n reads one script (the rest would be its arguments), so one at a time.
 for script in bin/build-package bin/release bin/release-on-tag bin/verify-release install.sh .githooks/pre-push \
-  bin/check-changed bin/test-check-changed; do
+  bin/check-changed bin/test-check-changed bin/check-plugin; do
   bash -n "$script"
 done
 

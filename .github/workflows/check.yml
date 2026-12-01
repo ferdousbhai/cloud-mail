@@ -89,6 +89,8 @@ jobs:
       # A cache is saved when Cargo.lock is new, which it is at every release, for the version in it. This repository's
       # own crates are built under new names then, and what the release before built of them would stay in the cache
       # beside them, 180 MB more to fetch at each release: it is cleaned away first, which costs that run nothing.
+      # The bar widget is not run here (CLOUDMAIL_CHECK_NO_SHELL=1): it needs Omarchy's Quickshell, which Arch's own
+      # repositories do not have. bin/check runs it on the machine a branch is pushed from.
       - name: bin/check
         shell: bash
         env:
@@ -99,7 +101,7 @@ jobs:
           chown -R checker: . /cargo
           [[ $CACHE_HIT == true ]] || su checker -c 'CARGO_HOME=/cargo cargo clean --locked -p cloudmail-api -p cloudmail -p cloudmail-gtk'
           set -o pipefail
-          su checker -c 'git config --global --add safe.directory "$PWD" && WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1 CARGO_HOME=/cargo bin/check ${{ steps.scope.outputs.arguments }}' 2>&1 | tee /tmp/check.log
+          su checker -c 'git config --global --add safe.directory "$PWD" && WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1 CLOUDMAIL_CHECK_NO_SHELL=1 CARGO_HOME=/cargo bin/check ${{ steps.scope.outputs.arguments }}' 2>&1 | tee /tmp/check.log
       # A group that was skipped has not passed: the summary says what ran and what did not.
       - name: Say what was checked
         id: said

@@ -116,3 +116,10 @@ packaging/new.sh                                        => everything
 bin/new-script                                          => everything
 README.md.orig                                          => everything
 Makefile                                                => everything
+
+# The Omarchy bar widget, which bin/check-plugin runs whatever changed.
+manifest.json                                           => nothing
+plugin/Widget.qml                                       => nothing
+plugin/i18n/en.json                                     => nothing
+tests/plugin/qs/Ui/WidgetButton.qml                     => nothing
+bin/check-plugin                                        => nothing

@@ -1,0 +1,403 @@
+#!/usr/bin/env bash
+# The Omarchy bar widget (manifest.json, plugin/): it is linted, then run in a Quickshell of its own, with no
+# display, on stand-ins for the types it takes from the Omarchy shell (tests/plugin/qs), with a stand-in `cloudmail`
+# that answers from made-up mail and writes down what it was asked. What the bar shows has to follow each answer:
+# no cloudmail, no account, nothing new, unread mail, a sender waiting, an account that could not be read, a look
+# that failed. The card a click drops from the bar is built there too, and every text it holds is read back, with
+# what its buttons hand the bar to run.
+#
+# A sender and a subject are someone else's to choose: one shaped like markup has to stay the text it is, a long
+# one has to be cut, and none may reach a command.
+#
+#   bin/check-plugin
+#
+# Needs quickshell, qmllint (Arch: qt6-declarative) and jq. No real mail is read: the runtime directory, the home
+# and the cloudmail on the path are the test's own.
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+root=$here/..
+plugin=$root/plugin
+support=$root/tests/plugin
+# Qt 6's, which Arch keeps out of PATH; a plain `qmllint` may be an older Qt's, with other options.
+qmllint=/usr/lib/qt6/bin/qmllint
+[ -x "$qmllint" ] || qmllint=qmllint6
+for tool in qs "$qmllint" jq; do
+  command -v "$tool" >/dev/null || { echo "check-plugin: $tool is required" >&2; exit 1; }
+done
+
+# Every warning is an error here: QML reports a property that does not exist only as the file loads.
+"$qmllint" -W 0 -I "$support" "$plugin/Widget.qml" "$plugin/Card.qml"
+jq -e '.id == "ferdousbhai.cloudmail" and .entryPoints.barWidget == "plugin/Widget.qml" and .license == "MIT"' \
+  "$root/manifest.json" >/dev/null
+sh -n "$plugin/check.sh"
+bash -n "$plugin/open.sh"
+# Every catalog is a flat object of strings, or for a string that counts, of the forms its language has; and English
+# has every word the widget and its card ask for.
+for catalog in "$plugin"/i18n/*.json; do
+  jq -e 'type == "object" and all(.[]; type == "string" or (type == "object" and has("other") and all(.[]; type == "string")))' \
+    "$catalog" >/dev/null || { echo "check-plugin: $catalog is not a flat catalog" >&2; exit 1; }
+done
+needs() {
+  jq -e --arg k "$1" 'has($k)' "$plugin/i18n/en.json" >/dev/null || { echo "check-plugin: en.json lacks '$1'" >&2; exit 1; }
+}
+while IFS= read -r key; do
+  needs "$key"
+done < <(grep -ohE '(strings|words)\.tn?\("[^"]*"' "$plugin"/*.qml | sed 's/.*("//; s/"$//' | grep -v '\.$' | sort -u)
+for key in trouble.signin trouble.offline trouble.failed card.missing card.setup; do needs "$key"; done
+# A text reads its words as markup unless told not to, and the card's words are other people's: every Text the
+# plugin writes says it is plain, on its next line.
+for qml in "$plugin"/*.qml; do
+  if awk '/(^|[^A-Za-z_.])Text \{/ { getline next_line; if (next_line !~ /textFormat: Text\.PlainText/) { print FILENAME ":" NR ": " $0; bad = 1 } } END { exit !bad }' "$qml"; then
+    echo "check-plugin: a Text that is not plain text" >&2
+    exit 1
+  fi
+done
+# The plugin reaches nothing itself, and has the one timer, whose period the README states.
+if grep -nE 'XMLHttpRequest|fetch\(|https?://|WebSocket' "$plugin"/*.qml "$plugin"/*.sh; then
+  echo "check-plugin: the plugin reaches the network" >&2
+  exit 1
+fi
+[ "$(grep -c 'Timer {' "$plugin/Widget.qml")" = 1 ] && ! grep -q 'Timer {' "$plugin/Card.qml" \
+  || { echo "check-plugin: the widget has one timer, and the card none" >&2; exit 1; }
+grep -q 'every five minutes' "$root/README.md" || { echo "check-plugin: the README does not state the timer's period" >&2; exit 1; }
+# Omarchy's own check of the manifest, where there is an Omarchy. It takes the folder a plugin is installed as:
+# the repository, without what a plugin must not hold (the checkout's own links and build output).
+if command -v omarchy-plugin-validate >/dev/null; then
+  as_installed=$(mktemp -d /tmp/cloudmail-plugin.XXXXXX)
+  cp -r "$root/manifest.json" "$plugin" "$as_installed/"
+  omarchy-plugin-validate "$as_installed" >/dev/null || { rm -rf "$as_installed"; exit 1; }
+  rm -rf "$as_installed"
+fi
+
+# Short: Quickshell puts a socket under the runtime directory, and a socket's path has little room.
+work=$(mktemp -d /tmp/cloudmail-bar.XXXXXX)
+shell=
+broadway=
+cleanup() {
+  [ -n "$shell" ] && kill "$shell" 2>/dev/null || true
+  [ -n "$broadway" ] && kill "$broadway" 2>/dev/null || true
+  wait 2>/dev/null || true
+  rm -rf "${work:?}"
+}
+trap cleanup EXIT
+mkdir -p "$work/shell/Ui" "$work/shell/Commons" "$work/run" "$work/home" "$work/bin" "$work/sys" "$work/stubs" \
+  "$work/bare" "$work/mail"
+chmod 700 "$work/run"
+cp "$support/shell.qml" "$work/shell/"
+cp -r "$plugin" "$work/shell/plugin"
+cp "$support/qs/Ui/"* "$work/shell/Ui/"
+cp "$support/qs/Commons/"* "$work/shell/Commons/"
+
+# What the card runs to open the app (plugin/open.sh), with stand-ins that only say what they were asked: a window
+# that is open is brought forward, then the app is started again with the link, if any.
+for stub in uwsm-app cloudmail setsid; do
+  printf '#!/bin/sh\necho "%s $*"\n' "$stub" >"$work/stubs/$stub"
+  chmod +x "$work/stubs/$stub"
+done
+printf '#!/bin/sh\nexec "$@"\n' >"$work/stubs/setsid"
+cat >"$work/stubs/hyprctl" <<EOF
+#!/bin/sh
+if [ "\$1" = clients ]; then cat "$work/clients.json"; else echo "hyprctl \$*" >>"$work/focused"; fi
+EOF
+chmod +x "$work/stubs/hyprctl"
+for tool in jq cat; do ln -s "$(command -v "$tool")" "$work/stubs/$tool"; done
+ln -s "$work/stubs/setsid" "$work/bare/setsid"
+ln -s "$work/stubs/cloudmail" "$work/bare/cloudmail"
+opens() { # path expected-output arguments...
+  local path=$1 expected=$2 got
+  shift 2
+  got=$(PATH="$path" /bin/bash "$plugin/open.sh" "$@" 2>&1) || true
+  [ "$got" = "$expected" ] || { echo "check-plugin: open.sh $* gives '$got', expected '$expected'" >&2; exit 1; }
+}
+# No window yet: nothing is focused. Another program's window whose title names Cloudmail is not the app's.
+echo '[{"class":"chromium","title":"cloudmail","address":"0xbad"}]' >"$work/clients.json"
+opens "$work/stubs" 'uwsm-app -- cloudmail open' app
+opens "$work/stubs" 'uwsm-app -- cloudmail open cloudmail:screener' screener
+[ ! -e "$work/focused" ] || { echo "check-plugin: open.sh focused a window that is not Cloudmail's" >&2; exit 1; }
+echo '[{"class":"chromium","title":"cloudmail","address":"0xbad"},{"class":"cloudmail","title":"Cloudmail (3)","address":"0x55d0c0ffee"}]' >"$work/clients.json"
+opens "$work/stubs" 'uwsm-app -- cloudmail open cloudmail:screener' screener
+[ "$(cat "$work/focused")" = 'hyprctl dispatch hl.dsp.focus({ window = "address:0x55d0c0ffee" })' ] \
+  || { echo "check-plugin: open.sh did not bring Cloudmail's window forward: $(cat "$work/focused")" >&2; exit 1; }
+# An address that is no address is not handed on.
+rm "$work/focused"
+echo '[{"class":"cloudmail","address":"0x1\" }); os.execute(\"x"}]' >"$work/clients.json"
+opens "$work/stubs" 'uwsm-app -- cloudmail open' app
+[ ! -e "$work/focused" ] || { echo "check-plugin: open.sh handed on an address that is none" >&2; exit 1; }
+# Without Omarchy's launcher and Hyprland the app is still started; without cloudmail nothing is.
+opens "$work/bare" 'cloudmail open' app
+opens "$work/sys" 'open.sh: cloudmail is not installed' app
+opens "$work/stubs" "open.sh: app or screener, not 'x; touch $work/pwned'" "x; touch $work/pwned"
+opens "$work/stubs" "open.sh: app or screener, not ''"
+[ ! -e "$work/pwned" ] || { echo "check-plugin: open.sh ran its argument" >&2; exit 1; }
+
+# The stand-in cloudmail: `inbox` and `screener` answer with the file of that name under mail/, or fail with the
+# error in <name>.err, as the real one does on stderr; every call is written down.
+cat >"$work/cloudmail" <<EOF
+#!/bin/sh
+echo "\$*" >>"$work/mail/calls"
+case \$1 in inbox|screener) ;; *) exit 9 ;; esac
+if [ -f "$work/mail/\$1.err" ]; then cat "$work/mail/\$1.err" >&2; exit 1; fi
+cat "$work/mail/\$1.json"
+EOF
+chmod +x "$work/cloudmail"
+# The widget runs with a path that holds what check.sh needs and, in bin, only what the test puts there.
+for tool in sh timeout head cat; do ln -s "$(command -v "$tool")" "$work/sys/$tool"; done
+qs=$(command -v qs)
+
+# A Quickshell built with GTK (Omarchy's, from 0.3.2.r7) exits where GTK finds no display, offscreen or not: it
+# gets a broadway display of its own, which nothing shows.
+gdk=()
+if command -v broadwayd >/dev/null; then
+  XDG_RUNTIME_DIR="$work/run" broadwayd :49 >/dev/null 2>&1 &
+  broadway=$!
+  gdk=(GDK_BACKEND=broadway BROADWAY_DISPLAY=:49)
+fi
+start() { # extra environment...
+  env -u WAYLAND_DISPLAY -u DISPLAY HOME="$work/home" XDG_RUNTIME_DIR="$work/run" XDG_CACHE_HOME="$work/home/cache" \
+    XDG_CONFIG_HOME="$work/home/config" XDG_STATE_HOME="$work/home/state" XDG_DATA_HOME="$work/home/data" \
+    PATH="$work/bin:$work/sys" "$@" \
+    "${gdk[@]}" QT_QPA_PLATFORM=offscreen "$qs" --no-color -p "$work/shell" >"$work/log" 2>&1 &
+  shell=$!
+}
+start CLOUDMAIL_TEST_BAR=1
+
+# The last thing the widget said of a kind has to become what is expected within the seconds given.
+last() { # what seconds expected
+  local got=
+  for _ in $(seq $(($2 * 10))); do
+    got=$(sed -n "s/.*$1: //p" "$work/log" | tail -n 1)
+    [ "$got" = "$3" ] && return
+    kill -0 "$shell" 2>/dev/null || break
+    sleep 0.1
+  done
+  echo "check-plugin: expected $1 '$3', the widget says '$got'" >&2
+  cat "$work/log" >&2
+  exit 1
+}
+shows() { last standing "$1" "$2"; }
+reads() { last card "$1" "$2"; }
+ran() { last ran "$1" "$2"; }
+# Asks the shell the widget runs in to do something (tests/plugin/shell.qml).
+asks=0
+ask() {
+  asks=$((asks + 1))
+  printf '%s\n' "$1" >"$work/run/cloudmail-test.part"
+  mv "$work/run/cloudmail-test.part" "$work/run/cloudmail-test"
+}
+# Has the widget look at the mail again, and waits for its answer.
+looks=1
+look() {
+  looks=$((looks + 1))
+  ask "check $looks"
+  last looked 10 "$looks"
+}
+# What the stand-in cloudmail answers: an envelope as the real one prints it.
+answers() { # inbox|screener data [meta]
+  rm -f "$work/mail/$1.err"
+  jq -n --argjson data "$2" --argjson meta "${3:-null}" '{ok: true, data: $data, summary: "", breadcrumbs: [], meta: ($meta // {})}' \
+    >"$work/mail/$1.json"
+}
+inbox() { answers inbox "$@"; }
+screener() { answers screener "$@"; }
+fails() { # inbox|screener code kind
+  jq -n --arg code "$2" --arg kind "$3" '{ok: false, error: {code: $code, kind: $kind, message: "made up", hint: null}}' >"$work/mail/$1.err"
+}
+thread() { # name email subject last_at
+  jq -cn --arg name "$1" --arg email "$2" --arg subject "$3" --argjson at "$4" \
+    '{id: "t_\($at)", subject: $subject, folder: "inbox", snippet: "NEVER SHOWN", from: {name: $name, email: $email}, to_address: "me@example.com", message_count: 1, unread: true, has_attachments: false, last_at: $at}'
+}
+sender() { jq -cn --arg email "$1" '{email: $email, name: null, thread_count: 1, last_subject: "NEVER SHOWN", last_at: 1}'; }
+# A text the card would read as markup fails, whenever it was shown; so does a word of a message.
+plain() {
+  if grep -n 'RICH(' "$work/log"; then
+    echo "check-plugin: the card reads a sender or a subject as markup" >&2
+    exit 1
+  fi
+  if grep -n 'NEVER SHOWN' "$work/log"; then
+    echo "check-plugin: the card shows more of a message than its sender and subject" >&2
+    exit 1
+  fi
+}
+there=$work/shell/plugin
+open_app="bash '$there/open.sh' app"
+open_screener="bash '$there/open.sh' screener"
+
+last timer 10 'every 300 s, repeating'
+# No cloudmail: a quiet glyph of its own, nothing to open, and no timer.
+shows 10 "missing dim | 󱏤 | Cloudmail: Cloudmail isn't installed"
+reads 5 "Cloudmail | CLOUDMAIL ISN'T INSTALLED | Install the cloudmail package to see your mail here."
+
+# Installed, with no account: the same quiet glyph, the way in, and still no timer. Opening the card is what asks.
+ln -s "$work/cloudmail" "$work/bin/cloudmail"
+fails inbox not_configured auth
+look
+shows 5 'setup dim | 󱏤 | Cloudmail: No account set up'
+reads 5 'Cloudmail | NO ACCOUNT SET UP | Open Cloudmail to connect or link an account. | Open Cloudmail'
+ask 'click Open Cloudmail'
+ran 5 "$open_app"
+
+# An account, and nothing new: neither lit nor dimmed, and it says so rather than that it is working on it. The
+# timer runs from here on.
+inbox '[]'
+screener '[]'
+look
+shows 5 'ok timed | 󰇰 | Cloudmail: No unread mail'
+reads 5 'Cloudmail | NO UNREAD MAIL | Open Cloudmail'
+
+# Unread mail lights it and is counted in the bar; the card names who wrote and about what, newest first.
+inbox "[$(thread 'Dana Lee' dana@example.com 'Lunch on Thursday?' 1000),$(thread '' billing@example.org 'Your invoice for November' 3000),$(thread 'Book Club' club@example.net '' 2000)]"
+screener "[$(sender new@example.com)]"
+look
+shows 5 'ok lit timed | 󰇮 3 | Cloudmail: 3 unread, 1 sender waiting'
+reads 5 'Cloudmail | 3 UNREAD, 1 SENDER WAITING | billing@example.org | Your invoice for November | Book Club | (no subject) | Dana Lee | Lunch on Thursday? | Open Cloudmail | Open Screener'
+# A click on a thread opens the app, and nothing of the thread is part of what runs.
+ask 'click Lunch on Thursday?'
+ran 5 "$open_app"
+ask 'click Open Screener'
+ran 5 "$open_screener"
+ask 'click Book Club'
+ran 5 "$open_app"
+
+# One unread thread and several senders, in their own words.
+inbox "[$(thread 'Dana Lee' dana@example.com 'Lunch on Thursday?' 1000)]"
+screener "[$(sender a@example.com),$(sender b@example.com)]"
+look
+shows 5 'ok lit timed | 󰇮 1 | Cloudmail: 1 unread, 2 senders waiting'
+# A sender waiting alone lights it too, with nothing to count in the bar.
+inbox '[]'
+look
+shows 5 'ok lit timed | 󰇰 | Cloudmail: 2 senders waiting'
+reads 5 'Cloudmail | 2 SENDERS WAITING | Open Cloudmail | Open Screener'
+
+# More unread threads than the card has room for: the newest six, and how many more.
+inbox "$(jq -cn '[range(1;10) | {id: "t\(.)", subject: "Subject \(.)", snippet: "NEVER SHOWN", from: {name: "Sender \(.)", email: "s\(.)@example.com"}, unread: true, last_at: (100 - .)}]')"
+screener '[]'
+look
+shows 5 'ok lit timed | 󰇮 9 | Cloudmail: 9 unread'
+reads 5 'Cloudmail | 9 UNREAD | Sender 1 | Subject 1 | Sender 2 | Subject 2 | Sender 3 | Subject 3 | Sender 4 | Subject 4 | Sender 5 | Subject 5 | Sender 6 | Subject 6 | and 3 more | Open Cloudmail'
+# As many as were asked for may not be all there are: the bar says so.
+inbox "$(jq -cn '[range(1;131) | {id: "t\(.)", subject: "Subject \(.)", from: {name: "Sender \(.)", email: "s\(.)@example.com"}, unread: true, last_at: (1000 - .)}]')"
+look
+shows 5 'ok lit timed | 󰇮 99+ | Cloudmail: 99+ unread'
+reads 5 'Cloudmail | 99+ UNREAD | Sender 1 | Subject 1 | Sender 2 | Subject 2 | Sender 3 | Subject 3 | Sender 4 | Subject 4 | Sender 5 | Subject 5 | Sender 6 | Subject 6 | and 94+ more | Open Cloudmail'
+
+# A sender and a subject are someone else's to choose: markup stays the text it is, a quote ends nothing, line ends
+# and control characters are a space, a long one is cut, and what is no text at all is passed over.
+long=$(printf 'x%.0s' $(seq 5000))
+inbox "$(jq -cn --arg long "$long" --arg quote "'; touch $work/pwned; '" '[
+  {subject: "<img src=\"file:///etc/passwd\"> <b>Bold</b>", from: {name: "<a href=\"https://example.invalid\">Bank</a>", email: "x@example.com"}, unread: true, last_at: 9},
+  {subject: $quote, from: {name: "$(touch /tmp/x)", email: "x@example.com"}, unread: true, last_at: 8},
+  {subject: "two\nlines\tand\u001b[31m a \u202ebell\u0007", from: {name: "  ", email: "plain@example.com"}, unread: true, last_at: 7},
+  {subject: $long, from: {name: $long, email: "x@example.com"}, unread: true, last_at: 6},
+  {subject: 7, from: "nobody", unread: true, last_at: "soon"},
+  null, 7, "text", [], {subject: "Read already", from: {name: "Old", email: "old@example.com"}, unread: false, last_at: 99}
+]')"
+look
+cut="$(printf 'x%.0s' $(seq 99))…"
+shows 5 'ok lit timed | 󰇮 5 | Cloudmail: 5 unread'
+reads 5 "Cloudmail | 5 UNREAD | <a href=\"https://example.invalid\">Bank</a> | <img src=\"file:///etc/passwd\"> <b>Bold</b> | \$(touch /tmp/x) | '; touch $work/pwned; ' | plain@example.com | two lines and [31m a bell | $cut | $cut | Unknown sender | (no subject) | Open Cloudmail"
+ask "click '; touch $work/pwned; '"
+ran 5 "$open_app"
+plain
+
+# A linked account that could not be read is said, and the rest shown; so is a Screener that could not be.
+inbox "[$(thread 'Dana Lee' dana@example.com 'Lunch on Thursday?' 1000)]" '{"warnings":[{"account":"gmail","code":"unauthorized","message":"NEVER SHOWN"}]}'
+look
+reads 5 "Cloudmail | 1 UNREAD | Dana Lee | Lunch on Thursday? | Some of your mail couldn't be checked. | Open Cloudmail"
+inbox "[$(thread 'Dana Lee' dana@example.com 'Lunch on Thursday?' 1000)]"
+look
+reads 5 'Cloudmail | 1 UNREAD | Dana Lee | Lunch on Thursday? | Open Cloudmail'
+fails screener network_error unavailable
+look
+reads 5 "Cloudmail | 1 UNREAD | Dana Lee | Lunch on Thursday? | Some of your mail couldn't be checked. | Open Cloudmail"
+screener '[]'
+
+# A look that fails says how, dimmed, and keeps what the one before it found; the timer goes on asking.
+fails inbox network_error unavailable
+look
+shows 5 "trouble dim timed | 󰛏 1 | Cloudmail: Couldn't reach your mail"
+reads 5 "Cloudmail | COULDN'T REACH YOUR MAIL | Dana Lee | Lunch on Thursday? | Open Cloudmail"
+fails inbox unauthorized auth
+look
+shows 5 'trouble dim timed | 󰛏 1 | Cloudmail: Sign in again in Cloudmail'
+# An error that names no kind goes by its code, and one that is no JSON is only a failure.
+jq -n '{ok: false, error: {code: "network_error", message: "made up"}}' >"$work/mail/inbox.err"
+look
+shows 5 "trouble dim timed | 󰛏 1 | Cloudmail: Couldn't reach your mail"
+printf '<b>panic</b> NEVER SHOWN\n' >"$work/mail/inbox.err"
+look
+shows 5 "trouble dim timed | 󰛏 1 | Cloudmail: Couldn't check mail"
+# An answer that is no JSON, or far too much of it, is a failure too.
+rm "$work/mail/inbox.err"
+printf 'half an ans' >"$work/mail/inbox.json"
+look
+shows 5 "trouble dim timed | 󰛏 1 | Cloudmail: Couldn't check mail"
+inbox '[]'
+look
+shows 5 'ok timed | 󰇰 | Cloudmail: No unread mail'
+head -c 2100000 /dev/zero | tr '\0' ' ' >"$work/mail/inbox.json"
+look
+shows 5 "trouble dim timed | 󰛏 | Cloudmail: Couldn't check mail"
+# An account that was removed: back to the quiet glyph, with nothing kept of the mail and no timer.
+inbox "[$(thread 'Dana Lee' dana@example.com 'Lunch on Thursday?' 1000)]"
+look
+shows 5 'ok lit timed | 󰇮 1 | Cloudmail: 1 unread'
+fails inbox not_configured auth
+look
+shows 5 'setup dim | 󱏤 | Cloudmail: No account set up'
+reads 5 'Cloudmail | NO ACCOUNT SET UP | Open Cloudmail to connect or link an account. | Open Cloudmail'
+plain
+[ ! -e "$work/pwned" ] || { echo "check-plugin: a sender's or a subject's words were run" >&2; exit 1; }
+
+# The widget asked cloudmail its two questions and nothing else: it read mail, and changed none.
+if grep -vxE 'inbox --unread --limit 100 --json|screener --json' "$work/mail/calls"; then
+  echo "check-plugin: the widget ran a cloudmail command that is not one of its two" >&2
+  exit 1
+fi
+grep -qx 'screener --json' "$work/mail/calls" || { echo "check-plugin: the Screener was never asked" >&2; exit 1; }
+
+# The words come from the catalog, and follow it as it changes.
+inbox '[]'
+jq '.["summary.none"] = "All read" | .tooltip = "Mail: %1"' "$plugin/i18n/en.json" >"$work/shell/plugin/i18n/en.json.part"
+mv "$work/shell/plugin/i18n/en.json.part" "$work/shell/plugin/i18n/en.json"
+look
+shows 5 'ok timed | 󰇰 | Mail: All read'
+
+# With an Omarchy installed, once more on the shell's own components in place of the stand-ins: the widget and its
+# card have to load on them without an error and read the same, a sender shaped like markup too. This is the
+# nearest thing to the bar itself that needs no display, and it is what tells of a shell that changed under us.
+# (The shell's own button asks more of a bar than the test has, so nothing is clicked here.)
+real=${OMARCHY_SHELL_DIR:-/usr/share/omarchy/shell}
+if [ -d "$real/Ui" ] && [ -d "$real/Commons" ]; then
+  kill "$shell" 2>/dev/null || true
+  wait "$shell" 2>/dev/null || true
+  rm -rf "$work/shell" "$work/log"
+  mkdir -p "$work/shell"
+  for part in "$real"/*; do
+    [ "$(basename "$part")" = shell.qml ] || ln -s "$part" "$work/shell/$(basename "$part")"
+  done
+  cp "$support/shell.qml" "$work/shell/"
+  cp -r "$plugin" "$work/shell/plugin"
+  inbox "[$(thread '<b>Dana</b> <img src=x>' dana@example.com 'Lunch on Thursday?' 2000),$(thread 'Book Club' club@example.net '<i>November</i> pick' 1000)]"
+  screener "[$(sender new@example.com)]"
+  looks=0
+  start
+  shows 15 'ok lit timed | 󰇮 2 | Cloudmail: 2 unread, 1 sender waiting'
+  reads 8 'Cloudmail | 2 UNREAD, 1 SENDER WAITING | <b>Dana</b> <img src=x> | Lunch on Thursday? | Book Club | <i>November</i> pick | Open Cloudmail | Open Screener'
+  fails inbox not_configured auth
+  looks=1
+  look
+  shows 8 'setup dim | 󱏤 | Cloudmail: No account set up'
+  reads 8 'Cloudmail | NO ACCOUNT SET UP | Open Cloudmail to connect or link an account. | Open Cloudmail'
+  plain
+  if grep -E 'Failed to load|is not installed|unavailable|TypeError|ReferenceError|is not a type|Unable to assign|non-existent property' "$work/log"; then
+    echo "check-plugin: the widget did not load cleanly on the Omarchy shell at $real" >&2
+    exit 1
+  fi
+  echo "check-plugin: also passed on the Omarchy shell at $real"
+else
+  echo "check-plugin: no Omarchy shell at $real, so only the stand-ins were tried"
+fi
+
+echo "check-plugin: passed"

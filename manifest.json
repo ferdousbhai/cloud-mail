@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "ferdousbhai.cloudmail",
+  "name": "Cloudmail",
+  "version": "1.0.0",
+  "author": "Ferdous Bhai",
+  "license": "MIT",
+  "description": "Your mail in the bar: how many unread threads Cloudmail has in the Inbox, lit when there is unread mail or a sender waiting in the Screener. A click drops a card from the bar with the newest unread threads, each as who wrote and the subject, and buttons that open Cloudmail or its Screener. It shows senders and subjects, never a word of a message, and nothing in it marks mail read. Needs the cloudmail package.",
+  "kinds": ["bar-widget"],
+  "entryPoints": {"barWidget": "plugin/Widget.qml"},
+  "barWidget": {
+    "displayName": "Cloudmail",
+    "description": "Shows the unread count, lights up for unread mail and waiting senders, and lists the newest in a card.",
+    "category": "Network",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

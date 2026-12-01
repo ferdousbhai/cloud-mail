@@ -284,6 +284,36 @@ settings and keyring entries are where they were. `cloudmail-gtk` is still insta
 a key binding that names it keeps working; a Hyprland window rule of your own that names `com.ferdousbhai.Cloudmail`
 needs `cloudmail` instead.
 
+## Bar widget
+
+Cloudmail in [Omarchy](https://omarchy.org)'s bar: a letter with the number of unread threads in your
+Inbox, lit in the bar's active colour when there is unread mail or a sender waiting in the Screener,
+plain when there is neither, and dimmed with the letter struck through until an account is set up.
+
+<p align="center">
+  <img src="docs/images/bar-widget.png" alt="The card under the bar: 3 unread, 1 sender waiting, then three threads as sender and subject, and the buttons Open Cloudmail and Open Screener" width="372">
+</p>
+
+A click drops a card from the bar, as Omarchy's own widgets do. It says in one line how things
+stand ("3 unread, 1 sender waiting"), then lists the six newest unread threads, each as who wrote
+and the subject, and counts the rest. A click on a thread, or on "Open Cloudmail", opens the app;
+"Open Screener" is there when someone is waiting. The card shows senders and subjects only, never
+what a message says, and nothing in it marks mail read, archives it or screens a sender.
+
+```sh
+omarchy plugin add https://github.com/ferdousbhai/cloud-mail.git --enable   # add it to the bar
+omarchy plugin update ferdousbhai.cloudmail                                 # update it
+omarchy plugin remove ferdousbhai.cloudmail                                 # remove it
+```
+
+It needs the `cloudmail` package ([Install](#install)) and an account set up in it; the widget is
+not part of the package. It reaches nothing itself: it runs `cloudmail inbox --unread` and
+`cloudmail screener`, which read your mail as the app does, when the bar starts, every five minutes
+after that, and when you open the card. With no account set up it asks only when you open the
+card. If a look fails (you are offline, a sign-in ran out) it says so, dimmed, and keeps what it
+last knew. "Open Screener" opens the app at the Screener in releases after 0.8.3; until then it
+opens the app where it was.
+
 ## Share it with someone
 
 Someone whose domains are in your Cloudflare account can read and send their own mail through your
