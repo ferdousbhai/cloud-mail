@@ -311,7 +311,7 @@ not part of the package. It reaches nothing itself: it runs `cloudmail inbox --u
 `cloudmail screener`, which read your mail as the app does, when the bar starts, every five minutes
 after that, and when you open the card. With no account set up it asks only when you open the
 card. If a look fails (you are offline, a sign-in ran out) it says so, dimmed, and keeps what it
-last knew. "Open Screener" opens the app at the Screener in releases after 0.8.3; until then it
+last knew. "Open Screener" opens the app at the Screener from version 0.8.4; before that it
 opens the app where it was.
 
 ## Share it with someone
