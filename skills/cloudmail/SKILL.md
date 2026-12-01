@@ -33,8 +33,14 @@ Details on demand only: `cloudmail <cmd> --help`, `cloudmail agent-guide`, `clou
 Not installed (`command -v cloudmail`)? Explain that the installer adds a signed package repository and
 installs the CLI/app; if sudo needs a password, the user runs it in their terminal (never collect it).
 Installing does not authorize deploying mail infrastructure or changing DNS.
-Arch/Omarchy: `curl -fsSL https://ferdousbhai.com/cloudmail/install.sh | sudo bash`;
-elsewhere clone github.com/ferdousbhai/cloud-mail and run `./install.sh` (needs Rust; Node.js only to set up).
+Arch/Omarchy (the second line runs the installer only if its SHA-256 is the one written here):
+
+```sh
+curl -fsSLO https://github.com/ferdousbhai/cloud-mail/releases/download/v0.8.3/install.sh
+echo "fccfd14360cee9308338b1f4c4e1739008370827ffe2a152dce7dd74c8ce99cb  install.sh" | sha256sum -c && sudo bash install.sh
+```
+
+Elsewhere clone github.com/ferdousbhai/cloud-mail and run `./install.sh` (needs Rust; Node.js only to set up).
 Run by the user in a terminal, either installer ends in `cloudmail init`, which asks for an invite
 link, their domains and Gmail/iCloud/HEY; run by you (no terminal) it skips that: use `init --json`.
 

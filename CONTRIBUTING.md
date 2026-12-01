@@ -85,8 +85,11 @@ directories (`Gmail::adopt`); it is a copy, never a shared directory.
 
 ## Releasing
 
-Bump `version` in `Cargo.toml` and `pkgver` in the PKGBUILD, commit, then push an annotated tag
-whose message is the release notes:
+Bump `version` in `Cargo.toml` and `pkgver` in the PKGBUILD. If `packaging/repo/install.sh` changed
+since the last release, point the install commands in the README and `skills/cloudmail/SKILL.md` at
+this version and the file's new SHA-256 (`packaging/repo/test.sh` says which pages; `bin/release`
+refuses a release whose pages name an install.sh that is not its own). Commit, then push an annotated
+tag whose message is the release notes:
 
 ```sh
 git config core.hooksPath .githooks          # once per clone

@@ -141,6 +141,12 @@ class ReleaseTests(unittest.TestCase):
             (root / 'bin/release').write_text((ROOT / 'bin/release').read_text())
             (root / 'Cargo.toml').write_text('version = "0.4.2"\n')
             (root / 'packaging/repo/install.sh').write_text('installer fixture\n')
+            # The install command of the README and the skill names the release whose install.sh it checks.
+            pin = '0.4.1' if failure == 'install-pin' else '0.4.2'
+            command = f'curl -fsSLO https://github.com/ferdousbhai/cloud-mail/releases/download/v{pin}/install.sh\n'
+            (root / 'skills/cloudmail').mkdir(parents=True)
+            for page in ('README.md', 'skills/cloudmail/SKILL.md'):
+                (root / page).write_text(command)
             for args in (['init', '-q'], ['add', '.'], ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'fixture'], ['tag', 'v0.4.2']):
                 subprocess.run(['git', *args], cwd=root, check=True)
             commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True).strip()
@@ -223,7 +229,7 @@ done
                 self.assertFalse(log.exists())
                 return
             result = subprocess.run(['bash', 'bin/release', '0.4.2'], cwd=root, env=env, capture_output=True, text=True)
-            calls = log.read_text()
+            calls = log.read_text() if log.exists() else ''
             if failure:
                 self.assertNotEqual(result.returncode, 0)
                 if failure == 'mixed':
@@ -232,6 +238,9 @@ done
                 else:
                     self.assertNotIn('gh release upload', calls)
                 self.assertNotIn('gh release edit', calls)
+                if failure == 'install-pin':
+                    self.assertIn('README.md installs from v0.4.1', result.stderr)
+                    self.assertFalse(log.exists())
                 if failure in ('source', 'architecture', 'ci', 'unchecked', 'check', 'branch'):
                     self.assertNotIn('--detach-sign', calls)
                 if failure in ('unchecked', 'check', 'branch'):
@@ -248,6 +257,7 @@ done
                 self.assertEqual((assets / 'install.sh').read_text(), 'installer fixture\n')
 
     def test_success(self): self.run_release()
+    def test_install_command_of_another_release_s_installer_is_refused(self): self.run_release('install-pin')
     def test_wrong_source(self): self.run_release('source')
     def test_wrong_architecture(self): self.run_release('architecture')
     def test_ci_failure(self): self.run_release('ci')

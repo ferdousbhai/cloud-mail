@@ -88,21 +88,19 @@ Only want your Gmail, iCloud Mail or HEY? The app (or CLI) and a keyring, then
 
 ## Install
 
-Coming from a Mac? One command installs this together with the other iCloud apps (Mail, Calendar, Contacts, Reminders, Notes, Photos and Find My) and signs you in to iCloud once for all of them ([what it does](https://ferdousbhai.com/icloud)):
-
-```sh
-curl -fsSL https://ferdousbhai.com/icloud/install.sh | sudo bash
-```
+Coming from a Mac? [iCloud for Omarchy's installer](https://github.com/ferdousbhai/icloud-for-omarchy#install) installs this together with the other iCloud apps (Mail, Calendar, Contacts, Reminders, Notes, Photos and Find My) and signs you in to iCloud once for all of them ([what it does](https://ferdousbhai.com/icloud)).
 
 To install only this app:
 
 **Omarchy or any Arch Linux (x86_64 and aarch64):**
 
 ```sh
-curl -fsSL https://ferdousbhai.com/cloudmail/install.sh | sudo bash
+curl -fsSLO https://github.com/ferdousbhai/cloud-mail/releases/download/v0.8.3/install.sh
+echo "fccfd14360cee9308338b1f4c4e1739008370827ffe2a152dce7dd74c8ce99cb  install.sh" | sha256sum -c && sudo bash install.sh
 ```
 
-Run from a terminal, it ends by starting `cloudmail init` (as you, not root), which asks
+The second line runs the installer only if it is the file this page was written for (its SHA-256), so
+nothing unchecked runs as root. Run from a terminal, it ends by starting `cloudmail init` (as you, not root), which asks
 [what to set up](#get-started). This trusts Cloudmail's package-signing key (checked against the pinned fingerprint
 `52130299581DAD685226900CA89CA1A6A1E74251`), adds the signed pacman repository for your
 architecture (`[cloudmail]` on x86_64, `[cloudmail-aarch64]` on ARM), and installs `cloudmail` and
