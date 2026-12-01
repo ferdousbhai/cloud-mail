@@ -1112,6 +1112,14 @@ impl Ui {
         self.window.present();
     }
 
+    /// Shows the Screener, as a click on it in the sidebar does: for `cloudmail open cloudmail:screener`. Without an
+    /// account there is none to show, and the window stays as it is.
+    pub fn show_screener(self: &Rc<Self>) {
+        if self.mail.is_some() {
+            self.set_view(View::Screener);
+        }
+    }
+
     /// Whether the window is still there. Closed, it is gone for good, though the app may live a little longer for
     /// work that is under way.
     pub fn is_open(&self) -> bool {

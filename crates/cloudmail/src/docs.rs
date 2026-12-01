@@ -203,6 +203,7 @@ pub const EXAMPLES: &[(&str, &[&str])] = &[
         &[
             "cloudmail open",
             "cloudmail open 'mailto:sam@example.com?subject=Lake%20photos'",
+            "cloudmail open cloudmail:screener",
         ],
     ),
     ("machine", &["cloudmail machine add"]),

@@ -544,7 +544,7 @@ pub enum MachineCommand {
 
 #[derive(Args, Debug)]
 pub struct OpenArgs {
-    /// mailto: links to open a message to, as a browser passes them
+    /// mailto: links to open a message to, as a browser passes them; cloudmail:screener opens the Screener
     pub links: Vec<String>,
 }
 

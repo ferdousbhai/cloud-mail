@@ -81,6 +81,8 @@ fn main() -> glib::ExitCode {
             let uri = file.uri();
             if uri.starts_with("mailto:") {
                 ui::compose::open(&ui, util::parse_mailto(&uri));
+            } else if util::is_screener_link(&uri) {
+                ui.show_screener();
             }
         }
     });

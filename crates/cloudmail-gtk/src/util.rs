@@ -46,6 +46,13 @@ pub struct Draft {
     pub id: Option<String>,
 }
 
+/// The link that asks for the Screener: `cloudmail open cloudmail:screener`, which the bar widget's "Open Screener"
+/// runs (plugin/open.sh). GIO may hand it on with slashes after the colon, as it does a `mailto:`.
+pub fn is_screener_link(uri: &str) -> bool {
+    uri.strip_prefix("cloudmail:")
+        .is_some_and(|rest| rest.trim_matches('/') == "screener")
+}
+
 pub fn parse_mailto(uri: &str) -> Draft {
     // GIO hands us "mailto:///a@b.com" for URIs passed on the command line.
     let rest = uri.strip_prefix("mailto:").unwrap_or(uri).trim_start_matches('/');
@@ -115,6 +122,23 @@ pub fn escape_html(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn knows_the_screener_link() {
+        assert!(is_screener_link("cloudmail:screener"));
+        assert!(is_screener_link("cloudmail:///screener"));
+        assert!(is_screener_link("cloudmail:screener/"));
+        for other in [
+            "cloudmail:inbox",
+            "cloudmail:",
+            "mailto:screener",
+            "screener",
+            "cloudmail:screener?x=1",
+            "",
+        ] {
+            assert!(!is_screener_link(other), "{other:?}");
+        }
+    }
 
     #[test]
     fn parses_mailto() {
