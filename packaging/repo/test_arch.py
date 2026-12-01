@@ -124,15 +124,37 @@ class VerificationTests(unittest.TestCase):
             root = Path(directory)
             executable(root / 'uname', 'echo aarch64\n')
             executable(root / 'docker', 'printf "%s\\n" "$@" > "$CALL_LOG"\n')
+            installer = (ROOT / 'packaging/repo/install.sh').read_bytes()
+            published = root / 'published'
+            published.write_bytes(installer)
+            executable(root / 'curl', 'printf "%s\\n" "$@" > "$CURL_LOG"\ncat "$PUBLISHED"\nexit "${CURL_STATUS:-0}"\n')
             log = root / 'args'
-            env = dict(os.environ, PATH=f'{root}:{os.environ["PATH"]}', CALL_LOG=str(log), ARM_BUILD_IMAGE='test-arm:latest')
-            subprocess.run(['bash', str(ROOT / 'bin/verify-release'), '0.4.2', 'aarch64'], env=env, check=True)
+            env = dict(os.environ, PATH=f'{root}:{os.environ["PATH"]}', CALL_LOG=str(log), ARM_BUILD_IMAGE='test-arm:latest',
+                       CURL_LOG=str(root / 'curl-args'), PUBLISHED=str(published))
+            # From anywhere: the installer compared and mounted is the one beside the script.
+            subprocess.run(['bash', str(ROOT / 'bin/verify-release'), '0.4.2', 'aarch64'], env=env, check=True, cwd=root)
+            self.assertIn('https://github.com/ferdousbhai/cloud-mail/releases/download/v0.4.2/install.sh\n',
+                          (root / 'curl-args').read_text())
             args = log.read_text()
+            # The installer that runs is the checkout's, mounted read-only: nothing in the container downloads one.
+            self.assertIn(f'-v\n{ROOT}/packaging/repo/install.sh:/source/packaging/repo/install.sh:ro\n', args)
+            self.assertIn('\n    bash /source/packaging/repo/install.sh\n', args)
+            self.assertNotRegex(args, r'(curl|wget) --')
             self.assertIn('CLOUDMAIL_RELEASES_URL=https://github.com/ferdousbhai/cloud-mail/releases/download/v0.4.2', args)
             self.assertNotIn('releases/latest', args)
             self.assertIn('test-arm:latest', args)
             self.assertIn('linux/arm64', args)
             log.unlink()
+            # A published installer that is not this checkout's, or one that did not arrive whole, and nothing runs.
+            published.write_bytes(installer + b'\n')
+            result = subprocess.run(['bash', str(ROOT / 'bin/verify-release'), '0.4.2', 'aarch64'], env=env, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('packaging/repo/install.sh', result.stdout + result.stderr)
+            self.assertFalse(log.exists())
+            published.write_bytes(installer)
+            result = subprocess.run(['bash', str(ROOT / 'bin/verify-release'), '0.4.2', 'aarch64'], env=dict(env, CURL_STATUS='22'), capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(log.exists())
             result = subprocess.run(['bash', str(ROOT / 'bin/verify-release'), '0.4.2', 'x86_64'], env=env, capture_output=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse(log.exists())

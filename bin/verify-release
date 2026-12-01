@@ -1,5 +1,5 @@
 #!/bin/bash
-# Verify exactly one published release on its native architecture. No automatic deletion.
+# Verify exactly one published release on its native architecture, from a checkout of its tag. No automatic deletion.
 set -euo pipefail
 version=${1:?usage: bin/verify-release <version> [x86_64|aarch64]}
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Invalid version' >&2; exit 1; }
@@ -10,8 +10,14 @@ case "$arch" in
   *) echo "Unsupported architecture: $arch" >&2; exit 1 ;;
 esac
 [[ $(uname -m) == "$arch" ]] || { echo 'A native runner is required.' >&2; exit 1; }
+cd "$(dirname "$0")/.."
 releases=https://github.com/ferdousbhai/cloud-mail/releases/download/v$version
+# The published installer is this checkout's, byte for byte, or nothing runs: the release's tag is what is checked out
+# (verify-release.yml), so for a sound release the two are one file. What then runs is the copy here, and nothing
+# downloaded is executed.
+curl --fail --location --retry 3 "$releases/install.sh" | cmp packaging/repo/install.sh -
 docker run --rm --platform "$platform" -e EXPECTED_VERSION="$version" -e EXPECTED_ARCH="$arch" \
+  -v "$PWD/packaging/repo/install.sh:/source/packaging/repo/install.sh:ro" \
   -e CLOUDMAIL_RELEASES_URL="$releases" "$image" bash -euo pipefail -c '
     [[ $(uname -m) == "$EXPECTED_ARCH" ]]
     sed -i "/^\[options\]$/a DisableSandbox" /etc/pacman.conf
@@ -22,8 +28,7 @@ docker run --rm --platform "$platform" -e EXPECTED_VERSION="$version" -e EXPECTE
     kernel=$(pacman -Qq | grep -E "^linux-(aarch64|firmware)" || true)
     [[ -z $kernel ]] || pacman -Rdd --noconfirm $kernel
     pacman -Syu --needed --noconfirm curl gnupg
-    curl --fail --location --retry 3 "$CLOUDMAIL_RELEASES_URL/install.sh" -o /tmp/install.sh
-    bash /tmp/install.sh
+    bash /source/packaging/repo/install.sh
     [[ $(pacman -Q cloudmail | cut -d" " -f2) == "$EXPECTED_VERSION-1" ]]
     [[ $(cloudmail --version) == "cloudmail $EXPECTED_VERSION" ]]
     cmail --version
