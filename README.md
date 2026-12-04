@@ -95,12 +95,14 @@ To install only this app:
 **Omarchy or any Arch Linux (x86_64 and aarch64):**
 
 ```sh
-curl -fsSLO https://github.com/ferdousbhai/cloud-mail/releases/download/v0.8.5/install.sh
-echo "25d6d7b6bdb7eff249a2ca745abb86f3b27e9ae5f4cce6a6a0541fc340da80e1  install.sh" | sha256sum -c && sudo bash install.sh
+sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT &&
+  curl -fsSLo "$f" https://github.com/ferdousbhai/cloud-mail/releases/download/v0.8.5/install.sh &&
+  echo "25d6d7b6bdb7eff249a2ca745abb86f3b27e9ae5f4cce6a6a0541fc340da80e1  $f" | sha256sum -c && bash "$f"'
 ```
 
-The second line runs the installer only if it is the file this page was written for (its SHA-256), so
-nothing unchecked runs as root. Run from a terminal, it ends by starting `cloudmail init` (as you, not root), which asks
+Root downloads the installer to a file of its own, checks it is the file this page was written for
+(its SHA-256), and runs that same file, so nothing unchecked runs as root, and nothing can change it in
+between. Run from a terminal, it ends by starting `cloudmail init` (as you, not root), which asks
 [what to set up](#get-started). This trusts Cloudmail's package-signing key (checked against the pinned fingerprint
 `52130299581DAD685226900CA89CA1A6A1E74251`), adds the signed pacman repository for your
 architecture (`[cloudmail]` on x86_64, `[cloudmail-aarch64]` on ARM), and installs `cloudmail` and

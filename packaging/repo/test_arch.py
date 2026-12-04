@@ -203,7 +203,7 @@ class ReleaseTests(unittest.TestCase):
             (root / 'packaging/repo/install.sh').write_text('installer fixture\n')
             # The install command of the README and the skill names the release whose install.sh it checks.
             pin = '0.4.1' if failure == 'install-pin' else '0.4.2'
-            command = f'curl -fsSLO https://github.com/ferdousbhai/cloud-mail/releases/download/v{pin}/install.sh\n'
+            command = f'  curl -fsSLo "$f" https://github.com/ferdousbhai/cloud-mail/releases/download/v{pin}/install.sh &&\n'
             (root / 'skills/cloudmail').mkdir(parents=True)
             for page in ('README.md', 'skills/cloudmail/SKILL.md'):
                 (root / page).write_text(command)
