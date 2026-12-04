@@ -9,6 +9,7 @@ mod mail;
 mod output;
 mod render;
 mod setup;
+mod sources;
 
 use clap::{CommandFactory, FromArgMatches};
 use std::cell::OnceCell;

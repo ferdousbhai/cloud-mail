@@ -105,6 +105,7 @@ pub fn list(ctx: &Ctx, folder: Folder, a: &ListArgs) -> CliResult {
         );
     }
     let human = render::threads(&threads, folder == Folder::All);
+    crate::sources::say(crate::sources::How::Listed, &threads);
     let ids = threads.iter().map(|t| t.id.clone()).collect();
     let mut r = Response::new(&threads, summary)
         .human(human)
@@ -123,6 +124,7 @@ pub fn search(ctx: &Ctx, a: &SearchArgs) -> CliResult {
     let threads = listing.threads;
     let summary = format!("{} matching \"{query}\"", plural(threads.len(), "thread"));
     let human = render::threads(&threads, true);
+    crate::sources::say(crate::sources::How::Listed, &threads);
     let ids = threads.iter().map(|t| t.id.clone()).collect();
     Ok(Response::new(&threads, summary)
         .human(human)
@@ -147,6 +149,7 @@ pub fn thread(ctx: &Ctx, cmd: ThreadCommand) -> CliResult {
                 detail.thread.unread = false;
             }
             let t = &detail.thread;
+            crate::sources::say(crate::sources::How::Read, [t]);
             let from = t.sender().unwrap_or_default();
             let summary = render::clean(&format!(
                 "{} · {} · {}",

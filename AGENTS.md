@@ -65,6 +65,9 @@ fast-forward. Don't open a pull request for the maintainer's own work; those are
   `{ok:false, error:{code, kind, message, hint}}` on stderr (Omarchy's contract: 0 or 1, errors on stderr; the
   failure's class is `kind`, never the exit code). `cloudmail commands` is generated from clap;
   every command needs an entry in `EXAMPLES` in `docs.rs` (a test enforces it).
+- A command that shows threads says so where `GHOST_SOURCES` names a file (`sources.rs`): a line a thread it
+  lists (`listed`) or reads (`read`), which Ghost draws as cards under its answer (Ghost's CONTRACTS.md,
+  "Sources"). It is no part of a command's output, and the skill does not speak of it: the model is told nothing.
 - A new linked provider implements `Provider`, prefixes its IDs with its account name and is added to
   `provider::open`.
 - The worker is optional: `Mail.client` is `None` with linked accounts only (`Config::has_worker`).
