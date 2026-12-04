@@ -802,7 +802,50 @@ fn self_documentation() {
         assert!(cmds.contains(&c), "missing {c}");
     }
     let o = cloudmail(&m, &["reply", "--help"], None);
-    assert!(String::from_utf8_lossy(&o.stdout).contains("Examples:"));
+    let help = String::from_utf8_lossy(&o.stdout).to_string();
+    for part in [
+        "\nUSAGE\n  cloudmail reply",
+        "\nARGUMENTS\n",
+        "\nFLAGS\n",
+        "\nEXAMPLES\n  $ cloudmail reply",
+        "\nLEARN MORE\n",
+    ] {
+        assert!(help.contains(part), "{part:?} in:\n{help}");
+    }
+    // The root help groups the commands under headings, on stdout, with or without a pipe.
+    for args in [&["--help"][..], &["-h"], &["help", "--styled"]] {
+        let o = cloudmail(&m, args, None);
+        assert!(o.status.success());
+        let help = String::from_utf8_lossy(&o.stdout).to_string();
+        for part in [
+            "\nCORE COMMANDS\n",
+            "\nMAIL\n",
+            "\nORGANIZE\n",
+            "\nACCOUNT & SYSTEM\n",
+            "\nHELP TOPICS\n  output",
+            "\nFLAGS\n  --json",
+            "\nEXAMPLES\n",
+            "\nLEARN MORE\n",
+        ] {
+            assert!(help.contains(part), "{args:?}: {part:?} in:\n{help}");
+        }
+    }
+    // A topic is a part of the guide, printed alone; a command's help is the one `--help` prints.
+    let guide = json_out(&cloudmail(&m, &["agent-guide"], None))["data"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for topic in ["output", "exit-codes", "environment"] {
+        let v = json_out(&cloudmail(&m, &["help", topic], None));
+        let text = v["data"].as_str().unwrap();
+        assert!(text.len() > 200 && guide.contains(text), "{topic}");
+    }
+    let v = json_out(&cloudmail(&m, &["help", "thread", "read"], None));
+    assert!(
+        v["data"].as_str().unwrap().contains("USAGE\n  cloudmail thread read"),
+        "{v}"
+    );
+    assert_fails!(cloudmail(&m, &["help", "nonsense"], None), "usage");
     let v = json_out(&cloudmail(&m, &["agent-guide"], None));
     assert!(v["data"].as_str().unwrap().contains("# cloudmail for agents"));
     let v = json_out(&cloudmail(&m, &[], None));
@@ -4112,4 +4155,34 @@ fn icloud_search_asks_a_field_at_a_time() {
             .contains("iCloud Mail finds the words of --exact in any order"),
         "{v}"
     );
+}
+
+#[test]
+fn markdown_is_a_table_for_a_list_and_a_document_for_a_thread() {
+    let m = mock(default_handler);
+    for args in [&["inbox", "--markdown"][..], &["search", "x", "--markdown"]] {
+        let o = cloudmail(&m, args, None);
+        assert!(o.status.success());
+        let out = String::from_utf8_lossy(&o.stdout).to_string();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0], "| ID | From | Subject | Folder | Date |", "{out}");
+        assert_eq!(lines[1], "|---|---|---|---|---|");
+        assert!(
+            lines[2].starts_with("| `t_1` | Joe | **Subject t\\_1** | inbox | "),
+            "{out}"
+        );
+        assert_eq!(lines.len(), 4, "{out}");
+    }
+    let o = cloudmail(&m, &["thread", "read", "t_1", "--markdown"], None);
+    let out = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(
+        out.starts_with("# Subject t\\_1\n\n`t_1`\n\n## Joe \\<joe@x.com\\>\n\n"),
+        "{out}"
+    );
+    assert!(out.contains("**Sender not verified"), "{out}");
+    assert!(out.contains("- Attachment: menu card.pdf (4 B) `a_1`\n"), "{out}");
+    assert!(out.trim_end().ends_with("Where is it?"), "{out}");
+    // A command with neither prints what it prints for people.
+    let o = cloudmail(&m, &["thread", "archive", "t_1", "--markdown"], None);
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "1 thread archived");
 }

@@ -381,6 +381,7 @@ cloudmail skill install       # install the agent skill (setup, linking accounts
                               # Claude Code, Codex and other agents reading ~/.agents/skills
 cloudmail skill remove        # remove it again
 cloudmail agent-guide         # concepts, output format, errors, workflows
+cloudmail help output         # one part of it: also exit-codes, environment
 cloudmail commands --json     # every command, flag and example
 ```
 

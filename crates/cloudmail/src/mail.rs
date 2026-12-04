@@ -111,6 +111,7 @@ pub fn list(ctx: &Ctx, folder: Folder, a: &ListArgs) -> CliResult {
     let ids = threads.iter().map(|t| t.id.clone()).collect();
     let mut r = Response::new(&threads, summary)
         .human(human)
+        .markdown(render::threads_markdown(&threads))
         .ids(ids)
         .crumbs(crumbs)
         .meta("folder", folder.as_str());
@@ -196,8 +197,13 @@ pub fn search(ctx: &Ctx, a: &SearchArgs) -> CliResult {
     }
     crate::sources::say(crate::sources::How::Listed, &threads);
     let ids = threads.iter().map(|t| t.id.clone()).collect();
+    let mut markdown = render::threads_markdown(&threads);
+    for note in &listing.notes {
+        markdown.push_str(&format!("\n\n{}", render::md(note)));
+    }
     let mut r = Response::new(&threads, summary)
         .human(human)
+        .markdown(markdown)
         .ids(ids)
         .crumbs(thread_crumbs())
         .meta("query", &q.words);
@@ -299,6 +305,7 @@ pub fn thread(ctx: &Ctx, cmd: ThreadCommand) -> CliResult {
                 ..Response::new((), summary)
             }
             .human(render::thread(&detail, html))
+            .markdown(render::thread_markdown(&detail))
             .ids(ids)
             .crumbs(crumbs))
         }

@@ -64,7 +64,9 @@ fast-forward. Don't open a pull request for the maintainer's own work; those are
   (`output.rs`), never prompts off a terminal (destructive commands need `--yes`), and fails with exit 1 and
   `{ok:false, error:{code, kind, message, hint}}` on stderr (Omarchy's contract: 0 or 1, errors on stderr; the
   failure's class is `kind`, never the exit code). `cloudmail commands` is generated from clap;
-  every command needs an entry in `EXAMPLES` in `docs.rs` (a test enforces it).
+  every command needs an entry in `EXAMPLES` in `docs.rs`, and a top-level one a heading in `GROUPS` there, which
+  the root help is drawn from (tests enforce both). `cloudmail help <topic>` prints a part of `agent-guide`
+  (`TOPICS`): say a thing in the topic's constant, and the guide has it too.
 - A command that shows threads says so where `GHOST_SOURCES` names a file (`sources.rs`): a line a thread it
   lists (`listed`) or reads (`read`), which Ghost draws as cards under its answer (Ghost's CONTRACTS.md,
   "Sources"). It is no part of a command's output, and the skill does not speak of it: the model is told nothing.

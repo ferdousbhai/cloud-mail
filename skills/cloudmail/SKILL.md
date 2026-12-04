@@ -26,7 +26,9 @@ what they want. Invited (an invite link
 `https://…/invite/inv_…`) → **Connect**. Their own domains in their own Cloudflare account →
 **Set up**. Only Gmail, iCloud Mail or HEY → **Link other mail**, no worker needed. Never run `setup`
 for an invited user: it is the admin's, and refuses to run for anyone else.
-Details on demand only: `cloudmail <cmd> --help`, `cloudmail agent-guide`, `cloudmail commands --json`.
+Details on demand only: `cloudmail <cmd> --help`, `cloudmail help output|exit-codes|environment`,
+`cloudmail agent-guide`, `cloudmail commands --json`. `--markdown` prints a list as a table and
+`thread read` as a document.
 
 ## Install
 

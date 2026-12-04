@@ -172,6 +172,73 @@ pub fn thread(detail: &ThreadDetail, html: bool) -> String {
     out
 }
 
+/// Server text for a Markdown table cell or heading: one line, with what Markdown would read as syntax
+/// (a link, emphasis, a cell's end) escaped.
+pub fn md(s: &str) -> String {
+    let mut out = String::new();
+    for c in clean_line(s).trim().chars() {
+        if matches!(c, '\\' | '|' | '[' | ']' | '<' | '>' | '`' | '*' | '_' | '#') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// A list of threads as a Markdown table.
+pub fn threads_markdown(list: &[ThreadSummary]) -> String {
+    let mut out = String::from("| ID | From | Subject | Folder | Date |\n|---|---|---|---|---|");
+    for t in list {
+        let mut subject = md(&t.subject);
+        if t.unread {
+            subject = format!("**{subject}**");
+        }
+        if t.message_count > 1 {
+            subject.push_str(&format!(" ({})", t.message_count));
+        }
+        out.push_str(&format!(
+            "\n| `{}` | {} | {subject} | {} | {} |",
+            clean_line(&t.id).replace(['`', '|'], ""),
+            md(&t.sender().unwrap_or_default()),
+            md(&t.folder),
+            md(&long_time(t.last_at)),
+        ));
+    }
+    out
+}
+
+/// A thread as a Markdown document: its subject, then each message under its sender, with its body as text.
+pub fn thread_markdown(detail: &ThreadDetail) -> String {
+    let t = &detail.thread;
+    let mut out = format!("# {}\n\n`{}`", md(&t.subject), clean_line(&t.id).replace('`', ""));
+    for m in &detail.messages {
+        out.push_str(&format!(
+            "\n\n## {}{}\n\n",
+            md(&m.from.formatted()),
+            if m.outgoing { " (sent)" } else { "" }
+        ));
+        if m.unverified() {
+            out.push_str("**Sender not verified: the From address may be forged.**\n\n");
+        }
+        out.push_str(&format!("- To: {}\n", md(&format_addresses(&m.to))));
+        if !m.cc.is_empty() {
+            out.push_str(&format!("- Cc: {}\n", md(&format_addresses(&m.cc))));
+        }
+        out.push_str(&format!("- Date: {}\n", md(&long_time(m.date))));
+        for a in m.attachments.iter().filter(|a| !a.inline) {
+            out.push_str(&format!(
+                "- Attachment: {} ({}) `{}`\n",
+                md(&a.filename),
+                human_size(a.size),
+                clean_line(&a.id).replace('`', "")
+            ));
+        }
+        out.push('\n');
+        out.push_str(clean(m.plain_text().trim()).as_str());
+    }
+    out
+}
+
 pub fn screener(list: &[PendingSender]) -> String {
     let w = width();
     list.iter()

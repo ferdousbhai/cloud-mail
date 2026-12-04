@@ -76,11 +76,13 @@ pub enum Mode {
     Ids,
     /// Only the number of results.
     Count,
+    /// Markdown for another document: a table for a list of threads, a document for a thread.
+    Markdown,
 }
 
 impl Mode {
     pub fn is_machine(self) -> bool {
-        self != Mode::Human
+        !matches!(self, Mode::Human | Mode::Markdown)
     }
 }
 
@@ -133,6 +135,8 @@ pub struct Response {
     pub human: String,
     /// IDs for `--ids-only`; `--count` uses their number when set, else the length of `data`.
     pub ids: Option<Vec<String>>,
+    /// Markdown for `--markdown`, from the commands that have a table or a document to give.
+    pub markdown: Option<String>,
     /// The command already wrote its output (raw bytes, a stream); print nothing more.
     pub silent: bool,
 }
@@ -155,6 +159,11 @@ impl Response {
 
     pub fn human(mut self, text: impl Into<String>) -> Self {
         self.human = text.into();
+        self
+    }
+
+    pub fn markdown(mut self, text: impl Into<String>) -> Self {
+        self.markdown = Some(text.into());
         self
     }
 
@@ -217,13 +226,15 @@ impl Response {
                     pretty(&self.data)
                 }
             },
-            Mode::Human => {
+            // A command with no table or document of its own prints its usual text, which is Markdown too.
+            Mode::Markdown if self.markdown.is_some() => terminal_safe(self.markdown.as_deref().unwrap_or_default()),
+            Mode::Human | Mode::Markdown => {
                 let mut out = terminal_safe(if self.human.trim().is_empty() {
                     &self.summary
                 } else {
                     &self.human
                 });
-                if !self.breadcrumbs.is_empty() && stdout_is_tty() {
+                if !self.breadcrumbs.is_empty() && stdout_is_tty() && mode == Mode::Human {
                     out.push_str("\n\n");
                     out.push_str(&dim("Next:"));
                     for b in &self.breadcrumbs {
@@ -416,7 +427,7 @@ impl Response {
         if warnings.is_empty() {
             return self;
         }
-        if mode == Mode::Human {
+        if !mode.is_machine() {
             for w in warnings {
                 // The message already names the account ("HEY: …", "Gmail: …").
                 eprintln!(

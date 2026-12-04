@@ -53,6 +53,8 @@ fn mode_for(g: &cli::GlobalArgs) -> Mode {
         Mode::Quiet
     } else if g.json {
         Mode::Json
+    } else if g.markdown {
+        Mode::Markdown
     } else if g.styled || output::stdout_is_tty() {
         Mode::Human
     } else {
@@ -69,6 +71,7 @@ fn mode_from_raw_args() -> Mode {
         quiet: has("--quiet"),
         ids_only: has("--ids-only"),
         count: has("--count"),
+        markdown: has("--markdown"),
         styled: has("--styled"),
     })
 }
@@ -167,6 +170,7 @@ fn dispatch(ctx: &Ctx, command: Option<Command>) -> CliResult {
         Command::Account(a) => accounts::account(ctx, a),
         Command::Setup(a) => setup::run(&a, ctx.interactive()),
         Command::Init(a) => init::run(ctx, &a),
+        Command::Help { words } => docs::help(&words),
         Command::Commands => Ok(admin::commands()),
         Command::AgentGuide => {
             let guide = docs::agent_guide();

@@ -7,7 +7,7 @@ use std::path::PathBuf;
     version,
     about = "Email on your own domains, plus Gmail, iCloud Mail and HEY, from the terminal",
     long_about = "cloudmail reads, screens and sends mail through your cloudmail worker (Cloudflare Email Service) and any linked HEY, Gmail and iCloud Mail accounts.\n\
-                  Output is human-readable on a terminal and a JSON envelope when piped; see `cloudmail agent-guide`.",
+                  Output is human-readable on a terminal and a JSON envelope when piped; see `cloudmail help output`.",
     disable_help_subcommand = true
 )]
 pub struct Cli {
@@ -32,6 +32,9 @@ pub struct GlobalArgs {
     /// Output only the number of results
     #[arg(long, global = true)]
     pub count: bool,
+    /// Output Markdown: a table for a list of threads, a document for a thread
+    #[arg(long, global = true)]
+    pub markdown: bool,
     /// Force human-readable output even when piped
     #[arg(long, global = true)]
     pub styled: bool,
@@ -107,6 +110,12 @@ pub enum Command {
     /// Deploy (or update) your own mail service on Cloudflare: `cloudmail setup you@yourdomain.com` (invited? use `connect`)
     Setup(SetupArgs),
 
+    /// Help for a command, or a topic: output, exit-codes, environment
+    Help {
+        /// A topic (output, exit-codes, environment) or a command (`thread read`); none for the overview
+        #[arg(value_name = "TOPIC|COMMAND")]
+        words: Vec<String>,
+    },
     /// List every command with its arguments, flags and examples
     Commands,
     /// Print a guide for AI agents: envelope, exit codes and common workflows

@@ -277,6 +277,16 @@ pub const EXAMPLES: &[(&str, &[&str])] = &[
             "cloudmail setup hi@example.com --yes --account 0123456789abcdef0123456789abcdef --json",
         ],
     ),
+    (
+        "help",
+        &[
+            "cloudmail help",
+            "cloudmail help output",
+            "cloudmail help exit-codes",
+            "cloudmail help environment",
+            "cloudmail help thread read",
+        ],
+    ),
     ("commands", &["cloudmail commands", "cloudmail commands --json"]),
     ("agent-guide", &["cloudmail agent-guide"]),
     ("skill", &["cloudmail skill", "cloudmail skill > SKILL.md"]),
@@ -297,28 +307,199 @@ fn sub_path(prefix: &str, name: &str) -> String {
     }
 }
 
-/// Adds an "Examples:" section to every command's long help.
+/// The root help's headings, with each command under one and what it is in a few words (a test holds every
+/// command to exactly one heading).
+pub const GROUPS: &[(&str, &[(&str, &str)])] = &[
+    (
+        "CORE COMMANDS",
+        &[
+            ("open", "Open the desktop app"),
+            ("inbox", "List threads in the Inbox"),
+            ("search", "Search mail by words and refinements"),
+            ("thread", "Read, archive, mark and delete threads"),
+            ("reply", "Reply to a thread"),
+            ("compose", "Write and send a new message"),
+            ("screener", "Decide who gets to email you"),
+        ],
+    ),
+    (
+        "MAIL",
+        &[
+            ("archive", "List archived threads"),
+            ("sent", "List threads you have sent mail in"),
+            ("blocked", "List threads from blocked senders"),
+            ("threads", "List threads in any folder"),
+            ("attachment", "List and save files from a thread"),
+            ("raw", "Download a message's original .eml"),
+            ("watch", "Stream new and updated threads as they arrive"),
+        ],
+    ),
+    (
+        "ORGANIZE",
+        &[
+            ("senders", "List everyone screened in or out, and where"),
+            ("mailbox", "Manage the addresses you receive and send at"),
+            ("settings", "View and change worker settings (forwarding)"),
+        ],
+    ),
+    (
+        "ACCOUNT & SYSTEM",
+        &[
+            ("init", "Get started: an invite, your own domains, linked accounts"),
+            ("status", "Show configuration, worker health and mailbox counts"),
+            ("account", "Link Gmail, iCloud Mail and HEY accounts"),
+            ("connect", "Connect to a worker with an invite link"),
+            ("machine", "Use your mail on another machine of yours"),
+            ("user", "Invite, list and revoke users (admin)"),
+            ("setup", "Deploy or update your own worker on Cloudflare"),
+            ("config", "View and change the local config file"),
+            ("skill", "Print or install the agent skill"),
+            ("agent-guide", "Print a guide for AI agents"),
+            ("commands", "List every command with flags and examples"),
+            ("help", "Help for a command or a topic"),
+        ],
+    ),
+];
+
+/// Topics of `cloudmail help <topic>`, each a part of `agent-guide` under its own name.
+pub const TOPICS: &[(&str, &str)] = &[
+    ("output", "Output formats and filtering"),
+    ("exit-codes", "Exit status and error kinds"),
+    ("environment", "Environment variable reference"),
+];
+
+const ROOT_EXAMPLES: &[&str] = &[
+    "cloudmail inbox --unread",
+    "cloudmail search invoice --from jane@example.com --date last_30_days",
+    "cloudmail thread read t_ad7e6e0b172e481aaa3c --markdown",
+    "cloudmail reply t_ad7e6e0b172e481aaa3c -m \"Sounds good.\"",
+    "cloudmail screener approve alice@example.com",
+];
+
+fn section(out: &mut String, heading: &str, rows: &[(String, String)]) {
+    let width = rows.iter().map(|(name, _)| name.chars().count()).max().unwrap_or(0);
+    out.push_str(&format!("\n{heading}\n"));
+    for (name, what) in rows {
+        out.push_str(format!("  {name:<width$}  {what}").trim_end());
+        out.push('\n');
+    }
+}
+
+fn pairs(rows: &[(&str, &str)]) -> Vec<(String, String)> {
+    rows.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+}
+
+/// The root help: commands under headings, the help topics, the flags every command takes, and where to
+/// learn more.
+pub fn root_help(root: &Command) -> String {
+    let mut out = String::from(
+        "Read, screen and send mail on your own domains, with Gmail, iCloud Mail and HEY alongside.\n\nUSAGE\n  cloudmail <command> [flags]\n  cloudmail open          Open the desktop app\n",
+    );
+    for (heading, commands) in GROUPS {
+        section(&mut out, heading, &pairs(commands));
+    }
+    section(&mut out, "HELP TOPICS", &pairs(TOPICS));
+    let mut flags: Vec<(String, String)> = root
+        .get_arguments()
+        .filter(|a| a.is_global_set())
+        .filter_map(|a| Some((format!("--{}", a.get_long()?), a.get_help()?.to_string())))
+        .collect();
+    flags.push(("-h, --help".into(), "Show help".into()));
+    flags.push(("-V, --version".into(), "Show version".into()));
+    section(&mut out, "FLAGS", &flags);
+    out.push_str("\nEXAMPLES\n");
+    for e in ROOT_EXAMPLES {
+        out.push_str(&format!("  $ {e}\n"));
+    }
+    section(
+        &mut out,
+        "LEARN MORE",
+        &pairs(&[
+            ("cloudmail commands", "List all available commands"),
+            ("cloudmail help <topic>", "Read a help topic"),
+            ("cloudmail <command> --help", "Help for any command"),
+            ("cloudmail agent-guide", "Everything an agent needs, in one page"),
+        ]),
+    );
+    out
+}
+
+/// Every command's help in one shape: what it is, USAGE, COMMANDS, ARGUMENTS, FLAGS, EXAMPLES and LEARN MORE.
 pub fn with_examples(cmd: Command) -> Command {
     fn walk(mut cmd: Command, prefix: &str) -> Command {
         let names: Vec<String> = cmd.get_subcommands().map(|c| c.get_name().to_string()).collect();
         for name in names {
             let path = sub_path(prefix, &name);
             cmd = cmd.mut_subcommand(&name, |sub| {
-                let sub = match examples_for(&path) {
-                    Some(ex) => {
-                        let text = ex.iter().map(|e| format!("  {e}")).collect::<Vec<_>>().join("\n");
-                        sub.after_long_help(format!("Examples:\n{text}"))
+                let mut template = String::from("{about}\n\nUSAGE\n  {usage}\n");
+                if sub.has_subcommands() {
+                    template.push_str("\nCOMMANDS\n{subcommands}\n");
+                }
+                if sub.get_positionals().next().is_some() {
+                    template.push_str("\nARGUMENTS\n{positionals}\n");
+                }
+                template.push_str("\nFLAGS\n{options}{after-help}");
+                let mut after = String::new();
+                if let Some(ex) = examples_for(&path) {
+                    after.push_str("EXAMPLES\n");
+                    for e in ex {
+                        after.push_str(&format!("  $ {e}\n"));
                     }
-                    None => sub,
+                }
+                let more = if sub.has_subcommands() {
+                    format!("cloudmail {path} <command> --help")
+                } else {
+                    "cloudmail help output".to_string()
                 };
-                walk(sub, &path)
+                if !after.is_empty() {
+                    after.push('\n');
+                }
+                after.push_str(&format!("LEARN MORE\n  {more}"));
+                walk(sub.help_template(template).after_help(after), &path)
             });
         }
         cmd
     }
-    walk(cmd, "").after_long_help(
-        "Output: human-readable on a terminal, a JSON envelope when piped (--json forces it).\n\
-         Run `cloudmail commands` for every command with examples, `cloudmail agent-guide` for scripting.",
+    // The flags every command takes come after its own.
+    let globals: Vec<clap::Id> = cmd
+        .get_arguments()
+        .filter(|a| a.is_global_set())
+        .map(|a| a.get_id().clone())
+        .collect();
+    let mut cmd = cmd;
+    for (i, id) in globals.into_iter().enumerate() {
+        cmd = cmd.mut_arg(id, |a| a.display_order(1000 + i));
+    }
+    let cmd = walk(cmd, "");
+    let help = root_help(&cmd);
+    cmd.override_help(help)
+}
+
+/// What `cloudmail help …` prints: the root help, a topic, or a command's own help.
+pub fn help(words: &[String]) -> CliResult {
+    let mut root = with_examples(<crate::cli::Cli as clap::CommandFactory>::command());
+    root.build();
+    let said = |text: String, summary: &str| Ok(Response::new(&text, summary).human(text));
+    if words.is_empty() {
+        return said(root.render_help().to_string().trim_end().to_string(), "cloudmail help");
+    }
+    if let [word] = words
+        && let Some(text) = topic(word)
+    {
+        return said(text, &format!("cloudmail help {word}"));
+    }
+    let mut cmd = &mut root;
+    for word in words {
+        cmd = cmd.find_subcommand_mut(word).ok_or_else(|| {
+            CliError::usage(format!("no help for `{}`", words.join(" "))).hint(format!(
+                "topics: {}; commands: `cloudmail commands`",
+                TOPICS.iter().map(|(t, _)| *t).collect::<Vec<_>>().join(", ")
+            ))
+        })?;
+    }
+    said(
+        cmd.render_help().to_string().trim_end().to_string(),
+        &format!("cloudmail {} help", words.join(" ")),
     )
 }
 
@@ -425,15 +606,7 @@ pub fn commands_text(tree: &Value) -> String {
     out.trim_end().to_string()
 }
 
-const AGENT_GUIDE: &str = r#"# cloudmail for agents
-
-cloudmail is a CLI for a personal email service running on Cloudflare (a "worker"). It reads, screens
-and sends mail. Everything is non-interactive when stdout is not a terminal. One worker can serve a few
-people: its admin deployed it with `setup` and invites others, who `connect` with a link.
-
-## Output
-
-When stdout is piped, every command prints one JSON envelope:
+const OUTPUT_TOPIC: &str = r#"When stdout is piped, every command prints one JSON envelope:
 
     {"ok": true, "data": ..., "summary": "3 threads in inbox",
      "breadcrumbs": [{"action": "read", "command": "cloudmail thread read <id>", "description": "..."}],
@@ -442,10 +615,13 @@ When stdout is piped, every command prints one JSON envelope:
 - `breadcrumbs` suggest the next commands; placeholders look like `<id>`.
 - `--quiet` prints only `data`; `--ids-only` prints one ID per line; `--count` prints a number.
 - `--json` forces the envelope on a terminal; `--styled` forces human text when piped.
+- `--markdown` prints Markdown for another document: a table for a list of threads (inbox, search, …), a
+  document for `thread read`. Other commands print their usual text.
 - Two exceptions: `cloudmail watch` streams one JSON object per line (JSONL), and `cloudmail skill`
   prints its SKILL.md as plain markdown; neither has an envelope.
+"#;
 
-A command exits 0 when it did what it was asked and 1 on any failure. The error goes to stderr, never stdout: as
+const EXIT_CODES_TOPIC: &str = r#"A command exits 0 when it did what it was asked and 1 on any failure. The error goes to stderr, never stdout: as
 `{"ok": false, "error": {"code": "...", "kind": "...", "message": "...", "hint": "..."}}` when stderr is read by a
 program (JSON modes), as `error: ...` text on a terminal. `kind` is the broad class, for deciding what to do next:
 
@@ -456,7 +632,34 @@ program (JSON modes), as `error: ...` text on a terminal. `kind` is the broad cl
 Error codes: usage, not_configured, unauthorized, not_found, bad_request, api_error, network_error,
 bad_response, worker_outdated, confirmation_required, cancelled, not_logged_in, not_installed, account_unauthorized,
 account_unavailable, error.
+"#;
 
+const ENVIRONMENT_TOPIC: &str = r#"Environment variables cloudmail reads:
+
+| variable | what it does |
+|----------|--------------|
+| CLOUDMAIL_API_URL, CLOUDMAIL_API_TOKEN | the worker to use, over the config file and the keyring |
+| CLOUDFLARE_API_TOKEN | `setup` and `--route`: a Cloudflare API token, instead of `npx cf auth login` |
+| CLOUDFLARE_ACCOUNT_ID | `setup` and `init`: the Cloudflare account, as `--account` |
+| CLOUDMAIL_GOOGLE_CLIENT_ID, CLOUDMAIL_GOOGLE_CLIENT_SECRET | Gmail: your own Google OAuth client, as `--client-id`/`--client-secret` |
+| CLOUDMAIL_HEY_COMMAND, CLOUDMAIL_GWS_COMMAND | the `hey` and `gws` commands to run, when not the ones on PATH |
+| CLOUDMAIL_BROWSER | the browser a Gmail sign-in opens in |
+| CLOUDMAIL_APP | the desktop app `cloudmail open` starts |
+| VISUAL, EDITOR | the editor `compose` and `reply` open for a body at a terminal |
+| NO_COLOR | no bold or dim text |
+| COLUMNS | the width lists are drawn to (60 to 200) |
+"#;
+
+const AGENT_GUIDE: &str = r#"# cloudmail for agents
+
+cloudmail is a CLI for a personal email service running on Cloudflare (a "worker"). It reads, screens
+and sends mail. Everything is non-interactive when stdout is not a terminal. One worker can serve a few
+people: its admin deployed it with `setup` and invites others, who `connect` with a link.
+
+## Output
+
+{OUTPUT}
+{EXIT_CODES}
 ## Concepts
 
 - Threads (IDs `t_…`) contain messages (`m_…`), which have attachments (`a_…`). Times are Unix ms.
@@ -631,19 +834,41 @@ browser, or icloud-session's window for iCloud), `account_unavailable` (kind `un
 missing or failing, or Google or iCloud unreachable), or `not_found`. Linked accounts can't delete threads from here, HEY gives out no raw .eml,
 and `watch` follows your worker only.
 
+## Environment
+
+{ENVIRONMENT}
 Destructive commands (`thread delete`, `mailbox remove`) need `--yes` when not on a terminal.
 `thread delete` of a linked account's thread moves it to that account's Trash instead (no `--yes`).
 `cloudmail commands --json` lists every command, flag and example; `cloudmail skill install` installs
 a short agent skill for Claude Code, Codex and others.
 "#;
 
-pub fn agent_guide() -> String {
+fn kind_rows(text: &str) -> String {
     let rows = Kind::ALL
         .iter()
         .map(|k| format!("| {} | {} |", k.as_str(), k.meaning()))
         .collect::<Vec<_>>()
         .join("\n");
-    AGENT_GUIDE.replace("{KIND_ROWS}", &rows)
+    text.replace("{KIND_ROWS}", &rows)
+}
+
+/// A help topic's text: the part of the guide of that name, said once and printed in both.
+pub fn topic(name: &str) -> Option<String> {
+    Some(match name {
+        "output" => OUTPUT_TOPIC.to_string(),
+        "exit-codes" => kind_rows(EXIT_CODES_TOPIC),
+        "environment" => ENVIRONMENT_TOPIC.to_string(),
+        _ => return None,
+    })
+}
+
+pub fn agent_guide() -> String {
+    kind_rows(
+        &AGENT_GUIDE
+            .replace("{OUTPUT}", OUTPUT_TOPIC)
+            .replace("{EXIT_CODES}", EXIT_CODES_TOPIC)
+            .replace("{ENVIRONMENT}", ENVIRONMENT_TOPIC),
+    )
 }
 
 /// This CLI's embedded skill, installed with the shared `agent_skill` convention.
@@ -789,8 +1014,9 @@ mod tests {
                 .any(|a| a["long"] == "--json")
         );
         assert!(
-            commands_text(&tree)
-                .contains("\nGlobal flags: --json  --quiet  --ids-only  --count  --styled\n\nExit codes:\n")
+            commands_text(&tree).contains(
+                "\nGlobal flags: --json  --quiet  --ids-only  --count  --markdown  --styled\n\nExit codes:\n"
+            )
         );
     }
 
@@ -814,6 +1040,31 @@ mod tests {
                 .any(|n| all.contains(&words[..n].join(" ")));
             assert!(found, "skill names an unknown command: {line}");
         }
+    }
+
+    #[test]
+    fn root_help_puts_every_command_under_one_heading() {
+        let root = with_examples(crate::cli::Cli::command());
+        let grouped: Vec<&str> = GROUPS
+            .iter()
+            .flat_map(|(_, c)| c.iter().map(|(name, _)| *name))
+            .collect();
+        for sub in root.get_subcommands() {
+            let n = grouped.iter().filter(|g| **g == sub.get_name()).count();
+            assert_eq!(n, 1, "`{}` is under {n} headings", sub.get_name());
+        }
+        assert_eq!(
+            grouped.len(),
+            root.get_subcommands().count(),
+            "a heading lists a command that isn't one"
+        );
+        let help = root_help(&root);
+        for (topic, _) in TOPICS {
+            assert!(help.contains(&format!("\n  {topic} ")), "{topic}");
+            let text = super::topic(topic).unwrap();
+            assert!(agent_guide().contains(&text), "the guide says what `help {topic}` says");
+        }
+        assert!(topic("nonsense").is_none());
     }
 
     #[test]
