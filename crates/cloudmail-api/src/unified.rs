@@ -30,6 +30,7 @@ use crate::config::Config;
 use crate::error::{Error, ErrorKind, Result};
 use crate::provider::{self, AccountWarning, ExtraFolder, Provider};
 use crate::screening::{APPROVED, BLOCKED, Lists};
+use crate::search::{Found, SearchQuery};
 use crate::types::*;
 
 pub const DUPLICATE_WINDOW_MS: i64 = 15 * 60 * 1000;
@@ -118,6 +119,8 @@ pub struct Listing {
     pub duplicates_hidden: usize,
     /// The worker returned a full page, so there may be more.
     pub more: bool,
+    /// What an account could not do as a search asked.
+    pub notes: Vec<String>,
 }
 
 /// Subject without reply/forward prefixes, for matching copies.
@@ -302,6 +305,7 @@ impl Mail {
             warnings,
             duplicates_hidden: hidden,
             more,
+            notes: Vec::new(),
         })
     }
 
@@ -572,39 +576,70 @@ impl Mail {
         Ok((out, places, warnings))
     }
 
-    /// Full-text search across the worker and every account.
-    pub fn search(&self, query: &str, limit: u32) -> Result<Listing> {
-        let q = ThreadQuery {
-            folder: "all".into(),
-            q: Some(query.to_string()),
-            limit,
-            ..Default::default()
-        };
+    /// Full-text search, with refinements, across the worker and every account.
+    pub fn search(&self, q: &SearchQuery) -> Result<Listing> {
         if !self.has_accounts() {
             return Ok(Listing {
-                threads: self.worker()?.list_threads(&q)?,
+                threads: self.worker()?.search_threads(q)?,
                 warnings: self.broken.clone(),
                 ..Default::default()
             });
         }
-        let (worker, (extra, mut warnings, hidden)) = std::thread::scope(|s| {
-            let extra = s.spawn(|| self.accounts_search(query, limit));
-            let worker = self.client.as_ref().map_or(Ok(Vec::new()), |c| c.list_threads(&q));
+        let (worker, (extra, mut warnings, hidden, notes)) = std::thread::scope(|s| {
+            let extra = s.spawn(|| self.accounts_search(q));
+            let worker = self.client.as_ref().map_or(Ok(Vec::new()), |c| c.search_threads(q));
             (worker, extra.join().unwrap_or_default())
         });
         warnings.extend(self.broken.iter().cloned());
+        let mut notes = notes;
+        // An older worker cannot do a refinement: the accounts' mail is still shown, and the summary says
+        // whose is missing and how to get it.
+        let worker = match worker {
+            Err(e) if e.kind == ErrorKind::WorkerOutdated => {
+                notes.insert(0, format!("your own mail was not searched: {}", e.message));
+                Vec::new()
+            }
+            other => other?,
+        };
         Ok(Listing {
-            threads: merge(worker?, extra, limit),
+            threads: merge(worker, extra, q.limit),
             warnings,
             duplicates_hidden: hidden,
             more: false,
+            notes,
         })
     }
 
-    pub fn accounts_search(&self, query: &str, limit: u32) -> (Vec<ThreadSummary>, Vec<AccountWarning>, usize) {
-        let (results, decisions) = self.with_decisions("search", || self.each_account(|p| p.search(query, limit)));
-        let results = self.screen(results, "search", decisions);
-        self.collect(results, true)
+    /// The linked accounts' part of a search: their threads, the accounts that failed, how many copies of
+    /// worker mail were left out, and what an account could not do as asked.
+    pub fn accounts_search(&self, q: &SearchQuery) -> (Vec<ThreadSummary>, Vec<AccountWarning>, usize, Vec<String>) {
+        // Screened as the folder asked for is: `--in inbox` leaves out mail still waiting in the Screener.
+        let folder = q.folder.as_deref().unwrap_or("search");
+        let (found, decisions) = self.with_decisions(folder, || {
+            self.each_account(|p| {
+                if q.folder.as_deref().is_some_and(|f| !p.has_folder(f)) {
+                    return Ok(Found {
+                        threads: Vec::new(),
+                        notes: vec![format!("{} has no {folder} folder, so it was not searched", p.label())],
+                    });
+                }
+                p.search(q)
+            })
+        });
+        let mut notes = Vec::new();
+        let results = found
+            .into_iter()
+            .map(|(name, r)| {
+                let threads = r.map(|found| {
+                    notes.extend(found.notes);
+                    found.threads
+                });
+                (name, threads)
+            })
+            .collect();
+        let results = self.screen(results, folder, decisions);
+        let (threads, warnings, hidden) = self.collect(results, true);
+        (threads, warnings, hidden, notes)
     }
 
     fn each_account<T: Send>(&self, f: impl Fn(&dyn Provider) -> Result<T> + Sync) -> Vec<(String, Result<T>)> {

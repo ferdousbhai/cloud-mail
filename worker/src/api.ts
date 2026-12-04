@@ -149,12 +149,114 @@ async function loadMessages(env: Env, where: string, bind: unknown[]) {
 const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
 
 function ftsQuery(q: string): string {
+  return ftsWords(q).join(" ");
+}
+
+/** The search refinements of `GET /api/threads`, each a query parameter. */
+const REFINEMENTS = ["from", "to", "subject", "exact", "any", "none", "date_since", "date_before", "in", "attachment"] as const;
+
+/**
+ * Kinds of attached file (HEY's names), told apart by MIME type or file extension. The extensions are the
+ * CLI's `AttachmentKind::extensions` (crates/cloudmail-api/src/search.rs), which asks Gmail for the same.
+ */
+const ATTACHMENT_KINDS: Record<string, { mime: string[]; ext: string[] }> = {
+  any: { mime: [], ext: [] },
+  images: { mime: ["image/%"], ext: ["jpg", "jpeg", "png", "gif", "webp", "heic", "svg", "bmp", "tiff"] },
+  pdfs: { mime: ["application/pdf"], ext: ["pdf"] },
+  calendar_invites: { mime: ["text/calendar"], ext: ["ics"] },
+  documents: {
+    mime: ["application/msword", "application/vnd.openxmlformats-officedocument.wordprocessingml%", "application/vnd.oasis.opendocument.text", "application/rtf", "text/rtf"],
+    ext: ["doc", "docx", "odt", "rtf", "txt", "md", "pages"],
+  },
+  spreadsheets: {
+    mime: ["application/vnd.ms-excel", "application/vnd.openxmlformats-officedocument.spreadsheetml%", "application/vnd.oasis.opendocument.spreadsheet", "text/csv"],
+    ext: ["xls", "xlsx", "ods", "csv", "numbers"],
+  },
+  presentations: {
+    mime: ["application/vnd.ms-powerpoint", "application/vnd.openxmlformats-officedocument.presentationml%", "application/vnd.oasis.opendocument.presentation"],
+    ext: ["ppt", "pptx", "odp", "key"],
+  },
+  media: { mime: ["audio/%", "video/%"], ext: ["mp3", "m4a", "wav", "ogg", "flac", "mp4", "mov", "m4v", "mkv", "webm", "avi"] },
+  zip_files: {
+    mime: ["application/zip", "application/x-zip-compressed", "application/gzip", "application/x-tar", "application/x-7z-compressed", "application/vnd.rar"],
+    ext: ["zip", "gz", "tgz", "tar", "7z", "rar"],
+  },
+};
+
+/** An FTS5 term a word: quoted, so nothing in it is syntax, and matched as a prefix. */
+function ftsWords(q: string): string[] {
   return q
     .split(/\s+/)
     .map((w) => w.replace(/"/g, ""))
     .filter(Boolean)
-    .map((w) => `"${w}"*`)
-    .join(" ");
+    .map((w) => `"${w}"*`);
+}
+
+/**
+ * The conditions a message must meet for a refined search, and the one its thread must (`folder`); an
+ * error message for a value that isn't one. Text is found with instr(), not LIKE: D1 takes LIKE patterns
+ * of at most 50 bytes.
+ */
+function refine(p: URLSearchParams, q: string | undefined): { folder: string; where: string[]; binds: (string | number)[] } | string {
+  const value = (name: (typeof REFINEMENTS)[number]) => p.get(name)?.trim() ?? "";
+  const where: string[] = [];
+  const binds: (string | number)[] = [];
+  const fts = "SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?";
+
+  const match: string[] = [...ftsWords(q ?? "")];
+  const subject = ftsWords(value("subject"));
+  if (subject.length) match.push(`subject : (${subject.join(" ")})`);
+  const exact = value("exact").replace(/"/g, "").trim();
+  if (exact) match.push(`"${exact}"`);
+  const any = ftsWords(value("any"));
+  if (any.length) match.push(`(${any.join(" OR ")})`);
+  if (match.length) {
+    where.push(`m.rowid IN (${fts})`);
+    binds.push(match.join(" AND "));
+  }
+  const none = ftsWords(value("none"));
+  if (none.length) {
+    where.push(`m.rowid NOT IN (${fts})`);
+    binds.push(none.join(" OR "));
+  }
+
+  const contains = (columns: string[], text: string) => {
+    where.push(`(${columns.map((c) => `instr(lower(coalesce(${c}, '')), ?) > 0`).join(" OR ")})`);
+    binds.push(...columns.map(() => text.toLowerCase()));
+  };
+  if (value("from")) contains(["m.from_email", "m.from_name"], value("from"));
+  if (value("to")) contains(["m.to_json", "m.cc_json", "m.envelope_to"], value("to"));
+
+  for (const [name, op] of [["date_since", ">"], ["date_before", "<"]] as const) {
+    if (!value(name)) continue;
+    const time = Number(value(name));
+    if (!Number.isFinite(time)) return `${name} must be a time in Unix milliseconds`;
+    where.push(`m.date ${op} ?`);
+    binds.push(time);
+  }
+
+  let folder = "folder != 'blocked'";
+  switch (value("in")) {
+    case "":
+      break;
+    case "inbox":
+    case "archive":
+      folder = `folder = '${value("in")}'`;
+      break;
+    case "sent":
+      where.push("m.outgoing = 1");
+      break;
+    default:
+      return "in must be inbox, archive or sent";
+  }
+
+  if (value("attachment")) {
+    const kind = ATTACHMENT_KINDS[value("attachment")];
+    if (!kind) return `attachment must be one of: ${Object.keys(ATTACHMENT_KINDS).join(", ")}`;
+    const tests = [...kind.mime.map((m) => `a.mime_type LIKE '${m}'`), ...kind.ext.map((e) => `lower(a.filename) LIKE '%.${e}'`)];
+    where.push(`EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = m.id AND a.inline = 0${tests.length ? ` AND (${tests.join(" OR ")})` : ""})`);
+  }
+  return { folder, where, binds };
 }
 
 function asRecipient(a: Address) {
@@ -189,6 +291,22 @@ async function listThreads(env: Env, u: Caller, url: URL): Promise<Response> {
   const q = url.searchParams.get("q")?.trim();
   const since = Number(url.searchParams.get("since")) || 0;
   const unread = url.searchParams.get("unread") === "1" ? "AND unread = 1" : "";
+
+  const refinements = REFINEMENTS.filter((name) => url.searchParams.get(name)?.trim());
+  if (refinements.length > 0) {
+    // A search with refinements: threads with a message that meets every one of them (and the words).
+    const refined = refine(url.searchParams, q);
+    if (typeof refined === "string") return error(refined);
+    const found = await env.DB.prepare(
+      `SELECT ${THREAD_COLUMNS} FROM threads WHERE user_id = ? AND ${refined.folder} AND last_at < ? AND last_at > ? ${unread} AND id IN (
+         SELECT m.thread_id FROM messages m WHERE ${["m.user_id = ?", ...refined.where].join(" AND ")}
+       ) ORDER BY last_at DESC LIMIT ?`,
+    )
+      .bind(u.id, before, since, u.id, ...refined.binds, limit)
+      .all<ThreadRow>();
+    // Naming those applied is how a client tells this worker from an older one, which ignored them.
+    return json({ threads: found.results.map(threadSummary), refinements });
+  }
 
   let rows: D1Result<ThreadRow>;
   if (q) {

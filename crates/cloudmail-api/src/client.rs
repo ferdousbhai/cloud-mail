@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use crate::config::Config;
 use crate::error::{Error, ErrorKind, Result};
+use crate::search::SearchQuery;
 use crate::types::*;
 
 const MAX_BODY: u64 = 64 * 1024 * 1024;
@@ -208,6 +209,43 @@ impl Client {
             path.push_str("&unread=1");
         }
         self.get::<Threads>(&path).map(|t| t.threads)
+    }
+
+    /// Full-text search with refinements, everywhere but blocked. Words alone are asked for as before
+    /// (`q`), which every worker answers; a refinement is a parameter of its own, and a worker from
+    /// before them, which would ignore it, is told apart by not naming it among those it applied.
+    pub fn search_threads(&self, q: &SearchQuery) -> Result<Vec<ThreadSummary>> {
+        #[derive(serde::Deserialize)]
+        struct Threads {
+            threads: Vec<ThreadSummary>,
+            #[serde(default)]
+            refinements: Vec<String>,
+        }
+        let mut path = format!("/api/threads?folder=all&limit={}", q.limit.max(1));
+        if !q.words.trim().is_empty() {
+            path.push_str(&format!("&q={}", Self::enc(q.words.trim())));
+        }
+        let params = q.worker_params();
+        for (name, value) in &params {
+            path.push_str(&format!("&{name}={}", Self::enc(value)));
+        }
+        let found = self.get::<Threads>(&path)?;
+        if let Some((missing, _)) = params
+            .iter()
+            .find(|(name, _)| !found.refinements.iter().any(|r| r == name))
+        {
+            let flag = match *missing {
+                "date_since" | "date_before" => "--date, --since and --before".to_string(),
+                name => format!("--{name}"),
+            };
+            return Err(Error::new(
+                ErrorKind::WorkerOutdated,
+                format!(
+                    "your worker is older than this cloudmail and cannot search by {flag}: update it with `cloudmail setup` (invited? its admin runs that)"
+                ),
+            ));
+        }
+        Ok(found.threads)
     }
 
     pub fn thread(&self, id: &str) -> Result<ThreadDetail> {

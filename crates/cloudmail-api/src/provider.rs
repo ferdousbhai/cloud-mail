@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use crate::client::{Client, ThreadQuery};
 use crate::config::AccountConfig;
 use crate::error::{Error, ErrorKind, Result};
+use crate::search::{Found, SearchQuery};
 use crate::types::*;
 
 /// Folders every provider understands. `screener` lists threads waiting there.
@@ -87,7 +88,8 @@ pub trait Provider: Send + Sync {
         ))
     }
     fn threads(&self, q: &ThreadQuery) -> Result<Vec<ThreadSummary>>;
-    fn search(&self, query: &str, limit: u32) -> Result<Vec<ThreadSummary>>;
+    /// Searches everywhere but blocked mail (or in `q.folder`), with what it could not do as asked.
+    fn search(&self, q: &SearchQuery) -> Result<Found>;
     /// A thread with its messages; `html` asks for the original HTML bodies too.
     fn thread(&self, id: &str, html: bool) -> Result<ThreadDetail>;
     /// Moves a thread to "inbox", "archive" or one of the provider's extra folders.
@@ -193,13 +195,8 @@ impl Provider for Client {
         self.list_threads(q)
     }
 
-    fn search(&self, query: &str, limit: u32) -> Result<Vec<ThreadSummary>> {
-        self.list_threads(&ThreadQuery {
-            folder: "all".into(),
-            q: Some(query.into()),
-            limit,
-            ..Default::default()
-        })
+    fn search(&self, q: &SearchQuery) -> Result<Found> {
+        self.search_threads(q).map(Found::from)
     }
 
     fn thread(&self, id: &str, _html: bool) -> Result<ThreadDetail> {

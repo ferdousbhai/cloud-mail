@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use cloudmail_api::text::{
     bare_email, html_to_text, human_size, quote, reply_subject, short_time, split_addresses, unused_path,
 };
-use cloudmail_api::{ErrorKind, Mail, OutgoingAttachment, SendRequest, ThreadDetail, ThreadQuery, ThreadSummary};
+use cloudmail_api::{
+    ErrorKind, Mail, OutgoingAttachment, SearchQuery, SendRequest, ThreadDetail, ThreadQuery, ThreadSummary,
+};
 
 use crate::Ctx;
 use crate::cli::*;
@@ -118,20 +120,102 @@ pub fn list(ctx: &Ctx, folder: Folder, a: &ListArgs) -> CliResult {
     Ok(r.warnings(&listing.warnings, ctx.mode))
 }
 
+/// What `search` was asked, in each provider's terms, and in words for the summary.
+fn search_query(a: &SearchArgs, now_ms: i64) -> CliResult<(SearchQuery, String)> {
+    let given = |v: &Option<String>| {
+        v.as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    let mut q = SearchQuery {
+        from: given(&a.from),
+        to: given(&a.to),
+        subject: given(&a.subject),
+        exact: given(&a.exact),
+        any: given(&a.any),
+        none: given(&a.none),
+        date: given(&a.date),
+        since: a.since,
+        before: a.before,
+        folder: a.folder.map(|f| f.as_str().to_string()),
+        attachment: a.attachment.map(AttachmentKind::kind),
+        ..SearchQuery::words(a.query.join(" ").trim(), a.limit)
+    };
+    if let Some(range) = &q.date {
+        (q.since, q.before) = cloudmail_api::search::date_range(range, now_ms).ok_or_else(|| {
+            CliError::usage(format!("--date {range} is not a date range"))
+                .hint("one of last_7_days, last_30_days, last_90_days, or a year such as 2025")
+        })?;
+    }
+    if q.words.is_empty() && !q.is_refined() {
+        return Err(CliError::usage("nothing to search for").hint(
+            "give words, or a refinement: --from, --to, --subject, --exact, --any, --none, --date, --in, --attachment",
+        ));
+    }
+    let mut said = Vec::new();
+    if !q.words.is_empty() {
+        said.push(format!("\"{}\"", q.words));
+    }
+    for (label, value) in [
+        ("from", &q.from),
+        ("to", &q.to),
+        ("subject", &q.subject),
+        ("exactly", &q.exact),
+        ("any of", &q.any),
+        ("none of", &q.none),
+    ] {
+        if let Some(v) = value {
+            said.push(format!("{label} \"{v}\""));
+        }
+    }
+    match (&q.date, q.since, q.before) {
+        (Some(range), ..) => said.push(format!("date {range}")),
+        (None, since, before) => {
+            said.extend(since.map(|t| format!("since {t}")));
+            said.extend(before.map(|t| format!("before {t}")));
+        }
+    }
+    said.extend(q.folder.as_ref().map(|f| format!("in {f}")));
+    said.extend(q.attachment.map(|k| format!("attachment {}", k.as_str())));
+    Ok((q, said.join(", ")))
+}
+
 pub fn search(ctx: &Ctx, a: &SearchArgs) -> CliResult {
-    let query = a.query.join(" ");
-    let listing = ctx.mail()?.search(&query, a.limit)?;
+    let (q, said) = search_query(a, cloudmail_api::search::now_ms())?;
+    let listing = ctx.mail()?.search(&q)?;
     let threads = listing.threads;
-    let summary = format!("{} matching \"{query}\"", plural(threads.len(), "thread"));
-    let human = render::threads(&threads, true);
+    // What an account could not do as asked is part of the answer, not a footnote to miss.
+    let mut summary = format!("{} matching {said}", plural(threads.len(), "thread"));
+    for note in &listing.notes {
+        summary.push_str(&format!("; {note}"));
+    }
+    let mut human = render::threads(&threads, true);
+    if !threads.is_empty() && !listing.notes.is_empty() {
+        human = format!("{human}\n{}", listing.notes.join("\n"));
+    }
     crate::sources::say(crate::sources::How::Listed, &threads);
     let ids = threads.iter().map(|t| t.id.clone()).collect();
-    Ok(Response::new(&threads, summary)
+    let mut r = Response::new(&threads, summary)
         .human(human)
         .ids(ids)
         .crumbs(thread_crumbs())
-        .meta("query", query)
-        .warnings(&listing.warnings, ctx.mode))
+        .meta("query", &q.words);
+    let refinements: serde_json::Map<String, serde_json::Value> = q
+        .worker_params()
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), json!(value)))
+        .collect();
+    if !refinements.is_empty() {
+        r = r.meta("refinements", refinements);
+    }
+    if !listing.notes.is_empty() {
+        r = r.meta("notes", &listing.notes);
+    }
+    if listing.duplicates_hidden > 0 {
+        r = r.meta("duplicates_hidden", listing.duplicates_hidden);
+    }
+    Ok(r.warnings(&listing.warnings, ctx.mode))
 }
 
 pub fn thread(ctx: &Ctx, cmd: ThreadCommand) -> CliResult {

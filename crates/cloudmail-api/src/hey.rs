@@ -20,6 +20,7 @@ use crate::client::ThreadQuery;
 use crate::config::AccountConfig;
 use crate::error::{Error, ErrorKind, Result};
 use crate::provider::{AccountStatus, ExtraFolder, PrivateDir, Provider, Run, run_command};
+use crate::search::{self, Found, SearchQuery};
 use crate::text::bare_email;
 use crate::types::*;
 
@@ -629,12 +630,72 @@ impl Provider for Hey {
         Ok(list)
     }
 
-    fn search(&self, query: &str, limit: u32) -> Result<Vec<ThreadSummary>> {
-        let data = self.run(&["search", query], None)?;
+    /// `hey search` has every refinement as a flag of the same name. Its dates are named ranges only, so
+    /// `--since`/`--before` ask for the smallest range that holds them, when one does, and are then held
+    /// here to the times of the messages each hit matched.
+    fn search(&self, q: &SearchQuery) -> Result<Found> {
+        let mut args: Vec<String> = vec!["search".into()];
+        if !q.words.trim().is_empty() {
+            args.push(q.words.trim().to_string());
+        }
+        let kind = q.attachment.map(|k| k.as_str().to_string());
+        // The Imbox and Paper Trail are what `inbox` and `archive` are everywhere else here.
+        let folder = q.folder.as_deref().and_then(|f| match f {
+            "inbox" => Some("imbox".to_string()),
+            "archive" => Some("papertrail".to_string()),
+            _ => None,
+        });
+        let mut notes = Vec::new();
+        let timed = q.date.is_none() && (q.since.is_some() || q.before.is_some());
+        let range = match &q.date {
+            Some(named) => Some(named.clone()),
+            None if timed => {
+                let range = q
+                    .since
+                    .and_then(|since| search::covering_range(since, search::now_ms()));
+                if range.is_none() {
+                    notes.push(
+                        "HEY searches by named date ranges only: --since/--before were applied to its first page of matches"
+                            .to_string(),
+                    );
+                }
+                range.map(str::to_string)
+            }
+            None => None,
+        };
+        for (flag, value) in [
+            ("--from", &q.from),
+            ("--to", &q.to),
+            ("--subject", &q.subject),
+            ("--exact", &q.exact),
+            ("--any", &q.any),
+            ("--none", &q.none),
+            ("--date", &range),
+            ("--in", &folder),
+            ("--attachment", &kind),
+        ] {
+            if let Some(v) = value.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+                args.extend([flag.to_string(), v.to_string()]);
+            }
+        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let data = self.run(&args, None)?;
         let hits = data.as_array().ok_or_else(|| self.shape_error("search"))?;
+        let limit = q.limit;
         let known = self.seen.lock().unwrap().clone();
         let mut list: Vec<ThreadSummary> = hits
             .iter()
+            .filter(|h| {
+                let times: Vec<i64> = h["messages"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|m| millis(&m["created_at"]))
+                    .collect();
+                !timed
+                    || times.iter().any(|t| q.in_time(*t))
+                    || (times.is_empty() && q.in_time(millis(&h["updated_at"])))
+            })
             .filter_map(|h| {
                 let topic = h["topic_id"].as_i64()?;
                 if let Some(t) = known.get(&topic) {
@@ -668,7 +729,7 @@ impl Provider for Hey {
             })
             .collect();
         list.truncate(limit.max(1) as usize);
-        Ok(list)
+        Ok(Found { threads: list, notes })
     }
 
     fn thread(&self, id: &str, html: bool) -> Result<ThreadDetail> {

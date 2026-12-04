@@ -242,8 +242,15 @@ cloudmail inbox --unread
 cloudmail thread read <id>
 cloudmail reply <id> -m "Sounds good."
 cloudmail compose --to a@example.com --subject Invoice -m "Attached." --attach invoice.pdf
+cloudmail search invoice --from jane@example.com --date last_30_days --attachment pdfs
 cloudmail watch --folder all  # stream new mail (JSON lines when piped)
 ```
+
+`cloudmail search` takes words, refinements, or both: `--from`, `--to`, `--subject`, `--exact`, `--any`, `--none`,
+`--date` (`last_7_days`, `last_30_days`, `last_90_days`, a year; or `--since`/`--before`), `--in inbox|archive|sent`
+and `--attachment` (`any`, `images`, `pdfs`, `calendar_invites`, `documents`, `spreadsheets`, `presentations`,
+`media`, `zip_files`). The refinements need a worker updated since they were added (run `cloudmail setup` again):
+an older one is left out of a refined search, and the summary says so.
 
 Desktop keys (`?` or `F1` lists them in the app). The single keys do nothing while you type in the search field:
 

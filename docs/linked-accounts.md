@@ -28,7 +28,7 @@ cloudmail account remove hey  # unlink (HEY itself is untouched)
 | Screener | Screener | The Screener; a sender waiting in both shows once, and a yes/no decides both |
 | Sent | Sent | (HEY's CLI has no Sent box) |
 | The Feed, Paper Trail, Set Aside, Reply Later | | the HEY boxes, under a HEY heading in the app (keys 5–8) and `cloudmail threads list --folder feed` etc. |
-| Search | full-text search | HEY search |
+| Search | full-text search | HEY search; `cloudmail search`'s refinements are `hey search`'s flags of the same names (`--in sent` leaves HEY out; `--since`/`--before` use the smallest of its date ranges that holds them, else are applied to its first page of matches) |
 
 HEY threads carry a small **HEY** tag. Reading, replying (from your HEY address), writing from your
 HEY address (pick it in From), marking read/unread, archiving, attachments and Screener decisions
@@ -89,7 +89,7 @@ reads or changes. A second Gmail account links with `cloudmail account add gmail
 | Archive (`e`) | Archive | Gmail's archive: the thread leaves the Inbox, `i` brings it back |
 | Screener | Screener | your Screener decides (see [One Screener](#one-screener-for-gmail-and-icloud-mail)) |
 | Sent | Sent | Sent |
-| Search | full-text search | Gmail search (its own syntax works: `from:ana has:attachment`) |
+| Search | full-text search | Gmail search (its own syntax works: `from:ana has:attachment`); the refinements become its operators (`from:`, `to:`, `subject:`, `"…"`, `{a b}`, `-word`, `after:`/`before:`, `has:attachment`, `filename:`) |
 
 Gmail threads carry a small **Gmail** tag. Reading, replying (threaded in Gmail, from your Gmail
 address), writing from your Gmail address or a verified send-as alias (pick it in From), marking
@@ -131,7 +131,7 @@ write as the name shown there, else your iCloud account's name.
 | Archive (`e`) | Archive | the Archive mailbox; `i` brings a thread back |
 | Screener | Screener | your Screener decides (below) |
 | Sent | Sent | Sent Messages |
-| Search | full-text search | iCloud's own search of the Inbox, Archive and Sent Messages |
+| Search | full-text search | iCloud's own search of the Inbox, Archive and Sent Messages, one text in one field a request (anywhere, sender, recipient, subject): several refinements are several requests, a thread found by all; `--exact` finds its words in any order; an attachment's kind is read from each thread |
 
 iCloud threads carry a small **iCloud** tag; their IDs start with `icloud:`. Reading, replying
 (threaded), writing from any of your iCloud addresses, attachments, marking read/unread, archiving

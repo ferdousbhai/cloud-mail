@@ -15,6 +15,8 @@ pub enum ErrorKind {
     Network,
     /// The worker's response could not be understood.
     Decode,
+    /// The worker is older than this client and lacks what was asked of it.
+    WorkerOutdated,
     /// A linked account (HEY, …) needs signing in again.
     AccountAuth,
     /// A linked account's tool is missing, failed, or answered something unexpected.
@@ -32,6 +34,7 @@ impl ErrorKind {
             ErrorKind::Api => "api_error",
             ErrorKind::Network => "network_error",
             ErrorKind::Decode => "bad_response",
+            ErrorKind::WorkerOutdated => "worker_outdated",
             ErrorKind::AccountAuth => "account_unauthorized",
             ErrorKind::AccountUnavailable => "account_unavailable",
         }

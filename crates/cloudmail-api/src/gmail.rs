@@ -51,6 +51,7 @@ use crate::config::AccountConfig;
 use crate::error::{Error, ErrorKind, Result};
 use crate::provider::{AccountStatus, PrivateDir, Provider, Run, run_command};
 use crate::screening::{self, APPROVED, BLOCKED, Lists, Pieces};
+use crate::search::{self, Found, SearchQuery};
 use crate::text::{bare_email, html_to_text, split_addresses};
 use crate::types::*;
 
@@ -1372,6 +1373,60 @@ impl Gmail {
         params
     }
 
+    /// A search as Gmail's own operators (support.google.com/mail/answer/7190): the words are passed as
+    /// written, so its syntax works in them, and each refinement is the operator of the same meaning.
+    fn search_params(&self, q: &SearchQuery) -> Value {
+        let plain = |v: &Option<String>| v.as_deref().map(search::plain_words).filter(|w| !w.is_empty());
+        let mut words: Vec<String> = Vec::new();
+        let mut label: Option<&str> = None;
+        match q.folder.as_deref() {
+            Some("inbox") => label = Some("INBOX"),
+            Some("sent") => label = Some("SENT"),
+            Some("archive") => words.push("-in:inbox -in:sent -in:draft -in:chats".into()),
+            _ => {}
+        }
+        if !q.words.trim().is_empty() {
+            words.push(q.words.trim().to_string());
+        }
+        for (operator, value) in [("from", &q.from), ("to", &q.to), ("subject", &q.subject)] {
+            if let Some(v) = plain(value) {
+                words.push(format!("{operator}:({})", v.join(" ")));
+            }
+        }
+        if let Some(v) = plain(&q.exact) {
+            words.push(format!("\"{}\"", v.join(" ")));
+        }
+        if let Some(v) = plain(&q.any) {
+            words.push(format!("{{{}}}", v.join(" ")));
+        }
+        for w in plain(&q.none).unwrap_or_default() {
+            words.push(format!("-{w}"));
+        }
+        if let Some(since) = q.since {
+            words.push(format!("after:{}", since.div_euclid(1000)));
+        }
+        if let Some(before) = q.before {
+            words.push(format!("before:{}", before.div_euclid(1000) + 1));
+        }
+        if let Some(kind) = q.attachment {
+            words.push("has:attachment".into());
+            let names: Vec<String> = kind.extensions().iter().map(|e| format!("filename:{e}")).collect();
+            match names.len() {
+                0 => {}
+                1 => words.push(names[0].clone()),
+                _ => words.push(format!("{{{}}}", names.join(" "))),
+            }
+        }
+        let mut params = json!({ "userId": "me", "maxResults": q.limit.clamp(1, LIST_LIMIT) });
+        if let Some(l) = label {
+            params["labelIds"] = json!([l]);
+        }
+        if !words.is_empty() {
+            params["q"] = json!(words.join(" "));
+        }
+        params
+    }
+
     /// A message part tree's text, HTML and attachments.
     fn walk(
         &self,
@@ -1505,10 +1560,13 @@ impl Provider for Gmail {
         Ok(list)
     }
 
-    fn search(&self, query: &str, limit: u32) -> Result<Vec<ThreadSummary>> {
-        let mut list = self.listing(json!({ "userId": "me", "q": query, "maxResults": limit.clamp(1, LIST_LIMIT) }))?;
-        list.truncate(limit.max(1) as usize);
-        Ok(list)
+    fn search(&self, q: &SearchQuery) -> Result<Found> {
+        let archive = q.folder.as_deref() == Some("archive");
+        let mut list = self.listing(self.search_params(q))?;
+        // As in the Archive's own listing: a thread with mail still in the Inbox is not archived.
+        list.retain(|t| !archive || t.folder != "inbox");
+        list.truncate(q.limit.max(1) as usize);
+        Ok(list.into())
     }
 
     fn thread(&self, id: &str, _html: bool) -> Result<ThreadDetail> {

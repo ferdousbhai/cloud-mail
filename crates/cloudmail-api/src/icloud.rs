@@ -14,7 +14,7 @@
 //!   client, which keeps no sync state, always does. Failures carry `{errorCode, errorDescription}`.
 //!   The `mccgateway` key also shows in a `/validate` reply quoted on CSDN (blog.csdn.net, 2024).
 //! - `thread/search` `{responseType: "THREAD_DIGEST", includeFolderStatus, maxResults, before?,
-//!   since?, searchText?, searchType: "anyfield", filters?: {unseen}}` → `threadList[{threadId,
+//!   since?, searchText?, searchType: "anyfield"|"from"|"recipient"|"subject", filters?: {unseen}}` → `threadList[{threadId,
 //!   timestamp, senders?, subject?, flags?, count?, preview?}]`; a thread is unread unless its flags
 //!   hold `\Seen`. Go-iClient (github.com/Johnw7789/Go-iClient, `icloud/mail.go`) captured the same.
 //! - `thread/get` `{threadId, includeLabelIds}` → `messageMetadataList[{uid, folder, messageId,
@@ -58,7 +58,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -68,6 +68,7 @@ use crate::error::{Error, ErrorKind, Result};
 use crate::gmail::{address_from, addresses, format_address, normalize_message_id};
 use crate::provider::{AccountStatus, Provider};
 use crate::screening::{self, APPROVED, BLOCKED, Lists, Pieces};
+use crate::search::{self, AttachmentKind, Found, SearchQuery};
 use crate::session::{self, Reply, Session};
 use crate::text::{bare_email, html_to_text, split_addresses};
 use crate::types::*;
@@ -75,6 +76,8 @@ use crate::types::*;
 pub const INBOX: &str = "INBOX";
 pub const ARCHIVE: &str = "Archive";
 pub const SENT: &str = "Sent Messages";
+/// The `searchType` that looks everywhere in a message.
+const ANYFIELD: &str = "anyfield";
 /// iCloud Mail's Trash, which empties itself after 30 days.
 pub const TRASH: &str = "Deleted Messages";
 /// How long a sign-in in icloud-session's window may take.
@@ -375,7 +378,9 @@ impl Icloud {
         })
     }
 
-    fn search_mailbox(&self, mailbox: &str, q: &ThreadQuery, text: Option<&str>) -> Result<Vec<ThreadSummary>> {
+    /// A mailbox's threads, newest first; `text` is a field (`anyfield`, `from`, `recipient` or `subject`,
+    /// the app's four) and what to find in it.
+    fn search_mailbox(&self, mailbox: &str, q: &ThreadQuery, text: Option<(&str, &str)>) -> Result<Vec<ThreadSummary>> {
         let own: Vec<String> = self
             .load_identities()?
             .into_iter()
@@ -388,9 +393,9 @@ impl Icloud {
         if let Some(since) = q.since {
             body["since"] = json!(since);
         }
-        if let Some(words) = text.map(str::trim).filter(|w| !w.is_empty()) {
+        if let Some((field, words)) = text.map(|(f, w)| (f, w.trim())).filter(|(_, w)| !w.is_empty()) {
             body["searchText"] = json!(words);
-            body["searchType"] = json!("anyfield");
+            body["searchType"] = json!(field);
         }
         if q.unread {
             body["filters"] = json!({ "unseen": true });
@@ -400,6 +405,40 @@ impl Icloud {
             .as_array()
             .ok_or_else(|| self.unexpected("thread/search"))?;
         Ok(list.iter().filter_map(|t| self.summary(t, mailbox, &own)).collect())
+    }
+
+    /// Of these threads, those with an attached file of the kind, a few read at a time.
+    fn with_attachment(&self, list: Vec<ThreadSummary>, kind: AttachmentKind) -> Result<Vec<ThreadSummary>> {
+        let has = |t: &ThreadSummary| -> Result<bool> {
+            let (_, r) = self.thread_ref(&t.id)?;
+            Ok(self.thread_messages(&r.f, &r.t)?.iter().any(|m| {
+                m["parts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|p| kind.matches(&str_of(&p["fileName"])))
+            }))
+        };
+        let mut out = Vec::new();
+        for chunk in list.chunks(8) {
+            let found: Vec<Result<bool>> = std::thread::scope(|s| {
+                let handles: Vec<_> = chunk.iter().map(|t| s.spawn(|| has(t))).collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_else(|_| Err(self.unexpected("thread/get"))))
+                    .collect()
+            });
+            for (t, found) in chunk.iter().zip(found) {
+                match found {
+                    Ok(true) => out.push(t.clone()),
+                    Ok(false) => {}
+                    // A thread gone since the search is left out; anything else stops it.
+                    Err(e) if e.kind == ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Your addresses, as icloud.com's compose From menu lists them, by the app's own rules: the
@@ -712,20 +751,108 @@ impl Provider for Icloud {
         };
         let mut list = Vec::new();
         for mailbox in mailboxes {
-            list.extend(self.search_mailbox(mailbox, q, q.q.as_deref())?);
+            list.extend(self.search_mailbox(mailbox, q, q.q.as_deref().map(|words| (ANYFIELD, words)))?);
         }
         list.sort_by_key(|t| std::cmp::Reverse(t.last_at));
         list.truncate(q.limit.max(1) as usize);
         Ok(list)
     }
 
-    fn search(&self, query: &str, limit: u32) -> Result<Vec<ThreadSummary>> {
-        self.threads(&ThreadQuery {
-            folder: "all".into(),
-            q: Some(query.to_string()),
-            limit,
+    /// iCloud Mail finds one text in one field a request (`thread/search`), within a mailbox and a time.
+    /// So each of the words, `--from`, `--to`, `--subject` and `--exact` is a request and a thread must be
+    /// found by all; `--any` is a request a word, a thread found by one; `--none` leaves out what its
+    /// words find. The kind of an attachment is read from the thread's parts (`thread/get`). `from` finds
+    /// whole names and addresses, not parts of one (seen on the service, 2026-12-04).
+    fn search(&self, q: &SearchQuery) -> Result<Found> {
+        let mailboxes: Vec<&str> = match q.folder.as_deref() {
+            None => vec![INBOX, ARCHIVE, SENT],
+            Some(f) => mailbox_for(f).into_iter().collect(),
+        };
+        let given = |v: &'_ Option<String>| {
+            v.as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+        };
+        let all: Vec<(&str, String)> = [
+            (ANYFIELD, given(&Some(q.words.clone()))),
+            (ANYFIELD, given(&q.exact)),
+            ("from", given(&q.from)),
+            ("recipient", given(&q.to)),
+            ("subject", given(&q.subject)),
+        ]
+        .into_iter()
+        .filter_map(|(field, v)| Some((field, v?)))
+        .collect();
+        let any = q.any.as_deref().map(search::plain_words).unwrap_or_default();
+        let none = q.none.as_deref().map(search::plain_words).unwrap_or_default();
+        // Several requests are narrowed against each other, so each asks for all a request gives.
+        let narrowed = all.len() + any.len() + none.len() > 1 || q.attachment.is_some();
+        let tq = ThreadQuery {
+            before: q.before,
+            since: q.since,
+            limit: if narrowed { LIST_LIMIT } else { q.limit },
             ..Default::default()
-        })
+        };
+        let ids = |list: &[ThreadSummary]| list.iter().map(|t| t.id.clone()).collect::<HashSet<String>>();
+        let mut notes = Vec::new();
+        // Seen on the service itself (2026-12-04): a text of several words finds them in any order.
+        if q.exact.as_deref().is_some_and(|e| e.split_whitespace().count() > 1) {
+            notes.push("iCloud Mail finds the words of --exact in any order, not only as the phrase".to_string());
+        }
+        let mut out = Vec::new();
+        for mailbox in mailboxes {
+            let mut list: Option<Vec<ThreadSummary>> = None;
+            let mut keep = |found: Vec<ThreadSummary>| {
+                list = Some(match list.take() {
+                    None => found,
+                    Some(mut list) => {
+                        let found = ids(&found);
+                        list.retain(|t| found.contains(&t.id));
+                        list
+                    }
+                });
+            };
+            for (field, text) in &all {
+                keep(self.search_mailbox(mailbox, &tq, Some((field, text)))?);
+            }
+            if !any.is_empty() {
+                let mut one = Vec::new();
+                for word in &any {
+                    let found = self.search_mailbox(mailbox, &tq, Some((ANYFIELD, word)))?;
+                    let have = ids(&one);
+                    one.extend(found.into_iter().filter(|t| !have.contains(&t.id)));
+                }
+                keep(one);
+            }
+            let mut list = match list {
+                Some(list) => list,
+                None => self.search_mailbox(mailbox, &tq, None)?,
+            };
+            for word in &none {
+                let found = self.search_mailbox(mailbox, &tq, Some((ANYFIELD, word)))?;
+                if found.len() as u32 >= LIST_LIMIT {
+                    notes.push(format!(
+                        "iCloud Mail: --none left out only the newest {LIST_LIMIT} threads with \"{word}\" in {}",
+                        folder_for(mailbox)
+                    ));
+                }
+                let found = ids(&found);
+                list.retain(|t| !found.contains(&t.id));
+            }
+            match q.attachment {
+                None => {}
+                Some(AttachmentKind::Any) => list.retain(|t| t.has_attachments),
+                Some(kind) => {
+                    list.retain(|t| t.has_attachments);
+                    list = self.with_attachment(list, kind)?;
+                }
+            }
+            out.extend(list);
+        }
+        out.sort_by_key(|t| std::cmp::Reverse(t.last_at));
+        out.truncate(q.limit.max(1) as usize);
+        Ok(Found { threads: out, notes })
     }
 
     fn thread(&self, id: &str, _html: bool) -> Result<ThreadDetail> {

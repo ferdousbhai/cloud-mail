@@ -49,6 +49,9 @@ pub const EXAMPLES: &[(&str, &[&str])] = &[
         &[
             "cloudmail search invoice",
             "cloudmail search \"coffee next week\" --json",
+            "cloudmail search --from jane@example.com --date last_30_days",
+            "cloudmail search --subject invoice --attachment pdfs --in archive",
+            "cloudmail search trip --exact \"boarding pass\" --none newsletter --date 2025",
         ],
     ),
     ("thread", &["cloudmail thread read t_ad7e6e0b172e481aaa3c"]),
@@ -451,7 +454,7 @@ program (JSON modes), as `error: ...` text on a terminal. `kind` is the broad cl
 {KIND_ROWS}
 
 Error codes: usage, not_configured, unauthorized, not_found, bad_request, api_error, network_error,
-bad_response, confirmation_required, cancelled, not_logged_in, not_installed, account_unauthorized,
+bad_response, worker_outdated, confirmation_required, cancelled, not_logged_in, not_installed, account_unauthorized,
 account_unavailable, error.
 
 ## Concepts
@@ -599,6 +602,17 @@ until approved; a blocked sender's is left out of everything but `archive`/`sent
 their Inbox threads in the account, and their later mail skips its Inbox on the server. Linking one screens in the people it already
 corresponds with; people you write to through it are screened in. `blocked` is yours only. HEY's other boxes are extra folders: `threads list --folder
 feed|paper-trail|set-aside|reply-later`. Search covers all of them (Gmail reads its own search syntax).
+
+Search takes words, refinements, or both: `--from`, `--to`, `--subject`, `--exact "a phrase"`, `--any "one of
+these"`, `--none "none of these"`, `--date last_7_days|last_30_days|last_90_days|<year>` (or `--since`/`--before`
+in Unix ms), `--in inbox|archive|sent` and `--attachment any|images|pdfs|calendar_invites|documents|
+spreadsheets|presentations|media|zip_files`. Each is asked of every place in its own terms (the worker's index,
+HEY's flags, Gmail's operators, iCloud Mail's fields); what a place could not do as asked is said in `summary`
+and listed in `meta.notes` (HEY has no Sent box; iCloud Mail finds a phrase's words in any order; a worker older
+than this cloudmail is not searched until `cloudmail setup` updates it, `worker_outdated` when it is all there is).
+
+    cloudmail search --from jane@example.com --date last_30_days --json
+    cloudmail search invoice --attachment pdfs --in archive --json
 
     cloudmail inbox --json                           # merged by time
     cloudmail thread read hey:9001:7001 --json

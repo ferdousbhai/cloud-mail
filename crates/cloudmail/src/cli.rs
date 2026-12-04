@@ -55,7 +55,7 @@ pub enum Command {
     /// List threads in any folder
     #[command(subcommand)]
     Threads(ThreadsCommand),
-    /// Full-text search across all folders except blocked
+    /// Search every folder except blocked, by words and refinements (--from, --date, --attachment, …)
     Search(SearchArgs),
 
     /// Read or change one or more threads
@@ -200,11 +200,92 @@ impl Folder {
 
 #[derive(Args, Debug)]
 pub struct SearchArgs {
-    /// Words to search for (prefix matching; all words must match)
-    #[arg(required = true, num_args = 1..)]
+    /// Words to search for (prefix matching; all must match); optional when a refinement is given
     pub query: Vec<String>,
+    /// Sender name or address
+    #[arg(long, value_name = "WHO")]
+    pub from: Option<String>,
+    /// Recipient name or address
+    #[arg(long, value_name = "WHO")]
+    pub to: Option<String>,
+    /// Words in the subject
+    #[arg(long, value_name = "WORDS")]
+    pub subject: Option<String>,
+    /// Exact phrase that must appear
+    #[arg(long, value_name = "PHRASE")]
+    pub exact: Option<String>,
+    /// Words where at least one must appear
+    #[arg(long, value_name = "WORDS")]
+    pub any: Option<String>,
+    /// Words that must not appear
+    #[arg(long, value_name = "WORDS")]
+    pub none: Option<String>,
+    /// Date range: last_7_days, last_30_days, last_90_days, or a year (2025)
+    #[arg(long, value_name = "RANGE", conflicts_with_all = ["since", "before"])]
+    pub date: Option<String>,
+    /// Only mail after this time (Unix ms)
+    #[arg(long)]
+    pub since: Option<i64>,
+    /// Only mail before this time (Unix ms)
+    #[arg(long)]
+    pub before: Option<i64>,
+    /// Only this folder (default: all but blocked)
+    #[arg(long = "in", value_enum, value_name = "FOLDER")]
+    pub folder: Option<SearchFolder>,
+    /// Only mail with an attached file of this kind
+    #[arg(long, value_enum, value_name = "KIND")]
+    pub attachment: Option<AttachmentKind>,
     #[arg(long, short = 'n', default_value_t = 25)]
     pub limit: u32,
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchFolder {
+    Inbox,
+    Archive,
+    Sent,
+}
+
+impl SearchFolder {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SearchFolder::Inbox => "inbox",
+            SearchFolder::Archive => "archive",
+            SearchFolder::Sent => "sent",
+        }
+    }
+}
+
+/// Kinds of attached file, by HEY's names.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+#[value(rename_all = "snake_case")]
+pub enum AttachmentKind {
+    Any,
+    Images,
+    Pdfs,
+    CalendarInvites,
+    Documents,
+    Spreadsheets,
+    Presentations,
+    Media,
+    ZipFiles,
+}
+
+impl AttachmentKind {
+    pub fn kind(self) -> cloudmail_api::AttachmentKind {
+        use cloudmail_api::AttachmentKind as K;
+        match self {
+            Self::Any => K::Any,
+            Self::Images => K::Images,
+            Self::Pdfs => K::Pdfs,
+            Self::CalendarInvites => K::CalendarInvites,
+            Self::Documents => K::Documents,
+            Self::Spreadsheets => K::Spreadsheets,
+            Self::Presentations => K::Presentations,
+            Self::Media => K::Media,
+            Self::ZipFiles => K::ZipFiles,
+        }
+    }
 }
 
 #[derive(Subcommand, Debug)]

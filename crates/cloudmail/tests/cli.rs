@@ -153,8 +153,11 @@ fn default_handler(req: &Req) -> (u16, Vec<u8>, &'static str) {
                 ok(json!({ "threads": [] }))
             } else if p.contains("limit=1&") || p.ends_with("limit=1") {
                 ok(json!({ "threads": [thread_summary("t_top", "inbox", 2000)] }))
-            } else {
+            } else if refinements(p).is_empty() {
                 ok(json!({ "threads": [thread_summary("t_1", "inbox", 1000), thread_summary("t_2", "inbox", 900)] }))
+            } else {
+                // A refined search, which a current worker answers naming the refinements it applied.
+                ok(json!({ "threads": [thread_summary("t_1", "inbox", 1000)], "refinements": refinements(p) }))
             }
         }
         ("GET", "/api/threads/t_1") => ok(detail()),
@@ -182,6 +185,37 @@ fn default_handler(req: &Req) -> (u16, Vec<u8>, &'static str) {
         ("PATCH", "/api/settings") => ok(json!({ "ok": true, "settings": { "forward_to": req.body["forward_to"] } })),
         _ => (404, br#"{"error":"not found"}"#.to_vec(), "application/json"),
     }
+}
+
+/// The search refinements among a request's parameters, by the worker's names for them.
+fn refinements(path: &str) -> Vec<String> {
+    let known = [
+        "from",
+        "to",
+        "subject",
+        "exact",
+        "any",
+        "none",
+        "date_since",
+        "date_before",
+        "in",
+        "attachment",
+    ];
+    path.split_once('?')
+        .map_or("", |(_, query)| query)
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .filter(|(name, _)| known.contains(name))
+        .map(|(name, _)| name.to_string())
+        .collect()
+}
+
+/// A worker from before the refinements: it ignores them and names none.
+fn older_worker(req: &Req) -> (u16, Vec<u8>, &'static str) {
+    if req.method == "GET" && req.path.starts_with("/api/threads?") {
+        return ok(json!({ "threads": [thread_summary("t_1", "inbox", 1000), thread_summary("t_2", "inbox", 900)] }));
+    }
+    default_handler(req)
 }
 
 fn temp_home(tag: &str) -> PathBuf {
@@ -3729,6 +3763,353 @@ fn secrets_live_in_the_keyring() {
             .as_str()
             .unwrap()
             .contains("keyring (Secret Service) isn't available"),
+        "{v}"
+    );
+}
+
+#[test]
+fn search_refinements_reach_the_worker() {
+    let m = mock(default_handler);
+    let sources = temp_home("search-sources").join("sources.jsonl");
+    let _ = std::fs::remove_file(&sources);
+    let args = [
+        "search",
+        "invoice",
+        "march",
+        "--from",
+        "Jane Doe",
+        "--to",
+        "me@example.org",
+        "--subject",
+        "invoice",
+        "--exact",
+        "find attached",
+        "--any",
+        "pdf scan",
+        "--none",
+        "draft",
+        "--since",
+        "1000",
+        "--before",
+        "2000",
+        "--in",
+        "sent",
+        "--attachment",
+        "calendar_invites",
+        "--limit",
+        "7",
+    ];
+    let o = cloudmail_env(&m, &args, None, &[("GHOST_SOURCES", Some(sources.to_str().unwrap()))]);
+    let v = json_out(&o);
+    assert_eq!(ids(&v), ["t_1"]);
+    let asked = requests(&m)
+        .into_iter()
+        .find(|r| r.path.starts_with("/api/threads?"))
+        .unwrap();
+    assert_eq!(
+        asked.path,
+        "/api/threads?folder=all&limit=7&q=invoice%20march&from=Jane%20Doe&to=me%40example.org&subject=invoice&exact=find%20attached&any=pdf%20scan&none=draft&date_since=1000&date_before=2000&in=sent&attachment=calendar_invites"
+    );
+    assert_eq!(
+        v["summary"],
+        r#"1 thread matching "invoice march", from "Jane Doe", to "me@example.org", subject "invoice", exactly "find attached", any of "pdf scan", none of "draft", since 1000, before 2000, in sent, attachment calendar_invites"#
+    );
+    assert_eq!(v["meta"]["query"], "invoice march");
+    assert_eq!(v["meta"]["refinements"]["in"], "sent");
+    assert_eq!(v["meta"]["refinements"]["date_since"], "1000");
+    // What a search printed is said where a harness asked, refined or not.
+    let said = std::fs::read_to_string(&sources).unwrap();
+    let line: Value = serde_json::from_str(said.lines().next().unwrap()).unwrap();
+    assert_eq!(
+        (said.lines().count(), &line["id"], &line["how"]),
+        (1, &json!("t_1"), &json!("listed"))
+    );
+
+    // A refinement is enough to search by, and a named range is times to the worker.
+    let v = json_out(&cloudmail(
+        &m,
+        &["search", "--date", "2025", "--attachment", "pdfs"],
+        None,
+    ));
+    assert_eq!(v["summary"], "1 thread matching date 2025, attachment pdfs");
+    let asked = requests(&m).last().unwrap().path.clone();
+    assert!(
+        !asked.contains("&q=") && asked.contains("&date_since=") && asked.contains("&date_before="),
+        "{asked}"
+    );
+    let o = cloudmail(&m, &["search", "--date", "last_30_days", "--count"], None);
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "1");
+    assert!(!requests(&m).last().unwrap().path.contains("date_before"));
+}
+
+#[test]
+fn search_refused_before_anything_is_asked() {
+    let m = mock(default_handler);
+    for args in [
+        &["search"][..],
+        &["search", "--date", "yesterday"],
+        &["search", "--date", "2025", "--since", "5"],
+        &["search", "x", "--in", "screener"],
+        &["search", "x", "--attachment", "fonts"],
+    ] {
+        let o = cloudmail(&m, &[args, &["--json"]].concat(), None);
+        assert_fails!(o, "usage", "{args:?}");
+    }
+    assert!(requests(&m).is_empty());
+    let v = json_out(&cloudmail(&m, &["search", "--json"], None));
+    assert!(v["error"]["hint"].as_str().unwrap().contains("--from"), "{v}");
+}
+
+#[test]
+fn an_older_worker_says_it_needs_updating() {
+    let m = mock(older_worker);
+    // Words alone are asked for as they always were.
+    let v = json_out(&cloudmail(&m, &["search", "invoice"], None));
+    assert_eq!(ids(&v), ["t_1", "t_2"]);
+    let o = cloudmail(&m, &["search", "invoice", "--from", "jane"], None);
+    assert_fails!(o, "unavailable");
+    let v = json_out(&o);
+    let message = v["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("older than this cloudmail") && message.contains("--from"),
+        "{v}"
+    );
+    assert!(message.contains("`cloudmail setup`"), "{v}");
+    assert_eq!(v["error"]["code"], "worker_outdated");
+    let v = json_out(&cloudmail(&m, &["search", "--date", "2025"], None));
+    assert!(v["error"]["message"].as_str().unwrap().contains("--date"), "{v}");
+
+    // With a linked account its mail is still found, and the summary says whose is missing.
+    let h = hey_home("search-older-worker");
+    let v = json_out(&h.run(&m, &["search", "numbers", "--from", "carol"], &[]));
+    assert_eq!(ids(&v), ["hey:9001:7001", "hey:9010"]);
+    let summary = v["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("your own mail was not searched") && summary.contains("`cloudmail setup`"),
+        "{v}"
+    );
+}
+
+#[test]
+fn hey_search_takes_the_refinements_as_its_own_flags() {
+    let m = mock(default_handler);
+    let h = hey_home("search-refined");
+    let args = [
+        "search",
+        "numbers",
+        "--from",
+        "carol",
+        "--to",
+        "me",
+        "--subject",
+        "quarterly",
+        "--exact",
+        "the numbers",
+        "--any",
+        "a b",
+        "--none",
+        "c",
+        "--date",
+        "last_30_days",
+        "--in",
+        "archive",
+        "--attachment",
+        "zip_files",
+    ];
+    let v = json_out(&h.run(&m, &args, &[]));
+    assert!(ids(&v).contains(&"hey:9001:7001".to_string()), "{v}");
+    assert!(
+        h.calls().iter().any(|c| c
+            == "search numbers --from carol --to me --subject quarterly --exact the numbers --any a b --none c --date last_30_days --in papertrail --attachment zip_files"),
+        "{:?}",
+        h.calls()
+    );
+    assert!(v["meta"].get("notes").is_none(), "{v}");
+
+    // HEY has no Sent box: it is not searched, and the summary says so.
+    let before = h.calls().len();
+    let v = json_out(&h.run(&m, &["search", "numbers", "--in", "sent"], &[]));
+    assert_eq!(ids(&v), ["t_1"]);
+    assert!(!h.calls()[before..].iter().any(|c| c.starts_with("search")));
+    assert!(
+        v["summary"]
+            .as_str()
+            .unwrap()
+            .ends_with("; HEY has no sent folder, so it was not searched"),
+        "{v}"
+    );
+    assert_eq!(v["meta"]["notes"].as_array().unwrap().len(), 1);
+
+    // Times HEY has no range for are held to the hits' own messages here, and that is said.
+    let v = json_out(&h.run(&m, &["search", "numbers", "--since", "1767225600000"], &[]));
+    assert_eq!(ids(&v), ["hey:9001:7001", "t_1"], "the hit of 2025 is left out");
+    assert!(h.calls().last().unwrap() == "search numbers", "{:?}", h.calls());
+    assert!(
+        v["summary"]
+            .as_str()
+            .unwrap()
+            .contains("HEY searches by named date ranges only"),
+        "{v}"
+    );
+    let v = json_out(&h.run(&m, &["search", "numbers", "--date", "2025"], &[]));
+    assert!(ids(&v).contains(&"hey:9010".to_string()), "{v}");
+    assert!(h.calls().last().unwrap() == "search numbers --date 2025");
+}
+
+#[test]
+fn gmail_search_refinements_are_gmail_operators() {
+    let m = mock(default_handler);
+    let h = gmail_home("search-refined", GMAIL, true);
+    let args = [
+        "search",
+        "trip",
+        "--from",
+        "Ana Alvarez",
+        "--to",
+        "sam",
+        "--subject",
+        "old (notes)",
+        "--exact",
+        "last year",
+        "--any",
+        "a b",
+        "--none",
+        "x y",
+        "--since",
+        "5000",
+        "--before",
+        "9000",
+        "--attachment",
+        "pdfs",
+        "--in",
+        "sent",
+    ];
+    let v = json_out(&h.run(&m, &args, &[]));
+    assert!(ids(&v).contains(&"gmail:t-a5".to_string()), "{v}");
+    let call = h
+        .calls()
+        .into_iter()
+        .find(|c| c.contains("threads list") && c.contains("from:"))
+        .unwrap();
+    assert!(
+        call.contains(
+            r#""q":"trip from:(Ana Alvarez) to:(sam) subject:(old notes) \"last year\" {a b} -x -y after:5 before:10 has:attachment filename:pdf""#
+        ),
+        "{call}"
+    );
+    assert!(call.contains(r#""labelIds":["SENT"]"#), "{call}");
+
+    h.run(&m, &["search", "--attachment", "spreadsheets", "--in", "archive"], &[]);
+    let call = h.calls().into_iter().rfind(|c| c.contains("threads list")).unwrap();
+    assert!(
+        call.contains(r#""q":"-in:inbox -in:sent -in:draft -in:chats has:attachment {filename:xls filename:xlsx filename:ods filename:csv filename:numbers}""#),
+        "{call}"
+    );
+}
+
+#[test]
+fn icloud_search_asks_a_field_at_a_time() {
+    let decisions = Arc::new(Mutex::new(HashMap::new()));
+    let m = mock(screening(decisions));
+    let h = icloud_home("search-refined", true, true);
+    let found = |args: &[&str]| {
+        let v = h.json(&m, &[&["search"], args].concat());
+        let mut list: Vec<String> = v["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|t| t["account"] == "icloud")
+            .map(|t| {
+                format!(
+                    "{} in {}",
+                    t["subject"].as_str().unwrap(),
+                    t["folder"].as_str().unwrap()
+                )
+            })
+            .collect();
+        list.sort();
+        (list, v)
+    };
+    let asked = |from: usize| -> Vec<(String, String, String)> {
+        h.mail.log("/mailws2/v1/thread/search")[from..]
+            .iter()
+            .filter_map(|r| {
+                Some((
+                    r.body["sessionHeaders"]["folder"].as_str()?.to_string(),
+                    r.body["searchType"].as_str()?.to_string(),
+                    r.body["searchText"].as_str()?.to_string(),
+                ))
+            })
+            .collect()
+    };
+
+    // A sender and words in the subject: a request each, and a thread both found.
+    let start = h.mail.log("/mailws2/v1/thread/search").len();
+    let (list, _) = found(&["--from", "shop", "--subject", "receipt"]);
+    assert_eq!(list, ["Your receipt in archive"]);
+    let requests = asked(start);
+    assert!(
+        requests.contains(&("Archive".into(), "from".into(), "shop".into())),
+        "{requests:?}"
+    );
+    assert!(
+        requests.contains(&("Archive".into(), "subject".into(), "receipt".into())),
+        "{requests:?}"
+    );
+    assert_eq!(found(&["--from", "bob", "--subject", "receipt"]).0, [] as [&str; 0]);
+
+    // A recipient, in one mailbox.
+    let start = h.mail.log("/mailws2/v1/thread/search").len();
+    assert_eq!(found(&["--to", "bob", "--in", "sent"]).0, ["Lunch? in sent"]);
+    assert_eq!(
+        asked(start),
+        [("Sent Messages".to_string(), "recipient".to_string(), "bob".to_string())]
+    );
+
+    // One of several words, less what other words find.
+    assert_eq!(
+        found(&["--any", "news receipt"]).0,
+        ["Weekly news in inbox", "Your receipt in archive"]
+    );
+    assert_eq!(
+        found(&["--any", "news receipt", "--none", "weekly"]).0,
+        ["Your receipt in archive"]
+    );
+
+    // The kind of a file is read from the thread's parts; a time is the service's own.
+    let read = h.mail.log("/mailws2/v1/thread/get").len();
+    assert_eq!(
+        found(&["lunch", "--attachment", "pdfs", "--in", "inbox"]).0,
+        ["Lunch? in inbox"]
+    );
+    assert!(h.mail.log("/mailws2/v1/thread/get").len() > read);
+    assert_eq!(
+        found(&["lunch", "--attachment", "images", "--in", "inbox"]).0,
+        [] as [&str; 0]
+    );
+    assert_eq!(found(&["--attachment", "any", "--in", "inbox"]).0, ["Lunch? in inbox"]);
+    let (list, v) = found(&[
+        "--in",
+        "archive",
+        "--since",
+        &(T0 - 2 * HOUR).to_string(),
+        "--before",
+        &T0.to_string(),
+    ]);
+    assert_eq!(list, ["Your receipt in archive"]);
+    let last = h.mail.log("/mailws2/v1/thread/search").pop().unwrap();
+    assert_eq!(
+        (last.body["since"].as_i64(), last.body["before"].as_i64()),
+        (Some(T0 - 2 * HOUR), Some(T0))
+    );
+    assert!(v["meta"].get("notes").is_none(), "{v}");
+    // What the service cannot hold to is said.
+    let (_, v) = found(&["--exact", "weekly news"]);
+    assert!(
+        v["summary"]
+            .as_str()
+            .unwrap()
+            .contains("iCloud Mail finds the words of --exact in any order"),
         "{v}"
     );
 }

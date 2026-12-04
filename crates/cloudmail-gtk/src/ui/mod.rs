@@ -1373,7 +1373,8 @@ impl Ui {
                             (threads, senders, warnings)
                         }
                         View::Search => {
-                            let (threads, warnings, _) = mail.accounts_search(&query, PAGE);
+                            let (threads, warnings, ..) =
+                                mail.accounts_search(&cloudmail_api::SearchQuery::words(&query, PAGE));
                             (threads, Vec::new(), warnings)
                         }
                         _ => {

@@ -573,9 +573,14 @@ fn answer(st: &mut MailState, r: &Request) -> (u16, Vec<u8>) {
                 .iter()
                 .map(|t| st.messages.iter().filter(|m| &m.thread == t).collect::<Vec<_>>())
                 .filter(|l| {
+                    // One text, in one field: `searchType` is the app's anyfield, from, recipient or subject.
                     words.as_ref().is_none_or(|w| {
-                        l.iter()
-                            .any(|m| m.subject.to_lowercase().contains(w) || m.text.to_lowercase().contains(w))
+                        l.iter().any(|m| match r.body["searchType"].as_str() {
+                            Some("from") => m.from.to_lowercase().contains(w),
+                            Some("recipient") => m.to.iter().any(|to| to.to_lowercase().contains(w)),
+                            Some("subject") => m.subject.to_lowercase().contains(w),
+                            _ => m.subject.to_lowercase().contains(w) || m.text.to_lowercase().contains(w),
+                        })
                     })
                 })
                 .filter(|l| {
@@ -586,6 +591,9 @@ fn answer(st: &mut MailState, r: &Request) -> (u16, Vec<u8>) {
                     r.body["before"]
                         .as_i64()
                         .is_none_or(|b| d["timestamp"].as_i64().unwrap() < b)
+                        && r.body["since"]
+                            .as_i64()
+                            .is_none_or(|s| d["timestamp"].as_i64().unwrap() > s)
                 })
                 .collect();
             list.sort_by_key(|d| std::cmp::Reverse(d["timestamp"].as_i64().unwrap()));

@@ -390,7 +390,7 @@ impl From<ApiError> for CliError {
                 Kind::Unavailable,
                 Some("check api_url with `cloudmail config show` and your connection"),
             ),
-            ErrorKind::Api | ErrorKind::Decode => (Kind::Unavailable, None),
+            ErrorKind::Api | ErrorKind::Decode | ErrorKind::WorkerOutdated => (Kind::Unavailable, None),
             // The message already says which account and what to run.
             ErrorKind::AccountAuth => (Kind::Auth, None),
             ErrorKind::AccountUnavailable => (Kind::Unavailable, Some("see `cloudmail account list`")),

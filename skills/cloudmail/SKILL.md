@@ -136,6 +136,7 @@ Verify with `cloudmail account list --json`. Expired sign-in (`account_unauthori
 cloudmail inbox --unread --json            # also: archive, sent, blocked; --limit N, --before <last_at>
 cloudmail threads list --folder all        # screener|inbox|archive|sent|blocked|all (+ HEY: feed, paper-trail, set-aside, reply-later)
 cloudmail search "invoice"                 # all folders but blocked; Gmail syntax works for Gmail
+cloudmail search [words] --from X --to X --subject W --exact "phrase" --any "a b" --none "c" --date last_30_days|2025 --in inbox|archive|sent --attachment any|pdfs|images|…   # refinements; summary says what an account couldn't do
 cloudmail thread read <tid> --json         # messages[].text; add --mark-read to mark it read
 cloudmail thread archive|unarchive|markread|unread <tid>...
 cloudmail thread delete <tid>...          # yours: for good (--yes); linked: to its Trash
