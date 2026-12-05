@@ -165,7 +165,10 @@ Drafts: `d_…` is kept in the worker; a draft from a linked account's address (
 of its threads) is that account's own (`gmail:draft:…`, `hey:draft:…`, `icloud:draft:…`) and shows in its
 phone and web apps too. The user finds every draft under Drafts in the Cloudmail window, where it opens in
 the composer to change, send or discard. After `draft edit`, use the `data.id` it answers (iCloud Mail's
-changes). HEY's drafts list no attachments and can't change them, though they are sent.
+changes). HEY's drafts list no attachments and can't change them, though they are sent. A Gmail or iCloud
+Mail draft the user wrote in those apps keeps its formatting unless `-m` replaces the text (then it is plain);
+one with a picture in its text can't be changed here, and of two iCloud drafts answering the same thread
+neither is deleted alone: both fail saying so.
 
 To put one thread or draft in front of the user, `cloudmail open <id>` shows it in the Cloudmail window (a
 draft in the composer); it reads nothing back.

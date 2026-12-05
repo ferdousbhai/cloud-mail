@@ -90,7 +90,7 @@ reads or changes. A second Gmail account links with `cloudmail account add gmail
 | Archive (`e`) | Archive | Gmail's archive: the thread leaves the Inbox, `i` brings it back |
 | Screener | Screener | your Screener decides (see [One Screener](#one-screener-for-gmail-and-icloud-mail)) |
 | Sent | Sent | Sent |
-| Drafts | the worker's drafts | Gmail's Drafts: written from your Gmail address or a send-as alias, or as a reply to a Gmail thread (threaded there). A change saves the draft whole again, files included |
+| Drafts | the worker's drafts | Gmail's Drafts: written from your Gmail address or a send-as alias, or as a reply to a Gmail thread (threaded there). A change saves the draft whole again, files included; a draft written in Gmail keeps its formatting unless the change gives a new text, which is plain, and one that shows a picture in its text is not changed here (the picture would be dropped) |
 | Search | full-text search | Gmail search (its own syntax works: `from:ana has:attachment`); the refinements become its operators (`from:`, `to:`, `subject:`, `"…"`, `{a b}`, `-word`, `after:`/`before:`, `has:attachment`, `filename:`) |
 
 Gmail threads carry a small **Gmail** tag. Reading, replying (threaded in Gmail, from your Gmail
@@ -133,7 +133,7 @@ write as the name shown there, else your iCloud account's name.
 | Archive (`e`) | Archive | the Archive mailbox; `i` brings a thread back |
 | Screener | Screener | your Screener decides (below) |
 | Sent | Sent | Sent Messages |
-| Drafts | the worker's drafts | the Drafts mailbox: written from one of your iCloud addresses, or as a reply to an iCloud thread. A change saves the draft again under a new ID, as icloud.com does; deleting one moves it to Deleted Messages |
+| Drafts | the worker's drafts | the Drafts mailbox: written from one of your iCloud addresses, or as a reply to an iCloud thread. A change saves the draft again under a new ID, as icloud.com does; one written in iCloud Mail keeps its formatting unless the change gives a new text, which is plain, and one that shows a picture in its text is not changed here. Deleting one moves it to Deleted Messages; iCloud moves a conversation's drafts together, so one of two drafts answering the same thread is refused rather than take the other with it |
 | Search | full-text search | iCloud's own search of the Inbox, Archive and Sent Messages, one text in one field a request (anywhere, sender, recipient, subject): several refinements are several requests, a thread found by all; `--exact` finds its words in any order; an attachment's kind is read from each thread |
 
 iCloud threads carry a small **iCloud** tag; their IDs start with `icloud:`. Reading, replying

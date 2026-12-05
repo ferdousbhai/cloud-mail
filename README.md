@@ -257,7 +257,8 @@ an older one is left out of a refined search, and the summary says so.
 
 **Drafts.** `cloudmail draft create` takes `compose`'s flags (or `--reply-to <thread id>` for a reply, addressed,
 quoted and threaded as `reply` does) and saves the message instead of sending it; `draft show`, `draft edit` (only
-what you name changes), `draft send` and `draft delete` do the rest. It is how an assistant prepares a message for
+what you name changes: a draft written in Gmail or iCloud Mail keeps its formatting unless you give a new text, and
+one with a picture in its text is changed in that app instead), `draft send` and `draft delete` do the rest. It is how an assistant prepares a message for
 you to read, change and send. A draft is kept where the message would be sent from: written from a linked account's
 address, it is that account's own draft (Gmail's Drafts, HEY's drafts, iCloud Mail's Drafts mailbox), so it is on
 your phone too; from one of your own addresses it is kept in your worker, which needs to have been updated since

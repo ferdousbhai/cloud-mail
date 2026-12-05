@@ -32,7 +32,7 @@ fn find_app(exe: &Path, override_path: Option<PathBuf>) -> Option<PathBuf> {
 
 /// What the app is started with for each argument: a `mailto:` link and `cloudmail:screener` as they are, a thread's
 /// or a draft's ID as the link the app reads it from. One that is none of those is refused, and nothing is opened.
-fn links<S: AsRef<str>>(args: &[String], accounts: &[S]) -> Result<Vec<String>, CliError> {
+fn links<N: AsRef<str>, P: AsRef<str>>(args: &[String], accounts: &[(N, P)]) -> Result<Vec<String>, CliError> {
     args.iter()
         .map(|arg| {
             Target::parse(arg, accounts).map(|target| target.link()).ok_or_else(|| {
@@ -45,11 +45,17 @@ fn links<S: AsRef<str>>(args: &[String], accounts: &[S]) -> Result<Vec<String>, 
         .collect()
 }
 
-/// The linked accounts' names, which their IDs begin with; read from the config file alone, since nothing here
-/// needs the keyring.
-fn linked_accounts() -> Vec<String> {
+/// The linked accounts: each one's name, which its IDs begin with, and its provider, which says what they look
+/// like. Read from the config file alone, since nothing here needs the keyring.
+fn linked_accounts() -> Vec<(String, String)> {
     let file = config::read_file(&config::path()).ok().flatten().unwrap_or_default();
-    file.accounts.into_keys().collect()
+    file.accounts
+        .into_iter()
+        .map(|(name, cfg)| {
+            let provider = cfg.provider(&name).to_string();
+            (name, provider)
+        })
+        .collect()
 }
 
 /// Starts the desktop app in this process's place, handing it what to show: the `mailto:` links to write to, the
@@ -94,7 +100,7 @@ mod tests {
     #[test]
     fn each_argument_becomes_what_the_app_is_started_with() {
         let args = |args: &[&str]| args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
-        let accounts = ["gmail", "hey"];
+        let accounts = [("gmail", "gmail"), ("hey", "hey")];
         assert_eq!(
             links(
                 &args(&[
@@ -118,7 +124,13 @@ mod tests {
             ]
         );
         // One that is not Cloudmail's refuses them all: nothing is opened.
-        for bad in ["inbox", "icloud:t1", "https://example.com", "m_4f0c2a9be1d3"] {
+        for bad in [
+            "inbox",
+            "icloud:t1",
+            "https://example.com",
+            "m_4f0c2a9be1d3",
+            "gmail:18c2:1",
+        ] {
             let e = links(&args(&["t_4f0c2a9be1d3", bad]), &accounts).unwrap_err();
             assert_eq!(e.code, "usage", "{bad}");
         }

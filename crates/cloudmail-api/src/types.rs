@@ -462,6 +462,15 @@ impl DraftEdit {
     }
 }
 
+/// Why a draft that shows files in its text (a picture in the middle of a letter) is not changed
+/// here: Gmail and iCloud Mail take a changed draft whole, as plain parts and attached files.
+pub fn inline_refusal(id: &str, names: &[String], app: &str) -> String {
+    format!(
+        "draft {id} shows {} in its text, which a change made here would drop: change it in {app}",
+        names.join(", ")
+    )
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SendResponse {
     /// The thread the sent message was saved in. If it went out but couldn't be saved (see

@@ -399,6 +399,8 @@ pub struct FMessage {
     pub in_reply_to: String,
     /// A saved draft's files after its first, as `attachment`.
     pub more_attachments: Vec<(String, String, String, Vec<u8>)>,
+    /// A file shown in the text (a picture in the letter): its name.
+    pub inline: Option<String>,
 }
 
 impl FMessage {
@@ -421,6 +423,7 @@ impl FMessage {
             bcc: Vec::new(),
             in_reply_to: String::new(),
             more_attachments: Vec::new(),
+            inline: None,
         }
     }
 
@@ -454,6 +457,9 @@ impl FMessage {
         }
         for (id, name, kind, bytes) in self.files() {
             parts.push(json!({ "jsonType": "part", "partId": id, "contentType": kind, "isAttach": true, "size": bytes.len(), "fileName": name, "disposition": "ATTACHMENT" }));
+        }
+        if let Some(name) = &self.inline {
+            parts.push(json!({ "jsonType": "part", "partId": "9", "contentType": "image/png", "isAttach": true, "size": 68, "fileName": name, "disposition": "INLINE" }));
         }
         parts
     }

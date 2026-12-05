@@ -130,6 +130,18 @@ test("a draft needs no recipient until it is sent, and says which draft is missi
   for (const [method, path] of [["GET", "/api/drafts/d_nope"], ["PATCH", "/api/drafts/d_nope"], ["DELETE", "/api/drafts/d_nope"], ["POST", "/api/drafts/d_nope/send"]]) {
     expect(await api(method, path, method === "PATCH" ? {} : undefined)).toEqual({ status: 404, body: { error: "draft not found" } });
   }
+  // So is an ID that could be none of this worker's: another account's, a mistyped one, an empty one. A plain "not
+  // found" would read as a worker from before drafts.
+  for (const id of ["hey%3Adraft%3A5", "my%20draft", "d_abc.", "", "d_1/send/again"]) {
+    for (const method of ["GET", "PATCH", "DELETE"]) {
+      expect(await api(method, `/api/drafts/${id}`, method === "PATCH" ? {} : undefined)).toEqual({ status: 404, body: { error: "draft not found" } });
+    }
+    expect(await api("POST", `/api/drafts/${id}/send`)).toEqual({ status: 404, body: { error: "draft not found" } });
+  }
+  // A method these paths do not take is not a missing draft either.
+  expect(await api("PUT", "/api/drafts", {})).toEqual({ status: 405, body: { error: "method not allowed" } });
+  expect(await api("PUT", `/api/drafts/${made.body.draft.id}`, {})).toEqual({ status: 405, body: { error: "method not allowed" } });
+  expect(await api("GET", `/api/drafts/${made.body.draft.id}/send`)).toEqual({ status: 405, body: { error: "method not allowed" } });
   expect((await api("DELETE", `/api/drafts/${made.body.draft.id}`)).status).toBe(200);
   expect((await api<{ drafts: Draft[] }>("GET", "/api/drafts")).body.drafts).toEqual([]);
 });
@@ -171,6 +183,29 @@ test("a reply draft threads when it is sent", async () => {
   const out = await api<{ thread_id: string }>("POST", `/api/drafts/${made.body.draft.id}/send`);
   expect(out.body.thread_id).toBe(first.body.thread_id);
   expect((sent[1].headers as Record<string, string>)["In-Reply-To"]).toBe("<sent-1@example.org>");
+});
+
+test("a reply draft whose thread was deleted is sent as a new message", async () => {
+  const first = await api<{ thread_id: string; message: { id: string } }>("POST", "/api/send", { to: ["ann@example.net"], subject: "Plan", text: "v1" });
+  const made = await api<{ draft: Draft }>("POST", "/api/drafts", {
+    to: ["ann@example.net"],
+    subject: "Re: Plan",
+    text: "v2",
+    reply_to_message_id: first.body.message.id,
+  });
+  expect((await api("DELETE", `/api/threads/${first.body.thread_id}`)).status).toBe(200);
+
+  // It answers nothing any more, and says so.
+  const shown = await api<{ draft: Draft }>("GET", `/api/drafts/${made.body.draft.id}`);
+  expect(shown.body.draft).toMatchObject({ thread_id: null, reply_to_message_id: null, subject: "Re: Plan", text: "v2" });
+
+  const out = await api<{ thread_id: string }>("POST", `/api/drafts/${made.body.draft.id}/send`);
+  expect(out.status).toBe(200);
+  expect(out.body.thread_id).not.toBe(first.body.thread_id);
+  expect(sent).toHaveLength(2);
+  expect(sent[1].subject).toBe("Re: Plan");
+  expect((sent[1].headers as Record<string, string> | undefined)?.["In-Reply-To"]).toBeUndefined();
+  expect((await api("GET", `/api/drafts/${made.body.draft.id}`)).status).toBe(404);
 });
 
 test("a draft is its writer's alone, and goes when they are purged", async () => {

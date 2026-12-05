@@ -4615,6 +4615,40 @@ fn an_older_worker_says_it_keeps_no_drafts() {
     assert_eq!(warning["code"], "worker_outdated", "{v}");
 }
 
+/// Only the old worker's own answer, a plain "not found", says the worker is old. A current worker's other 404s on
+/// these paths are what they say they are.
+#[test]
+fn a_current_worker_s_not_found_is_not_an_older_worker() {
+    let m = mock(|req: &Req| {
+        let p = req.path.as_str();
+        let json = "application/json";
+        if p == "/api/drafts" && req.method == "POST" {
+            (404, br#"{"error":"reply_to_message_id not found"}"#.to_vec(), json)
+        } else if p.starts_with("/api/drafts/") {
+            (404, br#"{"error":"draft not found"}"#.to_vec(), json)
+        } else {
+            default_handler(req)
+        }
+    });
+    for args in [
+        &["draft", "show", "hey:draft:5"][..],
+        &["draft", "show", "my draft"],
+        &["draft", "edit", "d_abc.", "--subject", "Hi"],
+        &["draft", "send", "d_gone"],
+        &["draft", "delete", "gmial:draft:r-1", "--yes"],
+        &["draft", "create", "--to", "a@b.com", "--subject", "Hi", "-m", "Hello"],
+    ] {
+        let o = cloudmail(&m, args, None);
+        assert_fails!(o, "not_found", "{args:?}");
+        let v = json_out(&o);
+        assert_ne!(v["error"]["code"], "worker_outdated", "{args:?}: {v}");
+        assert!(
+            !v["error"]["message"].as_str().unwrap().contains("cloudmail setup"),
+            "{v}"
+        );
+    }
+}
+
 #[test]
 fn hey_drafts_are_hey_s_own() {
     let m = mock(drafts_worker());
@@ -4947,6 +4981,165 @@ fn gmail_drafts_are_gmail_s_own() {
     assert!(!h.calls().iter().any(|c| c.contains("messages send")));
 }
 
+/// A draft written in Gmail's own app is HTML. Gmail takes a changed draft whole, so a change that gives no new text
+/// puts the formatted text back beside the plain one; a new text is plain. One that shows a picture in its text is
+/// not changed here at all, since the picture would be dropped.
+#[test]
+fn a_change_keeps_a_gmail_draft_s_formatting() {
+    use base64::Engine;
+    let m = mock(drafts_worker());
+    let h = gmail_home("drafts-formatted", GMAIL, true);
+    let html = "<div dir=\"ltr\">See the <b>menu</b> at <a href=\"https://example.org/menu\">our page</a>.</div>";
+    let head = "From: Me <me@gmail.example>\r\nTo: Lee <lee@example.org>\r\nSubject: Menu\r\nMIME-Version: 1.0\r\n";
+    let text = format!(
+        "Content-Type: multipart/alternative; boundary=\"alt\"\r\n\r\n--alt\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nSee the *menu* at our page.\r\n--alt\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{html}\r\n--alt--\r\n"
+    );
+    let plain_letter = format!("{head}{text}");
+    let pictured = format!(
+        "{head}Content-Type: multipart/related; boundary=\"rel\"\r\n\r\n--rel\r\n{text}--rel\r\nContent-Type: image/png; name=\"lake.png\"\r\nContent-Disposition: inline; filename=\"lake.png\"\r\nContent-ID: <lake@x>\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0KGgo=\r\n--rel--\r\n"
+    );
+    let b64 = |raw: &str| base64::engine::general_purpose::STANDARD.encode(raw);
+    std::fs::write(
+        h.gws_dir().join("fake-drafts.json"),
+        json!({ "n": 2, "drafts": {
+            "r-1": { "id": "r-1", "message": "m-d1", "thread": "t-d1", "at": 1_790_800_000_001i64, "raw": b64(&plain_letter) },
+            "r-2": { "id": "r-2", "message": "m-d2", "thread": "t-d2", "at": 1_790_800_000_002i64, "raw": b64(&pictured) },
+        } })
+        .to_string(),
+    )
+    .unwrap();
+    let stored = |id: &str| -> String {
+        let state: Value =
+            serde_json::from_slice(&std::fs::read(h.gws_dir().join("fake-drafts.json")).unwrap()).unwrap();
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(state["drafts"][id]["raw"].as_str().unwrap())
+            .unwrap();
+        String::from_utf8(raw).unwrap()
+    };
+    let html_b64 = b64(html);
+
+    // Only the recipient changes: the formatted text is still there, beside the plain one.
+    let o = h.run(
+        &m,
+        &["draft", "edit", "gmail:draft:r-1", "--to", "sam@example.com"],
+        &[],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let now = stored("r-1");
+    assert!(
+        now.contains("To: sam@example.com") && now.contains("Subject: Menu"),
+        "{now}"
+    );
+    assert!(
+        now.contains("multipart/alternative") && now.contains("Content-Type: text/html"),
+        "{now}"
+    );
+    assert!(now.replace("\r\n", "").contains(&html_b64), "{now}");
+    let v = json_out(&h.run(&m, &["draft", "show", "gmail:draft:r-1"], &[]));
+    assert_eq!(
+        v["data"]["text"].as_str().unwrap().trim_end(),
+        "See the *menu* at our page."
+    );
+    // With a file added, too.
+    let files = attachment_files("gmail-drafts-formatted");
+    let o = h.run(
+        &m,
+        &[
+            "draft",
+            "edit",
+            "gmail:draft:r-1",
+            "--attach",
+            &path_arg(&files, "notes.txt"),
+        ],
+        &[],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let now = stored("r-1");
+    assert!(
+        now.contains("multipart/mixed") && now.contains("filename=\"notes.txt\""),
+        "{now}"
+    );
+    assert!(now.replace("\r\n", "").contains(&html_b64), "{now}");
+    assert_eq!(json_out(&o)["data"]["attachments"].as_array().unwrap().len(), 1);
+
+    // A new text is what was named, and it is plain.
+    let o = h.run(&m, &["draft", "edit", "gmail:draft:r-1", "-m", "Plain now."], &[]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(!stored("r-1").contains("text/html"));
+
+    // A picture in the text would be dropped: the draft is left as it is, and can still be shown and sent.
+    let before = stored("r-2");
+    let o = h.run(
+        &m,
+        &["draft", "edit", "gmail:draft:r-2", "--to", "sam@example.com"],
+        &[],
+    );
+    assert_fails!(o, "usage");
+    let message = json_out(&o)["error"]["message"].as_str().unwrap().to_string();
+    assert!(
+        message.contains("lake.png") && message.contains("change it in Gmail"),
+        "{message}"
+    );
+    assert_eq!(stored("r-2"), before);
+    assert!(h.run(&m, &["draft", "show", "gmail:draft:r-2"], &[]).status.success());
+    assert!(h.run(&m, &["draft", "send", "gmail:draft:r-2"], &[]).status.success());
+    assert!(h.sent().contains("Content-ID: <lake@x>"));
+}
+
+/// The same for a draft written in iCloud Mail: `htmlBody` goes back as it was unless a new text is given.
+#[test]
+fn a_change_keeps_an_icloud_draft_s_formatting() {
+    let m = mock(default_handler);
+    let h = icloud_home("drafts-formatted", true, true);
+    let html = "<div>See the <b>menu</b>.</div>";
+    {
+        let mut st = h.mail.state.lock().unwrap();
+        let mut written = FMessage::new(
+            "60",
+            "Drafts",
+            "draft-thread-60",
+            "Ann Example <ann@icloud.com>",
+            "Menu",
+            1_790_900_000_000,
+        );
+        written.to = vec!["Bob Lee <bob@example.com>".into()];
+        written.text = "See the menu.".into();
+        written.html = Some(html.into());
+        let mut pictured = FMessage::new(
+            "61",
+            "Drafts",
+            "draft-thread-61",
+            "Ann Example <ann@icloud.com>",
+            "Lake",
+            1_790_900_001_000,
+        );
+        pictured.to = vec!["Bob Lee <bob@example.com>".into()];
+        pictured.inline = Some("lake.png".into());
+        st.messages.extend([written, pictured]);
+    }
+    let v = h.json(&m, &["draft", "edit", "icloud:draft:60", "--subject", "Menu, final"]);
+    let id = v["data"]["id"].as_str().unwrap().to_string();
+    let saved = h.mail.log("/message/savedraft").pop().unwrap();
+    assert_eq!(saved.body["subject"], "Menu, final");
+    assert_eq!(saved.body["textBody"], "See the menu.");
+    assert_eq!(saved.body["htmlBody"], html);
+
+    h.json(&m, &["draft", "edit", &id, "-m", "Plain now."]);
+    let saved = h.mail.log("/message/savedraft").pop().unwrap();
+    assert_eq!(saved.body["htmlBody"], "<div>Plain now.</div>");
+
+    let saves = h.mail.log("/message/savedraft").len();
+    let o = h.run(&m, &["draft", "edit", "icloud:draft:61", "--subject", "Lake, final"]);
+    assert_fails!(o, "usage");
+    let message = json_out(&o)["error"]["message"].as_str().unwrap().to_string();
+    assert!(
+        message.contains("lake.png") && message.contains("change it in iCloud Mail"),
+        "{message}"
+    );
+    assert_eq!(h.mail.log("/message/savedraft").len(), saves, "nothing was saved");
+    assert_eq!(h.mail.folder_of("61"), "Drafts");
+}
+
 #[test]
 fn icloud_drafts_are_in_its_drafts_mailbox() {
     let decisions = Arc::new(Mutex::new(HashMap::new()));
@@ -5078,4 +5271,25 @@ fn icloud_drafts_are_in_its_drafts_mailbox() {
     );
     assert_eq!(h.json(&m, &["draft", "list"])["summary"], "0 drafts");
     assert_eq!(h.mail.log("/draft/send").len(), 1);
+
+    // iCloud moves a conversation's drafts together, so one of two in a conversation is not deleted alone: the
+    // other, which was not named, would go with it.
+    let first = h.json(&m, &["draft", "create", "--reply-to", &lunch, "-m", "One."]);
+    let second = h.json(&m, &["draft", "create", "--reply-to", &lunch, "-m", "Two."]);
+    let (first, second) = (
+        first["data"]["id"].as_str().unwrap().to_string(),
+        second["data"]["id"].as_str().unwrap().to_string(),
+    );
+    let moves = h.mail.log("/thread/move").len();
+    let o = h.run(&m, &["draft", "delete", &first, "--yes"]);
+    assert_fails!(o, "usage");
+    let message = json_out(&o)["error"]["message"].as_str().unwrap().to_string();
+    assert!(
+        message.contains(&second) && message.contains("deletes a conversation's drafts together"),
+        "{message}"
+    );
+    assert_eq!(h.mail.log("/thread/move").len(), moves, "nothing was moved");
+    for id in [&first, &second] {
+        assert_eq!(h.mail.folder_of(id.rsplit(':').next().unwrap()), "Drafts");
+    }
 }

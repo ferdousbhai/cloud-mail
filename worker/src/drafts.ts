@@ -52,7 +52,8 @@ function view(d: DraftRow, files: FileRow[]) {
     bcc: JSON.parse(d.bcc_json) as Address[],
     subject: d.subject,
     text: d.text_body,
-    reply_to_message_id: d.reply_to_message_id,
+    // A reply whose answered message has since been deleted answers nothing any more: it is sent as a new message.
+    reply_to_message_id: d.thread_id ? d.reply_to_message_id : null,
     thread_id: d.thread_id,
     attachments: files.filter((f) => f.draft_id === d.id).map((f) => ({ id: f.id, filename: f.filename, mime_type: f.mime_type, size: f.size, inline: false })),
     updated_at: d.updated_at,
@@ -119,10 +120,15 @@ async function remove(env: Env, id: string, files: FileRow[]): Promise<void> {
   if (files.length) await env.BUCKET.delete(files.map((x) => x.r2_key)).catch(() => {});
 }
 
-/** `/api/drafts…`: messages written and not yet sent. A missing one is "draft not found", which no older worker says. */
+/**
+ * `/api/drafts…`: messages written and not yet sent. A worker from before drafts answers these paths with a plain
+ * 404 "not found", which the client reads as "update your worker": nothing here may say that. A draft that is not
+ * there, whatever its ID looks like, is "draft not found".
+ */
 export async function drafts(env: Env, u: Caller, req: Request, path: string): Promise<Response> {
   const method = req.method;
   const missing = () => error("draft not found", 404);
+  const notAllowed = () => error("method not allowed", 405);
 
   if (path === "/api/drafts") {
     if (method === "GET") {
@@ -132,7 +138,7 @@ export async function drafts(env: Env, u: Caller, req: Request, path: string): P
         .all<FileRow>();
       return json({ drafts: rows.results.map((d) => view(d, files.results)) });
     }
-    if (method !== "POST") return error("not found", 404);
+    if (method !== "POST") return notAllowed();
     const big = oversized(req);
     if (big) return big;
     const body = await readJson<DraftBody>(req);
@@ -166,11 +172,11 @@ export async function drafts(env: Env, u: Caller, req: Request, path: string): P
   }
 
   const m = path.match(/^\/api\/drafts\/([\w-]+)(\/send)?$/);
-  if (!m) return error("not found", 404);
+  if (!m) return missing();
   const id = m[1];
 
   if (m[2]) {
-    if (method !== "POST") return error("not found", 404);
+    if (method !== "POST") return notAllowed();
     const draft = await find(env, u.id, id);
     if (!draft) return missing();
     const attachments: OutgoingAttachment[] = [];
@@ -209,7 +215,7 @@ export async function drafts(env: Env, u: Caller, req: Request, path: string): P
     await remove(env, id, draft.files);
     return json({ ok: true });
   }
-  if (method !== "PATCH") return error("not found", 404);
+  if (method !== "PATCH") return notAllowed();
 
   const big = oversized(req);
   if (big) return big;

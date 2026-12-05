@@ -15,6 +15,14 @@ pub enum How {
     Listed,
 }
 
+/// The most characters of a subject, a sender or the first words a line carries. Ghost leaves out a line over 8,000
+/// bytes and reads 400 of it: three of these, at six bytes a character written at its longest, stay well under.
+const MOST: usize = 300;
+
+fn cut(text: &str) -> &str {
+    text.char_indices().nth(MOST).map_or(text, |(end, _)| &text[..end])
+}
+
 /// One line a thread: the app, the thread's id, its subject, who it is from, when its last message came (Unix
 /// milliseconds) and its first words.
 fn lines<'a>(how: How, threads: impl IntoIterator<Item = &'a ThreadSummary>) -> String {
@@ -24,12 +32,12 @@ fn lines<'a>(how: How, threads: impl IntoIterator<Item = &'a ThreadSummary>) -> 
     };
     let mut out = String::new();
     for t in threads {
-        let mut line = json!({ "app": "cloudmail", "id": t.id, "how": how, "title": t.subject, "at": t.last_at });
+        let mut line = json!({ "app": "cloudmail", "id": t.id, "how": how, "title": cut(&t.subject), "at": t.last_at });
         if let Some(from) = t.sender().filter(|from| !from.is_empty()) {
-            line["from"] = json!(from);
+            line["from"] = json!(cut(&from));
         }
         if !t.snippet.trim().is_empty() {
-            line["text"] = json!(t.snippet);
+            line["text"] = json!(cut(&t.snippet));
         }
         out.push_str(&line.to_string());
         out.push('\n');
@@ -123,5 +131,24 @@ mod tests {
             (Some("read"), Some("t1"))
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_line_stays_under_what_ghost_reads_however_long_the_subject() {
+        let long = ThreadSummary {
+            id: "d_1".into(),
+            subject: "ø".repeat(6000),
+            snippet: "\u{1}".repeat(6000),
+            from: Some(Address {
+                name: Some(format!("Draft to {}", "山".repeat(6000))),
+                email: String::new(),
+            }),
+            ..Default::default()
+        };
+        let said = lines(How::Listed, &[long]);
+        assert!(said.len() < 8000, "{} bytes", said.len());
+        let line: serde_json::Value = serde_json::from_str(said.trim_end()).unwrap();
+        assert_eq!(line["title"].as_str().unwrap().chars().count(), MOST);
+        assert_eq!(line["id"], "d_1");
     }
 }

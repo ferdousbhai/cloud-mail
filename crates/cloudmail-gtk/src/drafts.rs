@@ -6,14 +6,16 @@
 //!
 //! This is the net under a compose window, not where drafts live: a message saved on purpose ("Save draft") goes to
 //! Drafts, in the worker or the linked account it would be sent from (`Mail::create_draft`). A draft opened from
-//! there and changed is kept here with that draft's ID (`remote`) until the change is saved, sent or discarded.
+//! there and changed is kept here with that draft's ID (`remote`) until the change is saved, sent or discarded,
+//! together with what its window first held (`opened`) and the draft's files still on it (`files`): the window
+//! saves only what differs, and opened again it must differ from the same thing.
 
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::files;
-use crate::util::Draft;
+use crate::util::{Draft, Opened};
 
 /// The directory the drafts are in.
 #[derive(Clone)]
@@ -43,7 +45,7 @@ impl Store {
             .recursive(true)
             .mode(0o700)
             .create(&self.dir)?;
-        let json = serde_json::json!({
+        let mut json = serde_json::json!({
             "to": draft.to,
             "cc": draft.cc,
             "subject": draft.subject,
@@ -52,6 +54,13 @@ impl Store {
             "reply_to_message_id": draft.reply_to_message_id,
             "remote": draft.remote,
         });
+        if let Some(opened) = &draft.opened {
+            let [to, cc, subject, body] = &opened.fields;
+            json["opened"] = serde_json::json!({
+                "to": to, "cc": cc, "subject": subject, "body": body, "from": opened.from, "unkept": opened.unkept,
+            });
+            json["files"] = serde_json::json!(draft.files);
+        }
         files::replace_private(&self.path(id), json.to_string().as_bytes())
     }
 
@@ -78,6 +87,18 @@ impl Store {
             .filter_map(|id| {
                 let json: serde_json::Value = serde_json::from_slice(&std::fs::read(self.path(&id)).ok()?).ok()?;
                 let text = |key: &str| json.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+                let opened = json.get("opened").filter(|o| o.is_object()).map(|o| {
+                    let text = |key: &str| o.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+                    Opened {
+                        fields: ["to", "cc", "subject", "body"].map(|key| text(key).unwrap_or_default()),
+                        from: text("from"),
+                        unkept: o.get("unkept").and_then(|v| v.as_bool()).unwrap_or(false),
+                    }
+                });
+                let files = json
+                    .get("files")
+                    .and_then(|f| serde_json::from_value(f.clone()).ok())
+                    .unwrap_or_default();
                 Some(Draft {
                     to: text("to")?,
                     cc: text("cc")?,
@@ -87,7 +108,8 @@ impl Store {
                     reply_to_message_id: text("reply_to_message_id"),
                     id: Some(id),
                     remote: text("remote"),
-                    files: Vec::new(),
+                    files,
+                    opened,
                 })
             })
             .collect()
@@ -135,6 +157,23 @@ mod tests {
             reply_to_message_id: Some("m2".into()),
             from: Some("billing@example.org".into()),
             remote: Some("d_1".into()),
+            files: vec![cloudmail_api::Attachment {
+                id: "da_1".into(),
+                filename: "map.gpx".into(),
+                mime_type: "application/gpx+xml".into(),
+                size: 2048,
+                inline: false,
+            }],
+            opened: Some(Opened {
+                fields: [
+                    "sam@example.com".into(),
+                    "ines@example.net".into(),
+                    "Lake".into(),
+                    "Line one".into(),
+                ],
+                from: Some("me@example.org".into()),
+                unkept: true,
+            }),
             ..draft("sam@example.com", "Line one\n\n> quoted “text”")
         };
         store.save(&second, &draft("ines@example.net", "later")).unwrap();
@@ -160,6 +199,10 @@ mod tests {
             "the draft in Drafts it is a change to"
         );
         assert_eq!(loaded[1].remote, None);
+        // With what its window first held, and the files still on it: what the change is told against.
+        assert_eq!(loaded[0].opened, reply.opened);
+        assert_eq!(loaded[0].files, reply.files);
+        assert_eq!((loaded[1].opened.clone(), loaded[1].files.len()), (None, 0));
 
         store.remove(&first).unwrap();
         store.remove(&first).unwrap();

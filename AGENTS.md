@@ -77,9 +77,13 @@ fast-forward. Don't open a pull request for the maintainer's own work; those are
 - A draft lives where its message would be sent from (`Mail::create_draft`, by `sender_for`): a linked account's
   own drafts (Gmail's Drafts, `hey draft`, iCloud Mail's Drafts mailbox; IDs `<account>:draft:<id>`), else the
   worker's (`d_…`, `/api/drafts`). Nothing keeps a second copy; the app's `drafts.rs` is only the net under an open
-  compose window. `draft send` sends: no check runs it against a real account.
+  compose window, and for a change to a draft in Drafts it keeps what the window first held (`util::Opened`), since
+  the window saves only what differs. `draft send` sends: no check runs it against a real account. Gmail and iCloud
+  Mail take a changed draft whole: its HTML goes back with it unless the text was changed, and a draft with a file
+  shown in its text is refused (`inline_refusal`). Under `/api/drafts` the worker never answers a plain `not found`,
+  which is how the client knows a worker from before drafts (`drafts_answer`).
 - A new linked provider implements `Provider`, prefixes its IDs with its account name and is added to
-  `provider::open`.
+  `provider::open`, and to `open::thread_shape` and `draft_shape` with what its thread and draft IDs look like.
 - The worker is optional: `Mail.client` is `None` with linked accounts only (`Config::has_worker`).
   Use `Mail::worker()` (errors with what's needed) for worker-only work.
 - Gmail's and iCloud Mail's Screener decisions live in the accounts (`screening.rs`: Gmail filters

@@ -52,6 +52,9 @@ struct Compose {
     unkept: Cell<bool>,
     /// The address From stood at when it was last filled, to tell whether another was chosen.
     from_filled: RefCell<Option<String>>,
+    /// For a window opened again at a start: the address From stood at when it first opened, which `from_filled` is
+    /// then, whatever From is filled with now.
+    from_opened: RefCell<Option<String>>,
     /// The draft is being saved to Drafts.
     saving: Cell<bool>,
 }
@@ -194,8 +197,9 @@ pub fn open(ui: &Rc<Ui>, draft: Draft) {
         ui: Rc::downgrade(ui),
         remote: RefCell::new(draft.remote.clone()),
         kept: RefCell::new(draft.files.clone()),
-        unkept: Cell::new(false),
+        unkept: Cell::new(draft.opened.as_ref().is_some_and(|o| o.unkept)),
         from_filled: Default::default(),
+        from_opened: RefCell::new(draft.opened.as_ref().and_then(|o| o.from.clone())),
         saving: Cell::new(false),
     });
     if let Some(id) = &draft.remote {
@@ -219,9 +223,12 @@ pub fn open(ui: &Rc<Ui>, draft: Draft) {
     );
 
     // A draft opened from the store is unsaved work from its first moment: what it started from (a reply's quote,
-    // a mailto: link's subject) is not known any more, so all of it counts as written, and closing asks.
-    if draft.id.is_none() {
-        *c.initial.borrow_mut() = fields(&c);
+    // a mailto: link's subject) is not known any more, so all of it counts as written, and closing asks. But for a
+    // change to a draft in Drafts, whose start the store kept: only what differs from it is saved to that draft.
+    match &draft.opened {
+        Some(opened) => *c.initial.borrow_mut() = opened.fields.clone(),
+        None if draft.id.is_none() => *c.initial.borrow_mut() = fields(&c),
+        None => {}
     }
     // The title-bar close button and the compositor's close (Super+W) ask first, like Esc.
     c.window.connect_close_request(clone!(
@@ -425,7 +432,11 @@ fn fill_from(c: &Compose, ui: &Ui, wanted: Option<&str>) {
         .and_then(|w| options.iter().position(|o| o.email.eq_ignore_ascii_case(w)))
         .unwrap_or(0);
     c.from.set_selected(selected as u32);
-    *c.from_filled.borrow_mut() = options.get(selected).map(|a| a.email.clone());
+    *c.from_filled.borrow_mut() = c
+        .from_opened
+        .borrow()
+        .clone()
+        .or_else(|| options.get(selected).map(|a| a.email.clone()));
     *c.from_emails.borrow_mut() = options.into_iter().map(|a| a.email).collect();
 }
 
@@ -490,6 +501,7 @@ fn adopt(c: &Rc<Compose>, saved: &crate::api::Draft) {
     c.kept.replace(saved.attachments.clone());
     c.attachments.borrow_mut().clear();
     c.unkept.set(false);
+    c.from_opened.take();
     c.from_filled.replace(from_now(c));
     *c.initial.borrow_mut() = fields(c);
     render_chips(c);
@@ -504,6 +516,13 @@ fn send_saved(mail: &Mail, id: String, edit: &DraftEdit) -> (Option<crate::api::
     match mail.update_draft(&id, edit) {
         Ok(saved) => {
             let sent = mail.send_draft(&saved.id).map_err(|e| e.to_string());
+            // The window stays open on a failed send, and takes a file off the draft by its ID, which iCloud Mail's
+            // answer to a save does not carry: the draft is read again for them.
+            let saved = if sent.is_err() && saved.attachments.iter().any(|a| a.id.is_empty()) {
+                mail.draft(&saved.id).unwrap_or(saved)
+            } else {
+                saved
+            };
             (Some(saved), sent)
         }
         Err(e) => (None, Err(e.to_string())),
@@ -619,7 +638,12 @@ fn snapshot(c: &Compose) -> Draft {
         from: from_now(c),
         id: Some(c.draft_id.clone()),
         remote: c.remote.borrow().clone(),
-        files: Vec::new(),
+        files: c.kept.borrow().clone(),
+        opened: c.remote.borrow().is_some().then(|| util::Opened {
+            fields: c.initial.borrow().clone(),
+            from: c.from_filled.borrow().clone(),
+            unkept: c.unkept.get(),
+        }),
     }
 }
 
@@ -717,7 +741,7 @@ fn save_now(c: &Compose) -> bool {
         timer.remove();
     }
     let Some(store) = &c.store else { return false };
-    let result = if dirty(&fields(c), &c.initial.borrow(), 0) {
+    let result = if c.unkept.get() || dirty(&fields(c), &c.initial.borrow(), 0) {
         store.save(&c.draft_id, &snapshot(c))
     } else {
         store.remove(&c.draft_id)
@@ -916,6 +940,7 @@ fn render_chips(c: &Rc<Compose>) {
                     if i < c.kept.borrow().len() {
                         c.kept.borrow_mut().remove(i);
                         c.unkept.set(true);
+                        save_soon(&c);
                     }
                 } else if i - draft_files < c.attachments.borrow().len() {
                     c.attachments.borrow_mut().remove(i - draft_files);

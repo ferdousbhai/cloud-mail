@@ -491,11 +491,11 @@ struct DraftEnvelope {
     draft: Draft,
 }
 
-/// A worker from before drafts answers any `/api/drafts` path with a plain "not found"; one that
-/// has them says "draft not found" of a draft that isn't there.
+/// A worker from before drafts answers any `/api/drafts` path with a plain "not found". One that has them never
+/// says that there: a draft that isn't there is "draft not found", and a reply's missing message is named.
 fn drafts_answer<T>(r: Result<T>) -> Result<T> {
     r.map_err(|e| {
-        if e.kind == ErrorKind::NotFound && e.message != "draft not found" {
+        if e.kind == ErrorKind::NotFound && e.message == "not found" {
             Error::new(
                 ErrorKind::WorkerOutdated,
                 "your worker is older than this cloudmail and cannot keep drafts: update it with `cloudmail setup` (invited? its admin runs that)",

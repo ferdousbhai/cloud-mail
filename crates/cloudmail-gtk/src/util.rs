@@ -49,6 +49,20 @@ pub struct Draft {
     pub remote: Option<String>,
     /// That draft's files, which stay on it unless they are removed.
     pub files: Vec<cloudmail_api::Attachment>,
+    /// For a change to that draft kept by `drafts::Store` from an earlier run: what its window first held.
+    pub opened: Option<Opened>,
+}
+
+/// What the window of a draft from Drafts held as it opened. Only what differs from it is saved to the draft, so a
+/// window opened again at the next start has to know it still: against nothing, a field the owner emptied would
+/// look untouched, and the draft would be sent with what they had taken out.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Opened {
+    /// To, Cc, Subject and the text.
+    pub fields: [String; 4],
+    pub from: Option<String>,
+    /// One of the draft's files was taken off it in the window; `Draft::files` are those left.
+    pub unkept: bool,
 }
 
 impl Draft {
@@ -64,6 +78,7 @@ impl Draft {
             id: None,
             remote: Some(d.id.clone()),
             files: d.attachments.clone(),
+            opened: None,
         }
     }
 }

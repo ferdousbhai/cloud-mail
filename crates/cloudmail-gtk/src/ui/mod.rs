@@ -1892,7 +1892,15 @@ impl Ui {
                             let id = detail.thread.id.clone();
                             *ui.current.borrow_mut() = Some(detail);
                             ui.render_current();
-                            if unread && ui.view.get() != View::Screener {
+                            // A thread still waiting in the Screener stays unread until its sender is let in,
+                            // whether it was opened from there or by its ID (`cloudmail open`).
+                            let waiting = ui.view.get() == View::Screener
+                                || ui
+                                    .current
+                                    .borrow()
+                                    .as_ref()
+                                    .is_some_and(|d| d.thread.folder == "screener");
+                            if unread && !waiting {
                                 ui.set_unread(&id, false);
                             }
                         }

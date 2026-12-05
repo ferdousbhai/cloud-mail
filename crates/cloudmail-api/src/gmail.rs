@@ -358,6 +358,18 @@ fn clean_mime_type(t: &str) -> String {
 /// An RFC 5322 message for `users.messages.send`: plain text, or multipart/mixed with the text
 /// first and each attachment after it.
 pub fn build_message(from: &Address, req: &SendRequest, threading: Option<&Threading>, date: &str) -> String {
+    build_formatted(from, req, threading, date, None)
+}
+
+/// [`build_message`], with the text as it was formatted (`html`) beside its plain form: a draft
+/// written in Gmail keeps its formatting through a change that gives no new text.
+fn build_formatted(
+    from: &Address,
+    req: &SendRequest,
+    threading: Option<&Threading>,
+    date: &str,
+    html: Option<&str>,
+) -> String {
     let list = |items: &[String]| {
         items
             .iter()
@@ -385,19 +397,32 @@ pub fn build_message(from: &Address, req: &SendRequest, threading: Option<&Threa
         head.push(format!("References: {}", clean(&refs)));
     }
     head.push("MIME-Version: 1.0".into());
-    let text = "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64";
-    let body = base64_lines(req.text.replace("\r\n", "\n").replace('\n', "\r\n").as_bytes());
-    if req.attachments.is_empty() {
-        return format!("{}\r\n{text}\r\n\r\n{body}\r\n", head.join("\r\n"));
-    }
-    // Every part is base64, which never contains "=_", so the boundary can't occur inside one.
+    let encoded = "charset=utf-8\r\nContent-Transfer-Encoding: base64";
+    let plain = format!(
+        "Content-Type: text/plain; {encoded}\r\n\r\n{}\r\n",
+        base64_lines(req.text.replace("\r\n", "\n").replace('\n', "\r\n").as_bytes())
+    );
+    // Every part is base64, which never contains "=_", so a boundary can't occur inside one.
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
+    let body = match html {
+        None => plain,
+        Some(html) => {
+            let b = format!("=_cloudmail_text_{nanos:x}");
+            format!(
+                "Content-Type: multipart/alternative; boundary=\"{b}\"\r\n\r\n--{b}\r\n{plain}--{b}\r\nContent-Type: text/html; {encoded}\r\n\r\n{}\r\n--{b}--\r\n",
+                base64_lines(html.as_bytes())
+            )
+        }
+    };
+    if req.attachments.is_empty() {
+        return format!("{}\r\n{body}", head.join("\r\n"));
+    }
     let boundary = format!("=_cloudmail_{nanos:x}");
     head.push(format!("Content-Type: multipart/mixed; boundary=\"{boundary}\""));
-    let mut out = format!("{}\r\n\r\n--{boundary}\r\n{text}\r\n\r\n{body}\r\n", head.join("\r\n"));
+    let mut out = format!("{}\r\n\r\n--{boundary}\r\n{body}", head.join("\r\n"));
     for a in &req.attachments {
         let (name, filename) = filename_params(&a.filename);
         out.push_str(&format!(
@@ -1591,8 +1616,9 @@ impl Gmail {
         req: &SendRequest,
         thread: Option<String>,
         threading: Option<Threading>,
+        html: Option<&str>,
     ) -> Result<Draft> {
-        let message = build_message(from, req, threading.as_ref(), &chrono::Utc::now().to_rfc2822());
+        let message = build_formatted(from, req, threading.as_ref(), &chrono::Utc::now().to_rfc2822(), html);
         let metadata = thread.map(|t| json!({ "message": { "threadId": t } }));
         let saved = match existing {
             Some(id) => self.upload(
@@ -1861,13 +1887,29 @@ impl Provider for Gmail {
     fn create_draft(&self, req: &SendRequest) -> Result<Draft> {
         let from = self.sender_identity(req.from.as_deref())?;
         let (thread, threading) = self.reply_threading(req)?;
-        self.save_draft(None, &from, req, thread, threading)
+        self.save_draft(None, &from, req, thread, threading, None)
     }
 
     fn update_draft(&self, id: &str, edit: &DraftEdit) -> Result<Draft> {
         let local = self.draft_id(id)?;
         let stored = self.raw_draft(local)?;
         let draft = self.parse_draft(&stored)?;
+        // What the draft holds and `Draft` does not show: its text as formatted, and the files
+        // shown in that text. Gmail takes a changed draft whole, as the plain parts built here.
+        let (mut html, mut all) = (None, Vec::new());
+        self.walk(
+            &text(&stored["message"]["id"]),
+            &stored["message"]["payload"],
+            &mut None,
+            &mut html,
+            &mut all,
+        );
+        let inline: Vec<String> = all.into_iter().filter(|a| a.inline).map(|a| a.filename).collect();
+        if !inline.is_empty() {
+            return Err(self.fail(ErrorKind::BadRequest, inline_refusal(id, &inline, "Gmail")));
+        }
+        // The text keeps its formatting unless a new text was given, which is plain.
+        let html = html.filter(|_| edit.text.is_none());
         let (mut req, kept) = edit.applied(&draft);
         // Gmail takes a draft whole: the files that stay are fetched and put back.
         let mut files = Vec::new();
@@ -1902,7 +1944,7 @@ impl Provider for Gmail {
                 }),
             )
         };
-        self.save_draft(Some(local), &from, &req, thread, threading)
+        self.save_draft(Some(local), &from, &req, thread, threading, html.as_deref())
     }
 
     fn send_draft(&self, id: &str) -> Result<SendResponse> {

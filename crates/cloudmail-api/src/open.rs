@@ -20,9 +20,11 @@ pub enum Target {
 }
 
 impl Target {
-    /// Reads an argument, or `None` for one that is none of Cloudmail's. `accounts` are the linked accounts' names,
-    /// which prefix their IDs: `gmail:18c2…` is a thread only where an account is named `gmail`.
-    pub fn parse<S: AsRef<str>>(arg: &str, accounts: &[S]) -> Option<Target> {
+    /// Reads an argument, or `None` for one that is none of Cloudmail's. `accounts` are the linked accounts, each
+    /// its name, which prefixes its IDs, and its provider, which says what a thread's or a draft's ID looks like
+    /// there: `gmail:18c2…` is a thread only where a Gmail account is named `gmail`, and `gmail:18c2…:1`, one of its
+    /// attachments, is nothing to open.
+    pub fn parse<N: AsRef<str>, P: AsRef<str>>(arg: &str, accounts: &[(N, P)]) -> Option<Target> {
         if arg.starts_with("mailto:") {
             return Some(Target::Mailto(arg.to_string()));
         }
@@ -36,15 +38,13 @@ impl Target {
             return Some(Target::Draft(arg.to_string()));
         }
         let (account, rest) = arg.split_once(':')?;
-        if rest.is_empty() || !printable(rest) || !accounts.iter().any(|a| a.as_ref() == account) {
+        let provider = accounts.iter().find(|(name, _)| name.as_ref() == account)?.1.as_ref();
+        if !printable(rest) || rest == "draft" {
             return None;
         }
         match rest.strip_prefix("draft:") {
-            Some("") => None,
-            Some(_) => Some(Target::Draft(arg.to_string())),
-            // A thread has messages (`gmail:<thread>/<message>`), and they are not what is opened.
-            None if rest == "draft" || rest.contains('/') => None,
-            None => Some(Target::Thread(arg.to_string())),
+            Some(draft) => draft_shape(provider, draft).then(|| Target::Draft(arg.to_string())),
+            None => thread_shape(provider, rest).then(|| Target::Thread(arg.to_string())),
         }
     }
 
@@ -63,6 +63,38 @@ impl Target {
 fn own_id(arg: &str, prefix: &str) -> bool {
     arg.strip_prefix(prefix)
         .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+fn digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Letters, digits, `-` and `_`: Gmail's IDs, and base64url.
+fn word(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Whether `id`, an ID without its account's name, is a thread's as that provider's module writes one. A message
+/// (`<thread>/<message>`) and an attachment are not what is opened.
+fn thread_shape(provider: &str, id: &str) -> bool {
+    match provider {
+        // `<topic>`, or `<topic>:<its item in a box>`.
+        "hey" => id.splitn(2, ':').all(digits),
+        // Gmail's thread ID; `<message>:<part>` is an attachment.
+        "gmail" => word(id),
+        // `t` and base64url; `a…` is an attachment.
+        "icloud" => id.strip_prefix('t').is_some_and(word),
+        _ => !id.is_empty() && !id.contains('/'),
+    }
+}
+
+/// The same for a draft's, after `draft:`.
+fn draft_shape(provider: &str, id: &str) -> bool {
+    match provider {
+        "hey" => digits(id),
+        "gmail" | "icloud" => word(id),
+        _ => !id.is_empty(),
+    }
 }
 
 /// No spaces and nothing unprintable: an ID is one word. Nor a percent sign, which no ID has: GIO undoes a link's
@@ -104,7 +136,13 @@ impl Link {
 mod tests {
     use super::*;
 
-    const ACCOUNTS: &[&str] = &["hey", "gmail", "gmail-2", "icloud"];
+    const ACCOUNTS: &[(&str, &str)] = &[
+        ("hey", "hey"),
+        ("gmail", "gmail"),
+        ("gmail-2", "gmail"),
+        ("icloud", "icloud"),
+    ];
+    const NONE: &[(&str, &str)] = &[];
 
     #[test]
     fn an_argument_is_told_by_its_shape() {
@@ -162,12 +200,30 @@ mod tests {
             "gmail:a b",
             "gmail:18c2%2F",
             ":x",
+            // A linked account's IDs that are neither a thread's nor a draft's: an attachment's, a message's, and
+            // what no command prints.
+            "gmail:18c2f0a9b7d1e345:1",
+            "gmail-2:18c2f0a9b7d1e345:0.1",
+            "icloud:aeyJmIjoiSU5CT1gifQ",
+            "icloud:meyJmIjoiSU5CT1gifQ",
+            "icloud:t",
+            "hey:1:2:3",
+            "hey:abc",
+            "hey:$(id)",
+            "hey:draft:abc",
+            "hey:draft:1:2",
+            "gmail:draft:r-1:0",
+            "icloud:draft:77:1",
         ] {
             assert_eq!(Target::parse(other, ACCOUNTS), None, "{other:?}");
         }
         // An account's ID is one only where that account is linked.
-        assert_eq!(Target::parse("gmail:18c2f0a9b7d1e345", &[] as &[&str]), None);
-        assert!(Target::parse("t_4f0c2a9be1d34c7a8b10", &[] as &[&str]).is_some());
+        assert_eq!(Target::parse("gmail:18c2f0a9b7d1e345", NONE), None);
+        assert!(Target::parse("t_4f0c2a9be1d34c7a8b10", NONE).is_some());
+        // And it is read as that account's provider writes it, whatever the account is named.
+        assert!(Target::parse("work:18c2f0a9b7d1e345", &[("work", "gmail")]).is_some());
+        assert_eq!(Target::parse("work:1234567:89012", &[("work", "gmail")]), None);
+        assert!(Target::parse("work:1234567:89012", &[("work", "hey")]).is_some());
     }
 
     #[test]

@@ -34,8 +34,9 @@
 //!   names it, `draftGuid: "Drafts/<uid>"`, and the answer's uid is the draft's new one (the app's
 //!   compose window sends its draft's guid without the `message:` prefix; read from `main.js` again
 //!   2026-12-05). A draft is a message of the `Drafts` mailbox: listed with `thread/search` there,
-//!   read with `thread/get` and `message/get`, deleted with `thread/move` to `Deleted Messages`. A
-//!   reply's draft shares its conversation with the mail it answers. Files go first to `message/part`
+//!   read with `thread/get` and `message/get`, deleted with `thread/move` to `Deleted Messages`
+//!   (the app has no move of one message: `main.js` read again 2026-12-05), so two drafts of one
+//!   conversation cannot be deleted apart. A reply's draft shares its conversation with the mail it answers. Files go first to `message/part`
 //!   (`POST ?X-id=&X-type=&X-size=&X-name=`, the file as the body) → `{messagePart: {guid, url}}`,
 //!   then into `attachments` as `{guid, name, url, contentID, size, datatype, …}`.
 //! - Your addresses and name: `GET <mcc>/cc/mail/v1/account/<dsid>/preference/web/all?userEntryPoint=/mail/load`
@@ -199,7 +200,14 @@ pub struct Icloud {
 /// A message's header block, its text and HTML bodies and its files.
 type Contents = (String, Option<String>, Option<String>, Vec<Attachment>);
 /// A draft, the conversation it lies in, and its reply headers (In-Reply-To, References).
-type ReadDraft = (Draft, String, Option<(String, String)>);
+type ReadDraft = (Draft, String, Option<(String, String)>, Unshown);
+
+/// What a draft holds that [`Draft`] does not show, and a change to it must not lose: its text as
+/// it was formatted, and the files shown in that text.
+struct Unshown {
+    html: Option<String>,
+    inline: Vec<String>,
+}
 /// A draft's `thread/get` entry, with the Message-ID of what it answers.
 type DraftEntry = (Value, Option<String>);
 
@@ -625,6 +633,7 @@ impl Icloud {
         req: &SendRequest,
         replaces: Option<&str>,
         threading: Option<(String, String)>,
+        html: Option<&str>,
     ) -> Result<(String, Option<String>)> {
         let from = self.sender_identity(req.from.as_deref())?;
         let list = |items: &[String]| {
@@ -643,7 +652,7 @@ impl Icloud {
             "bcc": list(&req.bcc),
             "subject": req.subject,
             "textBody": req.text,
-            "htmlBody": text_html(&req.text),
+            "htmlBody": html.map_or_else(|| text_html(&req.text), str::to_string),
             "attachments": [],
             "webmailClientBuild": "current",
             "isHME": false,
@@ -793,10 +802,11 @@ impl Icloud {
         ))
     }
 
-    /// A draft whole, with the reply headers it carries (In-Reply-To, References).
+    /// A draft whole, with the reply headers it carries (In-Reply-To, References) and what of it
+    /// is not shown.
     fn read_draft(&self, uid: &str) -> Result<ReadDraft> {
         let (thread, m, answers) = self.find_draft(uid)?;
-        let (long_header, text, _, attachments) = self.body_and_files(&m)?;
+        let (long_header, text, html, attachments) = self.body_and_files(&m)?;
         let header = mail_parser::MessageParser::default().parse_headers(long_header.as_bytes());
         let threading = header.as_ref().and_then(|h| {
             let in_reply_to = match h.in_reply_to() {
@@ -806,9 +816,13 @@ impl Icloud {
             };
             Some((in_reply_to, references(h).join(" ")))
         });
-        let files = attachments.into_iter().filter(|a| !a.inline).collect();
+        let (inline, files): (Vec<_>, Vec<_>) = attachments.into_iter().partition(|a| a.inline);
         let draft = self.draft_from(&m, answers, text.unwrap_or_default(), files);
-        Ok((draft, thread, threading))
+        let unshown = Unshown {
+            html,
+            inline: inline.into_iter().map(|a| a.filename).collect(),
+        };
+        Ok((draft, thread, threading, unshown))
     }
 
     /// The draft just saved, from what was saved: iCloud answers a save with the uid alone.
@@ -1345,7 +1359,7 @@ impl Provider for Icloud {
     }
 
     fn send(&self, req: &SendRequest) -> Result<SendResponse> {
-        let (uid, thread_id) = self.save_draft(req, None, None)?;
+        let (uid, thread_id) = self.save_draft(req, None, None, None)?;
         self.call("draft/send", None, json!({ "messageGuid": format!("{DRAFTS}/{uid}") }))?;
         Ok(SendResponse {
             thread_id,
@@ -1405,13 +1419,21 @@ impl Provider for Icloud {
     }
 
     fn create_draft(&self, req: &SendRequest) -> Result<Draft> {
-        let (uid, thread_id) = self.save_draft(req, None, None)?;
+        let (uid, thread_id) = self.save_draft(req, None, None, None)?;
         Ok(self.saved(&uid, req, thread_id))
     }
 
     fn update_draft(&self, id: &str, edit: &DraftEdit) -> Result<Draft> {
         let uid = self.draft_uid(id)?;
-        let (draft, _, threading) = self.read_draft(uid)?;
+        let (draft, _, threading, unshown) = self.read_draft(uid)?;
+        // A save takes the draft whole, and the app's way of saving a file shown in the text is
+        // not established: refused, rather than saved without it.
+        if !unshown.inline.is_empty() {
+            return Err(self.fail(
+                ErrorKind::BadRequest,
+                inline_refusal(id, &unshown.inline, "iCloud Mail"),
+            ));
+        }
         let (mut req, kept) = edit.applied(&draft);
         // iCloud takes a draft whole: the files that stay are fetched and put back.
         let mut files = Vec::new();
@@ -1426,7 +1448,9 @@ impl Provider for Icloud {
         files.append(&mut req.attachments);
         req.attachments = files;
         // The saved draft takes the old one's place, under a new uid.
-        let (new_uid, _) = self.save_draft(&req, Some(uid), threading)?;
+        // The text keeps its formatting unless a new text was given, which is plain.
+        let html = unshown.html.filter(|_| edit.text.is_none());
+        let (new_uid, _) = self.save_draft(&req, Some(uid), threading, html.as_deref())?;
         self.draft_threads_known.lock().unwrap().remove(uid);
         Ok(self.saved(&new_uid, &req, draft.thread_id))
     }
@@ -1442,11 +1466,28 @@ impl Provider for Icloud {
         })
     }
 
-    /// To iCloud Mail's Trash. iCloud moves a conversation's messages in a mailbox together, so two
-    /// drafts answering the same conversation go together.
+    /// To iCloud Mail's Trash. iCloud moves a conversation's messages in a mailbox together
+    /// (`thread/move`, the only move the app has), so a draft that shares its conversation with
+    /// another draft cannot be deleted alone: it is refused rather than take the other with it.
     fn delete_draft(&self, id: &str) -> Result<()> {
         let uid = self.draft_uid(id)?;
         let (thread, ..) = self.find_draft(uid)?;
+        let others: Vec<String> = self
+            .drafts_of(&thread)?
+            .iter()
+            .map(|(m, _)| str_of(&m["uid"]))
+            .filter(|other| other != uid)
+            .map(|other| format!("{}:draft:{other}", self.name))
+            .collect();
+        if !others.is_empty() {
+            return Err(self.fail(
+                ErrorKind::BadRequest,
+                format!(
+                    "{id} shares its conversation with {}, and iCloud Mail deletes a conversation's drafts together: delete them in iCloud Mail, or send one first",
+                    others.join(" and ")
+                ),
+            ));
+        }
         self.call(
             "thread/move",
             Some(DRAFTS),

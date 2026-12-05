@@ -828,8 +828,12 @@ takes `compose`'s flags (`--to` and `--subject` may wait), `draft edit` any of t
 replace the list (`""` clears it), `-m` replaces the whole text, `--attach` adds a file and `--detach <name>`
 removes one. A draft's ID is `d_…` in the worker, `gmail:draft:…`, `hey:draft:…` or `icloud:draft:…` in an
 account; iCloud Mail gives a changed draft a new ID (the answer's `data.id`). HEY's CLI does not list a draft's
-files or the thread it answers, and cannot change its files (they are still sent with it). A worker older than
-this cloudmail keeps no drafts: `worker_outdated`, until `cloudmail setup` updates it.
+files or the thread it answers, and cannot change its files (they are still sent with it). A Gmail or iCloud
+Mail draft written in their own apps keeps its formatting through a change, unless `-m` gives a new text, which
+is plain; one that shows a picture in its text is not changed here (`usage`: change it in that app). iCloud Mail
+deletes a conversation's drafts together, so one of two drafts answering the same thread is not deleted alone
+(`usage`, naming the other). A worker older than this cloudmail keeps no drafts: `worker_outdated`, until
+`cloudmail setup` updates it.
 
 `--attach FILE` (repeatable, on compose, reply and draft create) sends files; the type comes from the extension.
 A missing or unreadable file is a usage error before anything is sent. Your worker sends at most

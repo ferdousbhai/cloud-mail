@@ -185,8 +185,10 @@ sent; malformed attachments get `400`.
 ```
 
 A draft is its writer's alone, like their mail. A draft that isn't there is `404` with the error
-`draft not found`; a worker from before drafts answers every `/api/drafts` path with a plain `not found`,
-which is how the CLI tells that the worker needs updating (`worker_outdated`: run `cloudmail setup`).
+`draft not found`, whatever the ID looks like, and a method a path does not take is `405`; a worker from before
+drafts answers every `/api/drafts` path with a plain `not found`, which is how the CLI tells that the worker needs
+updating (`worker_outdated`: run `cloudmail setup`), so nothing under `/api/drafts` says that. A reply's draft whose
+answered message has since been deleted has `reply_to_message_id` and `thread_id` null, and is sent as a new message.
 Drafts are in D1 (`migrations/0008_drafts.sql`, which setup applies) and their files in R2 under `draft/`.
 
 Health check (no auth): `GET /health` → `{ "ok": true }`.
