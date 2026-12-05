@@ -1,0 +1,61 @@
+# `cloudmail open <id>`: one thread or one draft, by the ID every command prints for it, which a card under one of
+# Ghost's answers runs. The command hands the app a link (`cloudmail_api::open`); dev/qa/open.args starts this app
+# with a thread's, as the command starts one that is not running.
+
+# Started so, the window shows that thread: its row in the Inbox is the selected one, it is read, and the reader's
+# actions are there.
+{"do":"wait","role":"list-item","name":"Autumn catalogue","selected":true}
+{"do":"wait","role":"label","name":"5 conversations · 1 unread"}
+{"do":"wait","role":"button","name":"Reply (r)","visible":true}
+{"do":"wait","role":"button","name":"Archive (e)","visible":true}
+{"do":"wait","role":"list-item","name":"Trail map for Saturday","selected":false}
+
+# A running app is asked the same way (`app.open-link` stands in for the second start, which needs a session bus):
+# another thread of the list on show moves the selection to it.
+{"do":"action","name":"app.open-link","parameter":"'cloudmail:///thread/t3'"}
+{"do":"wait","role":"list-item","name":"Re: invoice 2291","selected":true}
+{"do":"wait","role":"list-item","name":"Autumn catalogue","selected":false}
+
+# One that the Inbox does not list is shown all the same, with no row selected: an archived thread, which can be
+# moved back and not archived again.
+{"do":"action","name":"app.open-link","parameter":"'cloudmail:thread/t6'"}
+{"do":"wait","role":"button","name":"Move to Inbox (i)","visible":true}
+{"do":"wait","role":"button","name":"Archive (e)","visible":false}
+{"do":"wait","role":"list-item","name":"Re: invoice 2291","selected":false}
+
+# From a box that does not list the thread, the window goes to the Inbox for it. From one that does, it stays.
+{"do":"key","keys":"4"}
+{"do":"wait","role":"list-item","name":"Lake photos","visible":true}
+{"do":"action","name":"app.open-link","parameter":"'cloudmail:thread/t4'"}
+{"do":"wait","role":"list-item","name":"Your ticket to Halden","selected":true}
+{"do":"wait","role":"list-item","name":"Lake photos","visible":false}
+{"do":"key","keys":"3"}
+{"do":"wait","role":"list-item","name":"Boots","visible":true,"selected":false}
+{"do":"action","name":"app.open-link","parameter":"'cloudmail:thread/t6'"}
+{"do":"wait","role":"list-item","name":"Boots","selected":true}
+{"do":"wait","role":"button","name":"Move to Inbox (i)","visible":true}
+
+# A draft's ID opens the draft in the composer, as Enter on its row in Drafts does; asked again, it is the same
+# window.
+{"do":"action","name":"app.open-link","parameter":"'cloudmail:draft/d1'"}
+{"do":"wait","role":"window","name":"Draft","visible":true}
+{"do":"wait","role":"text-box","name":"To","text":"Mika Lindqvist <mika@example.com>"}
+{"do":"wait","role":"text-box","name":"Subject","text":"Lake photos, at last"}
+{"do":"wait","role":"button","name":"Remove lake-01.jpg","visible":true}
+{"do":"action","name":"app.open-link","parameter":"'cloudmail:draft/d1'"}
+{"do":"key","keys":"Escape"}
+{"do":"wait","role":"window","name":"Draft","visible":false}
+{"do":"wait","role":"list-item","name":"Boots","selected":true}
+
+# A thread that is gone says so, over the Inbox with nothing selected.
+{"do":"action","name":"app.open-link","parameter":"'cloudmail:thread/t99'"}
+{"do":"wait","toasts":["Couldn't open conversation: not found"]}
+{"do":"wait","role":"list-item","name":"Trail map for Saturday","visible":true,"selected":false}
+{"do":"wait","role":"button","name":"Reply (r)","visible":false}
+
+# The Screener's link, and one that is none of Cloudmail's, which does nothing.
+{"do":"action","name":"app.open-link","parameter":"'cloudmail:screener'"}
+{"do":"wait","role":"list-item","name":"Brightline Offers","visible":true}
+{"do":"action","name":"app.open-link","parameter":"'cloudmail:inbox'"}
+{"do":"wait","role":"list-item","name":"Brightline Offers","visible":true}
+{"do":"quit"}

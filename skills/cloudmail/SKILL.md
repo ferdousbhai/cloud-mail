@@ -167,6 +167,9 @@ phone and web apps too. The user finds every draft under Drafts in the Cloudmail
 the composer to change, send or discard. After `draft edit`, use the `data.id` it answers (iCloud Mail's
 changes). HEY's drafts list no attachments and can't change them, though they are sent.
 
+To put one thread or draft in front of the user, `cloudmail open <id>` shows it in the Cloudmail window (a
+draft in the composer); it reads nothing back.
+
 ## Rules
 
 - Save tokens: `--quiet` (data only), `--ids-only`, `--count`, small `--limit`; read one thread at a

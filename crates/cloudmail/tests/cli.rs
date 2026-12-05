@@ -852,8 +852,9 @@ fn self_documentation() {
     assert_eq!(v["data"]["configured"], true);
 }
 
-/// `cloudmail open` starts the desktop app in its place with the links it was given (what `cloudmail.desktop` runs),
-/// and fails as any command does when there is no app to start.
+/// `cloudmail open` starts the desktop app in its place with the links it was given (what `cloudmail.desktop` runs)
+/// or the link for the thread or draft whose ID it was given, refuses what is neither, and fails as any command does
+/// when there is no app to start.
 #[test]
 fn open_starts_the_desktop_app_with_its_links() {
     let m = mock(default_handler);
@@ -875,6 +876,53 @@ fn open_starts_the_desktop_app_with_its_links() {
     );
     assert_eq!(o.status.code(), Some(0), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(std::fs::read_to_string(&said).unwrap(), format!("{link}\n"));
+
+    // A thread's or a draft's ID, the worker's or a linked account's, reaches the app as the link it reads the item
+    // from; the IDs are those the sources lines carry (`<app> open <id>` is what a card under Ghost's answer runs).
+    let config = dir.join("config");
+    std::fs::create_dir_all(config.join("cloudmail")).unwrap();
+    std::fs::write(
+        config.join("cloudmail").join("config.toml"),
+        "[accounts.hey]\n\n[accounts.gmail]\n",
+    )
+    .unwrap();
+    let env = [
+        ("CLOUDMAIL_APP", Some(app.to_str().unwrap())),
+        ("XDG_CONFIG_HOME", Some(config.to_str().unwrap())),
+    ];
+    for (id, link) in [
+        ("t_4f0c2a9be1d34c7a8b10", "cloudmail:thread/t_4f0c2a9be1d34c7a8b10"),
+        ("hey:1234567:89012", "cloudmail:thread/hey%3A1234567%3A89012"),
+        ("gmail:18c2f0a9b7d1e345", "cloudmail:thread/gmail%3A18c2f0a9b7d1e345"),
+        ("d_4f0c2a9be1d34c7a8b10", "cloudmail:draft/d_4f0c2a9be1d34c7a8b10"),
+        ("gmail:draft:r-84", "cloudmail:draft/gmail%3Adraft%3Ar-84"),
+        ("cloudmail:screener", "cloudmail:screener"),
+    ] {
+        let o = cloudmail_env(&m, &["open", id], None, &env);
+        assert_eq!(o.status.code(), Some(0), "{id}: {}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(std::fs::read_to_string(&said).unwrap(), format!("{link}\n"), "{id}");
+    }
+    // With no argument the app is started as it is.
+    let o = cloudmail_env(&m, &["open"], None, &env);
+    assert_eq!(o.status.code(), Some(0), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(std::fs::read_to_string(&said).unwrap(), "\n");
+    // What is none of Cloudmail's is a usage error, and the app is not started: an account that is not linked here,
+    // a message's ID, a web link, a word.
+    std::fs::remove_file(&said).unwrap();
+    for other in [
+        "icloud:t1",
+        "m_4f0c2a9be1d34c7a8b10",
+        "https://example.com/",
+        "inbox",
+        "cloudmail:inbox",
+    ] {
+        let o = cloudmail_env(&m, &["open", other], None, &env);
+        assert_fails!(o, "usage");
+        assert!(!said.exists(), "{other} started the app");
+    }
+    let o = cloudmail_env(&m, &["open", "t_4f0c2a9be1d34c7a8b10", "inbox"], None, &env);
+    assert_fails!(o, "usage");
+    assert!(!said.exists(), "one bad argument opens nothing");
 
     let o = cloudmail_env(
         &m,
@@ -4280,6 +4328,65 @@ fn drafts_worker() -> impl Fn(&Req) -> (u16, Vec<u8>, &'static str) + Send + Syn
                 }
             }
         }
+    }
+}
+
+/// Every ID a command says it showed (`GHOST_SOURCES`) is one `cloudmail open <id>` takes: a thread's opens in the
+/// window and a draft's in the composer, the worker's and each linked account's. Ghost's bar runs exactly that for
+/// the card of a line.
+#[test]
+fn every_id_a_command_says_is_one_open_takes() {
+    let m = mock(drafts_worker());
+    let h = gmail_home(
+        "open-said",
+        "poll_seconds = 60\n\n[accounts.gmail]\n\n[accounts.hey]\n",
+        true,
+    );
+    let sources = h.home.join("sources.jsonl");
+    let _ = std::fs::remove_file(&sources);
+    let (app, started) = (h.home.join("cloudmail-gtk"), h.home.join("args"));
+    std::fs::write(
+        &app,
+        format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", started.display()),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let env = [
+        ("GHOST_SOURCES", sources.to_str().unwrap()),
+        ("CLOUDMAIL_APP", app.to_str().unwrap()),
+    ];
+    // A draft kept in the worker and one in Gmail, beside those the stand-in HEY has.
+    for from in ["me@example.org", "me@gmail.example"] {
+        let o = h.run(
+            &m,
+            &["draft", "create", "--to", "al@b.com", "--from", from, "-m", "Soon."],
+            &[],
+        );
+        assert!(o.status.success(), "{from}: {}", String::from_utf8_lossy(&o.stderr));
+    }
+    for shown in [&["inbox"][..], &["archive"], &["sent"], &["draft", "list"]] {
+        let o = h.run(&m, shown, &env);
+        assert!(o.status.success(), "{shown:?}: {}", String::from_utf8_lossy(&o.stderr));
+    }
+    let ids: Vec<String> = said(&sources)
+        .iter()
+        .map(|line| line["id"].as_str().unwrap().to_string())
+        .collect();
+    for kind in ["t_", "gmail:", "hey:", "d_", "gmail:draft:", "hey:draft:"] {
+        assert!(ids.iter().any(|id| id.starts_with(kind)), "no {kind} among {ids:?}");
+    }
+    for id in &ids {
+        let _ = std::fs::remove_file(&started);
+        let o = h.run(&m, &["open", id], &env);
+        assert_eq!(o.status.code(), Some(0), "{id}: {}", String::from_utf8_lossy(&o.stderr));
+        let draft = id.starts_with("d_") || id.split(':').nth(1) == Some("draft");
+        let link = format!(
+            "cloudmail:{}/{}\n",
+            if draft { "draft" } else { "thread" },
+            id.replace(':', "%3A")
+        );
+        assert_eq!(std::fs::read_to_string(&started).unwrap(), link, "{id}");
     }
 }
 

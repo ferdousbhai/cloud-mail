@@ -8,7 +8,8 @@ mod util;
 use cloudmail_api as api;
 use cloudmail_api::config;
 
-use gtk::{gdk, gio, glib, prelude::*};
+use cloudmail_api::open::Link;
+use gtk::{gdk, gio, glib, glib::clone, prelude::*};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -74,18 +75,44 @@ fn main() -> glib::ExitCode {
         move |app| ensure(app).present()
     });
 
-    app.connect_open(move |app, files, _| {
+    // What `cloudmail open <argument>` hands on (`cloudmail_api::open`): a `mailto:` link to write to, or a link of
+    // Cloudmail's own for the Screener, a thread or a draft. Started again, the one process gets it here and shows it
+    // in the window it has, brought forward.
+    let show = move |app: &gtk::Application, uri: &str| {
         let ui = ensure(app);
         ui.present();
-        for file in files {
-            let uri = file.uri();
-            if uri.starts_with("mailto:") {
-                ui::compose::open(&ui, util::parse_mailto(&uri));
-            } else if util::is_screener_link(&uri) {
-                ui.show_screener();
+        if uri.starts_with("mailto:") {
+            ui::compose::open(&ui, util::parse_mailto(uri));
+            return;
+        }
+        match Link::parse(uri) {
+            Some(Link::Screener) => ui.show_screener(),
+            Some(Link::Thread(id)) => ui.show_thread(&id),
+            Some(Link::Draft(id)) => ui.show_draft(&id),
+            None => {}
+        }
+    };
+    app.connect_open({
+        let show = show.clone();
+        move |app, files, _| {
+            for file in files {
+                show(app, &file.uri());
             }
         }
     });
+    // The same by name, `app.open-link` with the link: what scripted QA asks a running app with (dev/qa/open.jsonl),
+    // where no session bus carries a second start to it.
+    let open_link = gio::SimpleAction::new("open-link", Some(glib::VariantTy::STRING));
+    open_link.connect_activate(clone!(
+        #[weak]
+        app,
+        move |_, link| {
+            if let Some(link) = link.and_then(|link| link.str()) {
+                show(&app, link);
+            }
+        }
+    ));
+    app.add_action(&open_link);
 
     let code = app.run();
     if RESTART.load(std::sync::atomic::Ordering::SeqCst)

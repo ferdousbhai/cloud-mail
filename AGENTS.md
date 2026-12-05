@@ -70,6 +70,10 @@ fast-forward. Don't open a pull request for the maintainer's own work; those are
 - A command that shows threads says so where `GHOST_SOURCES` names a file (`sources.rs`): a line a thread it
   lists (`listed`) or reads (`read`), which Ghost draws as cards under its answer (Ghost's CONTRACTS.md,
   "Sources"). It is no part of a command's output, and the skill does not speak of it: the model is told nothing.
+  Ghost's bar opens a card with `cloudmail open <that line's id>`, so every ID said there is one `open` takes
+  (`cloudmail_api::open::Target`, told by shape and the linked accounts' names; a test in `tests/cli.rs` holds the
+  two together). The CLI hands the app a link, `cloudmail:thread/<id>` or `cloudmail:draft/<id>`, which
+  `main.rs` reads on a start and on a second start alike (`Ui::show_thread`, `Ui::show_draft`).
 - A draft lives where its message would be sent from (`Mail::create_draft`, by `sender_for`): a linked account's
   own drafts (Gmail's Drafts, `hey draft`, iCloud Mail's Drafts mailbox; IDs `<account>:draft:<id>`), else the
   worker's (`d_…`, `/api/drafts`). Nothing keeps a second copy; the app's `drafts.rs` is only the net under an open
@@ -116,6 +120,9 @@ fast-forward. Don't open a pull request for the maintainer's own work; those are
 - The app's flows are checked by omui's scripted QA: `dev/qa.sh <app built with --features qa> dev/qa/*.jsonl` runs
   them against the same made-up mail on a hidden broadway display (bin/check does), and any GLib warning fails it.
   Release builds and the PKGBUILD's `check()` leave the feature off (`check()` runs the app's unit tests only).
+  A `<script>.args` beside a script is what the app is started with, a line an argument (`dev/qa/open.args`: the link
+  `cloudmail open <id>` hands it), and a running app is asked with the action `app.open-link`, since the hidden display
+  has no session bus to carry a second start.
   A `<script>.state` directory beside a script is the state directory the app starts with, and `<script>.state-after`
   lists the files that must be left in it. A QA build carries the few Danish strings of `dev/qa/da.json`, which omui's
   `{"do":"language","code":"da"}` switches to, and a script answers the file chooser with omui's `picker` (a failure,

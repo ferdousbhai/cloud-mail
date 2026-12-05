@@ -254,6 +254,9 @@ pub const EXAMPLES: &[(&str, &[&str])] = &[
         "open",
         &[
             "cloudmail open",
+            "cloudmail open t_4f0c2a9be1d34c7a8b10",
+            "cloudmail open hey:1234567:89012",
+            "cloudmail open gmail:draft:r-8412345678901234567",
             "cloudmail open 'mailto:sam@example.com?subject=Lake%20photos'",
             "cloudmail open cloudmail:screener",
         ],
@@ -362,7 +365,7 @@ pub const GROUPS: &[(&str, &[(&str, &str)])] = &[
     (
         "CORE COMMANDS",
         &[
-            ("open", "Open the desktop app"),
+            ("open", "Open the desktop app, or a thread or draft in it"),
             ("inbox", "List threads in the Inbox"),
             ("search", "Search mail by words and refinements"),
             ("thread", "Read, archive, mark and delete threads"),
@@ -713,6 +716,9 @@ people: its admin deployed it with `setup` and invites others, who `connect` wit
 ## Concepts
 
 - Threads (IDs `t_…`) contain messages (`m_…`), which have attachments (`a_…`). Times are Unix ms.
+- `cloudmail open <id>` shows the user one item in the desktop app: a thread's ID in its window, a draft's in
+  the composer (any ID `inbox`, `search` or `draft list` prints). It starts the app or brings its window forward,
+  and prints nothing; an argument that is no such ID, `mailto:` link or `cloudmail:screener` is a `usage` error.
 - Folders: `screener`, `inbox`, `archive`, `blocked`. `sent` is a view of threads you wrote in; `all` = every folder but blocked.
 - Mailboxes are your own addresses. A screened mailbox sends first-time senders to the Screener; a
   direct one (`screen: false`, e.g. support@) delivers them to the Inbox.

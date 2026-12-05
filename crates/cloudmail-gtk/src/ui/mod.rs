@@ -1146,6 +1146,31 @@ impl Ui {
         }
     }
 
+    /// Shows one thread by its ID, as a click on its row does: for `cloudmail open <thread id>`, which a card under
+    /// one of Ghost's answers runs. The list stays where it is when the thread is in it, and is the Inbox otherwise;
+    /// the thread's row is the selected one wherever the list has it.
+    pub fn show_thread(self: &Rc<Self>, id: &str) {
+        if self.mail.is_none() {
+            return;
+        }
+        let view = self.view.get();
+        let listed = !matches!(view, View::Screener | View::Drafts) && self.threads.borrow().iter().any(|t| t.id == id);
+        if !listed && view != View::Inbox {
+            self.set_view(View::Inbox);
+        }
+        self.open_thread(id, false);
+        // The row follows what is opening, here or when the list arrives.
+        if !self.list_loading.get() {
+            self.rebuild_rows();
+        }
+    }
+
+    /// Opens one draft by its ID in a compose window, as Enter on its row in Drafts does: for
+    /// `cloudmail open <draft id>`.
+    pub fn show_draft(self: &Rc<Self>, id: &str) {
+        self.open_draft_id(id.to_string());
+    }
+
     /// Whether the window is still there. Closed, it is gone for good, though the app may live a little longer for
     /// work that is under way.
     pub fn is_open(&self) -> bool {
@@ -1884,6 +1909,10 @@ impl Ui {
         let Some(id) = self.threads.borrow().get(idx).map(|t| t.id.clone()) else {
             return;
         };
+        self.open_draft_id(id);
+    }
+
+    fn open_draft_id(self: &Rc<Self>, id: String) {
         let Some(mail) = self.mail.clone() else { return };
         self.draft_windows
             .borrow_mut()

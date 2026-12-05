@@ -235,6 +235,7 @@ ID on your Cloudflare dashboard's home page).
 
 ```sh
 cloudmail open                # the desktop app, or "Cloudmail" in your app launcher
+cloudmail open t_…            # the app at one thread, by its ID (a draft's ID opens it in the composer)
 cloudmail                     # orientation and config status
 cloudmail screener            # who's waiting
 cloudmail screener approve alice@example.com
@@ -297,6 +298,12 @@ to Drafts nor discarded (files attached in that window are not kept with it). Ma
 at once when you come back to it.
 
 To open `mailto:` links in Cloudmail: `xdg-mime default cloudmail.desktop x-scheme-handler/mailto`.
+
+`cloudmail open <id>` shows one item: a thread's ID (`t_…`, or a linked account's `hey:…`, `gmail:…`, `icloud:…`)
+opens the thread in the window, in the list it is on if that lists it and over the Inbox otherwise, and a draft's
+ID (`d_…`, `gmail:draft:…`, `hey:draft:…`, `icloud:draft:…`) opens the draft in a compose window. The app is started
+if it is not running, and its window brought forward if it is. A thread opened so is marked read, as one you click
+is. Anything else but a `mailto:` link or `cloudmail:screener` is refused, and nothing opens.
 
 The app speaks the language picked in Omarchy (Setup > Region > Language) and follows a change while it runs, reading
 right to left where the language does; the mail itself is shown as it came. Only English is translated so far.

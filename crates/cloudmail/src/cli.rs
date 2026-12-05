@@ -95,7 +95,7 @@ pub enum Command {
     User(UserCommand),
     /// Connect to a worker with an invite link: someone's, or your own from `cloudmail machine add`
     Connect(ConnectArgs),
-    /// Open the desktop app (what the app launcher runs), with any mailto: links to write to
+    /// Open the desktop app (what the app launcher runs): at a thread or a draft by its ID, or to write to a mailto: link
     Open(OpenArgs),
     /// Use your mail on another machine of yours: each gets its own token, so none is signed out or copied
     #[command(subcommand)]
@@ -725,7 +725,10 @@ pub enum MachineCommand {
 
 #[derive(Args, Debug)]
 pub struct OpenArgs {
-    /// mailto: links to open a message to, as a browser passes them; cloudmail:screener opens the Screener
+    /// What to show: a thread's ID (t_…, or hey:… / gmail:… / icloud:… for a linked account's), which opens in the
+    /// window; a draft's (d_…, or gmail:draft:… / hey:draft:… / icloud:draft:…), which opens in the composer; a
+    /// mailto: link to write to, as a browser passes one; or cloudmail:screener
+    #[arg(value_name = "ID|LINK")]
     pub links: Vec<String>,
 }
 

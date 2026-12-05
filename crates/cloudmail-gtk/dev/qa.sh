@@ -12,6 +12,7 @@ set -Eeuo pipefail
 # Google is the tests' stand-in `gws` (crates/cloudmail/tests/fake-gws), which signs in at once as me@gmail.example
 # and opens no browser. A file `<script>.google` lists the Google sign-ins the other Cloud apps have as the app starts,
 # one a line: `<app's config directory>/<account> <address>`, as in `cloud-calendar/google sam@gmail.example`.
+# A file `<script>.args` holds what the app is started with, one argument a line: the links `cloudmail open` hands it.
 #
 #   dev/qa.sh <app-binary> <script.jsonl>...
 # There is no desktop portal on the hidden display: a script answers the file chooser itself (omui's `picker`), with
@@ -87,6 +88,10 @@ run() {
     done < "$google"
   fi
 
+  # What the app is started with, as `cloudmail open <id>` starts it.
+  local args=()
+  [[ ! -f ${script%.jsonl}.args ]] || mapfile -t args < "${script%.jsonl}.args"
+
   # A display number and input port from this script's PID and the script's place, so that neither two runs at once
   # nor two scripts one after the other share one. broadwayd listens on that port on 127.0.0.1 alone, where omui sends
   # key presses as broadway's web page would.
@@ -125,7 +130,7 @@ run() {
       CLOUDMAIL_BROWSER=/usr/bin/true \
       WEBKIT_DISABLE_DMABUF_RENDERER=1 GDK_BACKEND=broadway BROADWAY_DISPLAY=":$display" \
       OMUI_QA=1 OMUI_QA_INPUT="127.0.0.1:$port" OMUI_QA_FD=3 \
-      timeout "${OMUI_QA_TIMEOUT:-120}" "$app" <"$script" 3>"$root/answers"
+      timeout "${OMUI_QA_TIMEOUT:-120}" "$app" "${args[@]}" <"$script" 3>"$root/answers"
   ) &
   app_pid=$!
   wait "$app_pid" || status=$?

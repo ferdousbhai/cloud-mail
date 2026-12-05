@@ -11,6 +11,7 @@ pub mod gmail;
 pub mod hey;
 pub mod icloud;
 pub mod keyring;
+pub mod open;
 pub mod provider;
 pub mod screening;
 pub mod search;
