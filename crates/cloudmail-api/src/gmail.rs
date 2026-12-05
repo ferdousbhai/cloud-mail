@@ -99,6 +99,8 @@ const LOGIN_TIMEOUT: Duration = Duration::from_secs(600);
 const LIST_LIMIT: u32 = 100;
 /// `gws` runs at a time when fetching a listing's threads.
 const PARALLEL: usize = 8;
+/// How many drafts are listed: each is a call of its own.
+const DRAFT_LIMIT: u32 = 50;
 const META_HEADERS: &[&str] = &[
     "From",
     "To",
@@ -1474,6 +1476,142 @@ impl Gmail {
         }
     }
 
+    /// The send-as address a message is from: the one asked for, or the account's default.
+    fn sender_identity(&self, from: Option<&str>) -> Result<Address> {
+        let own = self.identities()?;
+        match from.map(bare_email).filter(|f| !f.is_empty()) {
+            Some(f) => own
+                .iter()
+                .find(|a| a.email.eq_ignore_ascii_case(&f))
+                .cloned()
+                .ok_or_else(|| {
+                    self.fail(
+                        ErrorKind::BadRequest,
+                        format!("{f} isn't one of your Gmail send-as addresses"),
+                    )
+                }),
+            None => Ok(own[0].clone()),
+        }
+    }
+
+    /// The Gmail thread a reply joins and the headers it carries.
+    fn reply_threading(&self, req: &SendRequest) -> Result<(Option<String>, Option<Threading>)> {
+        match req.reply_to_message_id.as_deref() {
+            Some(target) => {
+                let (thread, message) = self.message_ref(target)?;
+                Ok((Some(thread.to_string()), Some(self.threading(message)?)))
+            }
+            None => Ok((None, None)),
+        }
+    }
+
+    /// A call that carries a whole message. It goes as a media upload from a file (an argument
+    /// couldn't hold more than about 128 KiB), in a private directory inside gws's working
+    /// directory, removed after.
+    fn upload(&self, method: &[&str], params: Value, metadata: Option<&Value>, message: &str) -> Result<Value> {
+        if !self.signed_in() {
+            return Err(self.not_signed_in());
+        }
+        let dir = PrivateDir::new(&self.dir, ".outgoing").map_err(|e| {
+            self.fail(
+                ErrorKind::AccountUnavailable,
+                format!("could not create a temporary directory in {}: {e}", self.dir.display()),
+            )
+        })?;
+        let path = dir.write("0", "message.eml", message.as_bytes()).map_err(|e| {
+            self.fail(
+                ErrorKind::AccountUnavailable,
+                format!("could not write the message for gws: {e}"),
+            )
+        })?;
+        let relative = path.strip_prefix(&self.dir).unwrap_or(&path).to_path_buf();
+        self.call_with(method, params, metadata, Some(&relative))
+    }
+
+    /// The Gmail draft ID in `gmail:draft:<id>`.
+    fn draft_id<'a>(&self, id: &'a str) -> Result<&'a str> {
+        self.local(id)?
+            .strip_prefix("draft:")
+            .filter(|d| !d.is_empty() && !d.contains([':', '/']))
+            .ok_or_else(|| {
+                self.fail(
+                    ErrorKind::NotFound,
+                    format!("{id} isn't a Gmail draft ID (gmail:draft:<id>)"),
+                )
+            })
+    }
+
+    fn raw_draft(&self, local: &str) -> Result<Value> {
+        self.call(
+            &["drafts", "get"],
+            json!({ "userId": "me", "id": local, "format": "full" }),
+            None,
+        )
+    }
+
+    fn get_draft(&self, local: &str) -> Result<Draft> {
+        self.parse_draft(&self.raw_draft(local)?)
+    }
+
+    /// A draft from `drafts.get` (full): Gmail keeps it as a message of its own.
+    fn parse_draft(&self, d: &Value) -> Result<Draft> {
+        let (Some(id), m) = (d["id"].as_str(), &d["message"]) else {
+            return Err(self.shape_error("drafts get"));
+        };
+        let p = &m["payload"];
+        let (mut body, mut html, mut atts) = (None, None, Vec::new());
+        self.walk(&text(&m["id"]), p, &mut body, &mut html, &mut atts);
+        let replies = !header(p, "In-Reply-To").is_empty();
+        Ok(Draft {
+            id: format!("{}:draft:{id}", self.name),
+            from: header(p, "From"),
+            to: addresses(&header(p, "To")),
+            cc: addresses(&header(p, "Cc")),
+            bcc: addresses(&header(p, "Bcc")),
+            subject: header(p, "Subject"),
+            text: body
+                .filter(|b| !b.trim().is_empty())
+                .or_else(|| html.as_deref().map(html_to_text))
+                .unwrap_or_default(),
+            thread_id: nonempty(text(&m["threadId"]))
+                .filter(|_| replies)
+                .map(|t| format!("{}:{t}", self.name)),
+            reply_to_message_id: None,
+            attachments: atts.into_iter().filter(|a| !a.inline).collect(),
+            updated_at: internal_date(m),
+            account: Some(self.name.clone()),
+        })
+    }
+
+    /// Writes a draft (`drafts.create`, or `drafts.update` of `existing`) and reads it back.
+    fn save_draft(
+        &self,
+        existing: Option<&str>,
+        from: &Address,
+        req: &SendRequest,
+        thread: Option<String>,
+        threading: Option<Threading>,
+    ) -> Result<Draft> {
+        let message = build_message(from, req, threading.as_ref(), &chrono::Utc::now().to_rfc2822());
+        let metadata = thread.map(|t| json!({ "message": { "threadId": t } }));
+        let saved = match existing {
+            Some(id) => self.upload(
+                &["drafts", "update"],
+                json!({ "userId": "me", "id": id }),
+                metadata.as_ref(),
+                &message,
+            )?,
+            None => self.upload(
+                &["drafts", "create"],
+                json!({ "userId": "me" }),
+                metadata.as_ref(),
+                &message,
+            )?,
+        };
+        let id = saved["id"].as_str().ok_or_else(|| self.shape_error("drafts create"))?;
+        self.get_draft(id)
+    }
+
     fn find_part<'a>(part: &'a Value, part_id: &str) -> Option<&'a Value> {
         let own = part["partId"].as_str().unwrap_or("");
         if own == part_id || (part_id == "root" && own.is_empty()) {
@@ -1660,55 +1798,16 @@ impl Provider for Gmail {
     }
 
     fn send(&self, req: &SendRequest) -> Result<SendResponse> {
-        let own = self.identities()?;
-        let from = match req.from.as_deref().map(bare_email).filter(|f| !f.is_empty()) {
-            Some(f) => own
-                .iter()
-                .find(|a| a.email.eq_ignore_ascii_case(&f))
-                .cloned()
-                .ok_or_else(|| {
-                    self.fail(
-                        ErrorKind::BadRequest,
-                        format!("{f} isn't one of your Gmail send-as addresses"),
-                    )
-                })?,
-            None => own[0].clone(),
-        };
-        let (thread, threading) = match req.reply_to_message_id.as_deref() {
-            Some(target) => {
-                let (thread, message) = self.message_ref(target)?;
-                (Some(thread.to_string()), Some(self.threading(message)?))
-            }
-            None => (None, None),
-        };
+        let from = self.sender_identity(req.from.as_deref())?;
+        let (thread, threading) = self.reply_threading(req)?;
         let message = build_message(&from, req, threading.as_ref(), &chrono::Utc::now().to_rfc2822());
-        if !self.signed_in() {
-            return Err(self.not_signed_in());
-        }
-        // The message goes as a media upload from a file (an argument couldn't hold more than about
-        // 128 KiB), in a private directory inside gws's working directory, removed after.
-        let dir = PrivateDir::new(&self.dir, ".outgoing").map_err(|e| {
-            self.fail(
-                ErrorKind::AccountUnavailable,
-                format!("could not create a temporary directory in {}: {e}", self.dir.display()),
-            )
-        })?;
-        let path = dir.write("0", "message.eml", message.as_bytes()).map_err(|e| {
-            self.fail(
-                ErrorKind::AccountUnavailable,
-                format!("could not write the message for gws: {e}"),
-            )
-        })?;
-        let relative = path.strip_prefix(&self.dir).unwrap_or(&path).to_path_buf();
         let metadata = thread.as_ref().map(|t| json!({ "threadId": t }));
-        let sent = self.call_with(
+        let sent = self.upload(
             &["messages", "send"],
             json!({ "userId": "me" }),
             metadata.as_ref(),
-            Some(&relative),
-        );
-        drop(dir);
-        let sent = sent?;
+            &message,
+        )?;
         let thread_id = nonempty(text(&sent["threadId"])).or(thread);
         if let Some(t) = &thread_id {
             self.forget_thread(t);
@@ -1718,6 +1817,116 @@ impl Provider for Gmail {
             message: None,
             warning: None,
         })
+    }
+
+    fn drafts(&self) -> Result<Vec<Draft>> {
+        let listed = self.call(
+            &["drafts", "list"],
+            json!({ "userId": "me", "maxResults": DRAFT_LIMIT }),
+            None,
+        )?;
+        let ids: Vec<String> = listed["drafts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|d| d["id"].as_str().map(str::to_string))
+            .collect();
+        // Gmail lists IDs alone; each draft is one more call, a few at a time.
+        let mut out = Vec::new();
+        for chunk in ids.chunks(PARALLEL) {
+            let got: Vec<Result<Draft>> = std::thread::scope(|s| {
+                let handles: Vec<_> = chunk.iter().map(|id| s.spawn(|| self.get_draft(id))).collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_else(|_| Err(self.shape_error("drafts get"))))
+                    .collect()
+            });
+            for d in got {
+                match d {
+                    Ok(d) => out.push(d),
+                    // Sent or deleted elsewhere since it was listed.
+                    Err(e) if e.kind == ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        out.sort_by_key(|d| std::cmp::Reverse(d.updated_at));
+        Ok(out)
+    }
+
+    fn draft(&self, id: &str) -> Result<Draft> {
+        self.get_draft(self.draft_id(id)?)
+    }
+
+    fn create_draft(&self, req: &SendRequest) -> Result<Draft> {
+        let from = self.sender_identity(req.from.as_deref())?;
+        let (thread, threading) = self.reply_threading(req)?;
+        self.save_draft(None, &from, req, thread, threading)
+    }
+
+    fn update_draft(&self, id: &str, edit: &DraftEdit) -> Result<Draft> {
+        let local = self.draft_id(id)?;
+        let stored = self.raw_draft(local)?;
+        let draft = self.parse_draft(&stored)?;
+        let (mut req, kept) = edit.applied(&draft);
+        // Gmail takes a draft whole: the files that stay are fetched and put back.
+        let mut files = Vec::new();
+        for a in kept {
+            let got = self.download_attachment(&a.id)?;
+            files.push(OutgoingAttachment {
+                filename: a.filename,
+                mime_type: a.mime_type,
+                content: got.bytes,
+            });
+        }
+        files.append(&mut req.attachments);
+        req.attachments = files;
+        let from = self.sender_identity(req.from.as_deref())?;
+        let payload = &stored["message"]["payload"];
+        let in_reply_to = header(payload, "In-Reply-To");
+        let (thread, threading) = if in_reply_to.is_empty() {
+            (None, None)
+        } else {
+            // `build_message` adds the answered message to its References again.
+            let references = header(payload, "References");
+            let references = references
+                .trim()
+                .strip_suffix(in_reply_to.trim())
+                .unwrap_or(&references)
+                .to_string();
+            (
+                nonempty(text(&stored["message"]["threadId"])),
+                Some(Threading {
+                    in_reply_to,
+                    references,
+                }),
+            )
+        };
+        self.save_draft(Some(local), &from, &req, thread, threading)
+    }
+
+    fn send_draft(&self, id: &str) -> Result<SendResponse> {
+        let local = self.draft_id(id)?;
+        let sent = self.call(
+            &["drafts", "send"],
+            json!({ "userId": "me" }),
+            Some(&json!({ "id": local })),
+        )?;
+        let thread_id = nonempty(text(&sent["threadId"]));
+        if let Some(t) = &thread_id {
+            self.forget_thread(t);
+        }
+        Ok(SendResponse {
+            thread_id: thread_id.map(|t| format!("{}:{t}", self.name)),
+            message: None,
+            warning: None,
+        })
+    }
+
+    fn delete_draft(&self, id: &str) -> Result<()> {
+        let local = self.draft_id(id)?;
+        self.call(&["drafts", "delete"], json!({ "userId": "me", "id": local }), None)
+            .map(drop)
     }
 
     fn attachment_limit(&self) -> u64 {
@@ -1955,6 +2164,57 @@ mod tests {
         assert_eq!(g.message_ref("gmail:abc/def").unwrap(), ("abc", "def"));
         assert!(g.message_ref("gmail:abc").is_err());
         assert!(g.thread_id("gmail:m1:2").is_err(), "an attachment isn't a thread");
+        assert_eq!(g.draft_id("gmail:draft:r-12").unwrap(), "r-12");
+        assert!(g.thread_id("gmail:draft:r-12").is_err(), "nor is a draft");
+        assert!(g.draft_id("gmail:abc").is_err() && g.draft_id("gmail:draft:").is_err());
+    }
+
+    #[test]
+    fn a_draft_is_read_from_its_message() {
+        let g = gmail();
+        let b64 = |s: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(s);
+        let stored = json!({
+            "id": "r-7",
+            "message": {
+                "id": "m7", "threadId": "t7", "labelIds": ["DRAFT"], "internalDate": "1790000000000",
+                "payload": {
+                    "partId": "", "mimeType": "multipart/mixed", "filename": "",
+                    "headers": [
+                        { "name": "From", "value": "Sam Sample <me@gmail.example>" },
+                        { "name": "To", "value": "Lee <lee@example.org>, ana@example.net" },
+                        { "name": "Bcc", "value": "boss@example.org" },
+                        { "name": "Subject", "value": "Report" },
+                    ],
+                    "parts": [
+                        { "partId": "0", "mimeType": "text/plain", "filename": "", "headers": [], "body": { "size": 9, "data": b64("First go.") } },
+                        { "partId": "1", "mimeType": "application/pdf", "filename": "report.pdf", "headers": [], "body": { "attachmentId": "A1", "size": 7 } },
+                    ],
+                },
+            },
+        });
+        let d = g.parse_draft(&stored).unwrap();
+        assert_eq!(d.id, "gmail:draft:r-7");
+        assert_eq!(d.from, "Sam Sample <me@gmail.example>");
+        assert_eq!(
+            d.to.iter().map(|a| a.email.as_str()).collect::<Vec<_>>(),
+            ["lee@example.org", "ana@example.net"]
+        );
+        assert_eq!(d.bcc[0].email, "boss@example.org");
+        assert_eq!((d.subject.as_str(), d.text.as_str()), ("Report", "First go."));
+        assert_eq!(
+            d.thread_id, None,
+            "a new message's draft has a thread of its own, which it answers nothing in"
+        );
+        assert_eq!(d.attachments[0].id, "gmail:m7:1");
+        assert_eq!(d.updated_at, 1_790_000_000_000);
+
+        let mut reply = stored.clone();
+        reply["message"]["payload"]["headers"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "name": "In-Reply-To", "value": "<a@x>" }));
+        assert_eq!(g.parse_draft(&reply).unwrap().thread_id.as_deref(), Some("gmail:t7"));
+        assert!(g.parse_draft(&json!({})).is_err());
     }
 
     #[test]

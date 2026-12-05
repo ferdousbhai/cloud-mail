@@ -1,5 +1,6 @@
-# A draft kept from an earlier run (dev/qa/drafts.state is this run's state directory as it starts): written but
-# neither sent nor discarded when the app last ended, or closed with Save draft.
+# Drafts. First one kept on this computer from an earlier run (dev/qa/drafts.state is this run's state directory as it
+# starts): being written, and neither sent, saved nor discarded, when the app last ended. Then Drafts itself, where a
+# message saved instead of sent waits, beside what `cloudmail draft create` put there (dev/fake-worker has one).
 
 # It opens in a compose window of its own as the app starts, from the address it was being written from, and the
 # main window says so.
@@ -21,17 +22,129 @@
 {"do":"wait","role":"window","name":"New message","visible":false}
 {"do":"wait","toasts":["Sent"]}
 
-# A new message closed with Save draft is kept there instead: dev/qa/drafts.state-after lists what the state
-# directory must hold once the app has quit, which is that one draft and not the one that was sent.
+# A new message closed with Save draft goes to Drafts, not to this computer: dev/qa/drafts.state-after lists what the
+# state directory must hold once the app has quit, which is nothing.
 {"do":"key","keys":"c"}
 {"do":"wait","role":"text-box","name":"To","focused":true}
 {"do":"type","text":"ines@example.net"}
+{"do":"key","keys":"Tab"}
+{"do":"key","keys":"Tab"}
+{"do":"wait","role":"text-box","name":"Subject","focused":true}
+{"do":"type","text":"Saturday, then"}
 {"do":"key","keys":"Escape"}
 {"do":"wait","dialog":"Discard this draft?"}
-{"do":"wait","role":"label","name":"A saved draft opens again the next time Cloudmail starts.","visible":true}
+{"do":"wait","role":"label","name":"A saved draft waits in Drafts, with its attached files.","visible":true}
 {"do":"click","role":"button","name":"Save draft"}
 {"do":"wait","dialog":null}
 {"do":"wait","role":"window","name":"New message","visible":false}
+{"do":"wait","toasts":["Saved to Drafts"]}
+
+# 5 is Drafts: the one just saved over the one that was written for you, each headed by whom it is to. j and k move
+# along them without opening anything.
+{"do":"key","keys":"5"}
+{"do":"wait","role":"list-item","name":"Saturday, then","visible":true}
+{"do":"wait","role":"list-item","name":"Lake photos, at last","visible":true}
+{"do":"wait","role":"label","name":"2 drafts","visible":true}
+{"do":"key","keys":"j"}
+{"do":"wait","role":"list-item","name":"Saturday, then","selected":true}
+{"do":"key","keys":"j"}
+{"do":"wait","role":"list-item","name":"Lake photos, at last","selected":true}
+{"do":"shot","path":"drafts.png"}
+
+# Enter opens the draft in a compose window, as it stands: its recipient, its address, its text and its file.
+{"do":"key","keys":"Return"}
+{"do":"wait","role":"window","name":"Draft","visible":true}
+{"do":"wait","role":"text-box","name":"To","text":"Mika Lindqvist <mika@example.com>"}
+{"do":"wait","role":"text-box","name":"Subject","text":"Lake photos, at last"}
+{"do":"wait","role":"label","name":"Robin Vale <billing@example.org>","in":{"role":"combo-box","name":"From"},"visible":true}
+{"do":"wait","role":"button","name":"Remove lake-01.jpg","visible":true}
+
+# Unchanged, Escape closes it and it stays a draft. Changed, closing asks, and Save draft keeps the change there.
+{"do":"key","keys":"Escape"}
+{"do":"wait","role":"window","name":"Draft","visible":false}
+{"do":"wait","role":"list-item","name":"Lake photos, at last","visible":true}
+{"do":"key","keys":"Return"}
+{"do":"wait","role":"window","name":"Draft","visible":true}
+{"do":"focus","role":"text-box","name":"Subject"}
+{"do":"key","keys":"End"}
+{"do":"type","text":"!"}
+{"do":"key","keys":"Escape"}
+{"do":"wait","dialog":"Discard this draft and its attachments?"}
+{"do":"wait","role":"label","name":"Save draft keeps your changes in Drafts. Discard deletes the draft.","visible":true}
+{"do":"click","role":"button","name":"Save draft"}
+{"do":"wait","role":"window","name":"Draft","visible":false}
+{"do":"wait","toasts":["Saved to Drafts"]}
+{"do":"wait","role":"list-item","name":"Lake photos, at last!","visible":true}
+
+# Sent from its window, it is a draft no more.
+{"do":"key","keys":"j"}
+{"do":"wait","role":"list-item","name":"Lake photos, at last!","selected":true}
+{"do":"key","keys":"Return"}
+{"do":"wait","role":"window","name":"Draft","visible":true}
+{"do":"wait","role":"text-box","name":"Subject","text":"Lake photos, at last!"}
+{"do":"key","keys":"<Control>Return"}
+{"do":"wait","role":"window","name":"Draft","visible":false}
+{"do":"wait","toasts":["Sent"]}
+{"do":"wait","role":"list-item","name":"Lake photos, at last!","visible":false}
+{"do":"wait","role":"label","name":"1 draft","visible":true}
+
+# Discard in its window deletes the draft, and so does # in the list, after asking.
+{"do":"key","keys":"j"}
+{"do":"wait","role":"list-item","name":"Saturday, then","selected":true}
+{"do":"key","keys":"Return"}
+{"do":"wait","role":"window","name":"Draft","visible":true}
+{"do":"focus","role":"text-box","name":"Subject"}
+{"do":"key","keys":"End"}
+{"do":"type","text":"?"}
+{"do":"key","keys":"Escape"}
+{"do":"wait","dialog":"Discard this draft?"}
+{"do":"click","role":"button","name":"Discard"}
+{"do":"wait","role":"window","name":"Draft","visible":false}
+{"do":"wait","toasts":["Draft deleted"]}
+{"do":"wait","role":"list-item","name":"Saturday, then","visible":false}
+{"do":"key","keys":"c"}
+{"do":"wait","role":"text-box","name":"To","focused":true}
+{"do":"type","text":"sam@example.com"}
+{"do":"key","keys":"Escape"}
+{"do":"wait","dialog":"Discard this draft?"}
+{"do":"click","role":"button","name":"Save draft"}
+{"do":"wait","role":"window","name":"New message","visible":false}
+{"do":"wait","role":"list-item","name":"(no subject)","visible":true}
+{"do":"key","keys":"j"}
+{"do":"wait","role":"list-item","name":"(no subject)","selected":true}
+{"do":"key","keys":"numbersign"}
+{"do":"wait","dialog":"Delete this draft?"}
+{"do":"click","role":"button","name":"Delete"}
+{"do":"wait","dialog":null}
+{"do":"wait","role":"list-item","name":"(no subject)","visible":false}
+{"do":"wait","role":"label","name":"No drafts.\n\nA message you save instead of sending waits here.\nEnter opens one to change or send it.","visible":true}
+
+# A worker from before drafts (the stand-in is one after a search for "worker old") keeps none: Drafts says how to
+# update it in a line over the list, which still shows what the linked accounts keep, and a message saved there stays
+# in its window with the reason. Updated, the line goes.
+{"do":"key","keys":"slash"}
+{"do":"type","text":"worker old"}
+{"do":"key","keys":"Return"}
+{"do":"wait","role":"label","name":"No matches.","visible":true}
+{"do":"key","keys":"Escape"}
+{"do":"wait","role":"label","name":"Couldn't refresh the list: your worker is older than this cloudmail and cannot keep drafts: update it with `cloudmail setup` (invited? its admin runs that)","visible":true}
+{"do":"key","keys":"c"}
+{"do":"wait","role":"text-box","name":"To","focused":true}
+{"do":"type","text":"sam@example.com"}
+{"do":"key","keys":"Escape"}
+{"do":"wait","dialog":"Discard this draft?"}
+{"do":"click","role":"button","name":"Save draft"}
+{"do":"wait","role":"label","name":"Couldn't save the draft: your worker is older than this cloudmail and cannot keep drafts: update it with `cloudmail setup` (invited? its admin runs that)","visible":true}
+{"do":"key","keys":"Escape"}
+{"do":"wait","dialog":"Discard this draft?"}
+{"do":"click","role":"button","name":"Discard"}
+{"do":"wait","role":"window","name":"New message","visible":false}
+{"do":"key","keys":"slash"}
+{"do":"type","text":"worker new"}
+{"do":"key","keys":"Return"}
+{"do":"wait","role":"label","name":"No matches.","visible":true}
+{"do":"key","keys":"Escape"}
+{"do":"wait","role":"label","name":"Couldn't refresh the list: your worker is older than this cloudmail and cannot keep drafts: update it with `cloudmail setup` (invited? its admin runs that)","visible":false}
 
 # F1 lists the keys from a compose window, where ? is typed into the message.
 {"do":"key","keys":"c"}

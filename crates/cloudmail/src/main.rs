@@ -4,6 +4,7 @@ mod agent_skill;
 mod app;
 mod cli;
 mod docs;
+mod drafts;
 mod init;
 mod mail;
 mod output;
@@ -157,6 +158,7 @@ fn dispatch(ctx: &Ctx, command: Option<Command>) -> CliResult {
         Command::Senders(a) => mail::senders(ctx, &a),
         Command::Compose(a) => mail::compose(ctx, &a),
         Command::Reply(a) => mail::reply(ctx, &a),
+        Command::Draft(d) => drafts::draft(ctx, d),
         Command::Attachment(a) => mail::attachment(ctx, a),
         Command::Raw(a) => mail::raw(ctx, &a),
         Command::Watch(a) => mail::watch(ctx, &a),

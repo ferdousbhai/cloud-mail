@@ -18,7 +18,8 @@ use webkit6::prelude::*;
 
 use crate::api::unified::{merge, merge_senders};
 use crate::api::{
-    AccountWarning, Address, Client, Identities, Mail, PendingSender, ThreadDetail, ThreadQuery, ThreadSummary,
+    AccountWarning, Address, Client, Draft as Saved, Identities, Mail, PendingSender, ThreadDetail, ThreadQuery,
+    ThreadSummary,
 };
 use crate::config::{self, Config};
 use crate::util::{self, Draft};
@@ -47,6 +48,10 @@ enum Trouble {
     Counts,
     Addresses,
 }
+
+/// What the worker gives a view: its threads, the senders waiting (the Screener), and, of a worker from before
+/// drafts asked for them, how to update it.
+type WorkerPart = (Vec<ThreadSummary>, Vec<PendingSender>, Option<String>);
 
 impl Trouble {
     /// The whole sentence for this having failed with `error`, in the language of the moment.
@@ -138,6 +143,8 @@ enum View {
     Inbox,
     Archive,
     Sent,
+    /// Messages written and not sent: the worker's and each linked account's own drafts.
+    Drafts,
     Search,
     // A linked HEY account's other boxes; only in the sidebar when one is linked.
     Feed,
@@ -147,7 +154,7 @@ enum View {
 }
 
 impl View {
-    const NAV: [View; 4] = [View::Screener, View::Inbox, View::Archive, View::Sent];
+    const NAV: [View; 5] = [View::Screener, View::Inbox, View::Archive, View::Sent, View::Drafts];
     const ACCOUNT_NAV: [View; 4] = [View::Feed, View::PaperTrail, View::SetAside, View::ReplyLater];
 
     fn folder(self) -> &'static str {
@@ -156,6 +163,7 @@ impl View {
             View::Inbox | View::Search => "inbox",
             View::Archive => "archive",
             View::Sent => "sent",
+            View::Drafts => "drafts",
             View::Feed => "feed",
             View::PaperTrail => "paper_trail",
             View::SetAside => "set_aside",
@@ -171,6 +179,7 @@ impl View {
             View::Inbox => tr("Inbox"),
             View::Archive => tr("Archive"),
             View::Sent => tr("Sent"),
+            View::Drafts => tr("Drafts"),
             View::Search => tr("Search"),
             View::Feed => tr("The Feed"),
             View::PaperTrail => tr("Paper Trail"),
@@ -185,6 +194,7 @@ impl View {
             View::Inbox => INBOX,
             View::Archive => ARCHIVE,
             View::Sent => Icon::Glyph("\u{f1d8}"),
+            View::Drafts => Icon::Glyph("\u{f044}"),
             View::Search => Icon::Om(name::SEARCH),
             View::Feed => Icon::Glyph("\u{f09e}"),
             View::PaperTrail => Icon::Om(name::DOCUMENT),
@@ -282,6 +292,10 @@ pub struct Ui {
     signed_out_notified: RefCell<HashSet<String>>,
     /// Open compose windows, so closing the main window goes through their discard prompts.
     pub composes: RefCell<Vec<glib::WeakRef<gtk::Window>>>,
+    /// The drafts open in a compose window, by ID, so that opening one again shows its window.
+    pub draft_windows: RefCell<Vec<(String, glib::WeakRef<gtk::Window>)>>,
+    /// Drafts being fetched for a compose window that is not up yet.
+    draft_opening: RefCell<HashSet<String>>,
     view: Cell<View>,
     before_search: Cell<View>,
     query: RefCell<String>,
@@ -711,7 +725,7 @@ impl Ui {
             let placeholder = placeholder.clone();
             move || {
                 placeholder.set_title(&tr("Nothing selected"));
-                placeholder.set_description(&tr("j / k to move · 1–4 to switch boxes\n? for all keys"));
+                placeholder.set_description(&tr("j / k to move · 1–5 to switch boxes\n? for all keys"));
             }
         };
         write_placeholder();
@@ -768,6 +782,8 @@ impl Ui {
             signing_in: RefCell::new(HashSet::new()),
             signed_out_notified: RefCell::new(HashSet::new()),
             composes: RefCell::new(Vec::new()),
+            draft_windows: Default::default(),
+            draft_opening: Default::default(),
             view: Cell::new(View::Inbox),
             before_search: Cell::new(View::Inbox),
             query: RefCell::new(String::new()),
@@ -846,6 +862,16 @@ impl Ui {
                 }
                 if let Some(row) = row {
                     ui.open_index(row.index() as usize);
+                }
+            }
+        ));
+        // A click on a draft opens it, as Enter does; the keyboard's j and k only move along the list.
+        ui.list.connect_row_activated(clone!(
+            #[weak]
+            ui,
+            move |_, row| {
+                if ui.view.get() == View::Drafts {
+                    ui.open_draft(row.index() as usize);
                 }
             }
         ));
@@ -1312,27 +1338,37 @@ impl Ui {
         if let Some(client) = worker {
             let query = query.clone();
             util::run(
-                move || -> Result<(Vec<ThreadSummary>, Vec<PendingSender>), String> {
+                move || -> Result<WorkerPart, String> {
                     match view {
-                        View::Screener => Ok((client.threads("screener", None, None, 200)?, client.screener()?)),
-                        View::Search => Ok((client.threads("inbox", Some(&query), None, PAGE)?, Vec::new())),
-                        _ => Ok((client.threads(view.folder(), None, None, PAGE)?, Vec::new())),
+                        View::Screener => Ok((client.threads("screener", None, None, 200)?, client.screener()?, None)),
+                        View::Search => Ok((client.threads("inbox", Some(&query), None, PAGE)?, Vec::new(), None)),
+                        View::Drafts => match client.drafts() {
+                            Ok(drafts) => Ok((drafts.iter().map(Saved::summary).collect(), Vec::new(), None)),
+                            // A worker from before drafts keeps none: the accounts' own are still shown, under
+                            // a line that says how to update it.
+                            Err(e) if e.kind == cloudmail_api::ErrorKind::WorkerOutdated => {
+                                Ok((Vec::new(), Vec::new(), Some(e.to_string())))
+                            }
+                            Err(e) => Err(e.to_string()),
+                        },
+                        _ => Ok((client.threads(view.folder(), None, None, PAGE)?, Vec::new(), None)),
                     }
                 },
                 clone!(
                     #[weak(rename_to = ui)]
                     self,
-                    move |result: Result<(Vec<ThreadSummary>, Vec<PendingSender>), String>| {
+                    move |result: Result<WorkerPart, String>| {
                         if ui.list_gen.get() != generation {
                             return;
                         }
                         match result {
-                            Ok((threads, senders)) => {
+                            Ok((threads, senders, outdated)) => {
                                 if view != View::Screener {
-                                    ui.exhausted.set(threads.len() < PAGE as usize);
+                                    // Drafts come whole, not a page at a time.
+                                    ui.exhausted.set(view == View::Drafts || threads.len() < PAGE as usize);
                                 }
                                 ui.parts.borrow_mut().worker = Some((threads, senders));
-                                ui.set_trouble(Trouble::List, None);
+                                ui.set_trouble(Trouble::List, outdated);
                                 ui.apply_parts();
                             }
                             Err(e) => {
@@ -1376,6 +1412,10 @@ impl Ui {
                             let (threads, warnings, ..) =
                                 mail.accounts_search(&cloudmail_api::SearchQuery::words(&query, PAGE));
                             (threads, Vec::new(), warnings)
+                        }
+                        View::Drafts => {
+                            let (drafts, warnings) = mail.accounts_drafts();
+                            (drafts.iter().map(Saved::summary).collect(), Vec::new(), warnings)
                         }
                         _ => {
                             let (threads, warnings, _) = mail.accounts_list(&q);
@@ -1586,7 +1626,7 @@ impl Ui {
 
     fn load_more(self: &Rc<Self>) {
         let view = self.view.get();
-        if view == View::Screener || self.exhausted.get() || self.loading_more.get() {
+        if matches!(view, View::Screener | View::Drafts) || self.exhausted.get() || self.loading_more.get() {
             return;
         }
         let Some(client) = self.client.clone() else { return };
@@ -1704,10 +1744,24 @@ impl Ui {
             self.empty
                 .set(|| tr("The Screener is empty.\n\nNew senders show up here first."));
         } else {
-            let sent = self.view.get() == View::Sent;
+            let drafts = self.view.get() == View::Drafts;
+            // Mail you wrote is headed by whom it is to; the address it is from is no news.
+            let sent = self.view.get() == View::Sent || drafts;
             let default_email = self.default_email();
             for (i, t) in self.threads.borrow().iter().enumerate() {
-                self.list.append(&rows::thread_row(t, sent, default_email.as_deref()));
+                if drafts && t.from.is_none() {
+                    let nobody = Address {
+                        name: Some(tr("(no recipient yet)")),
+                        email: String::new(),
+                    };
+                    let t = ThreadSummary {
+                        from: Some(nobody),
+                        ..t.clone()
+                    };
+                    self.list.append(&rows::thread_row(&t, sent, default_email.as_deref()));
+                } else {
+                    self.list.append(&rows::thread_row(t, sent, default_email.as_deref()));
+                }
                 if keep.as_deref() == Some(t.id.as_str()) {
                     select = Some(i);
                 }
@@ -1715,6 +1769,11 @@ impl Ui {
             let text: fn() -> String = match self.view.get() {
                 View::Inbox => || tr("Inbox zero.\n\nNothing needs you right now.\nPress c or Compose to write."),
                 View::Search => || tr("No matches."),
+                View::Drafts => || {
+                    tr(
+                        "No drafts.\n\nA message you save instead of sending waits here.\nEnter opens one to change or send it.",
+                    )
+                },
                 View::PaperTrail => || tr("Nothing in Paper Trail.\n\nArchiving a HEY thread (e) puts it here."),
                 _ => || tr("Nothing here."),
             };
@@ -1762,6 +1821,11 @@ impl Ui {
     }
 
     fn open_index(self: &Rc<Self>, idx: usize) {
+        // A draft is opened to be written on (Enter or a click: `open_draft`), not read here.
+        if self.view.get() == View::Drafts {
+            self.clear_reader();
+            return;
+        }
         let id = if self.view.get() == View::Screener {
             let senders = self.senders.borrow();
             let Some(sender) = senders.get(idx) else { return };
@@ -1811,6 +1875,100 @@ impl Ui {
                     }
                 }
             ),
+        );
+    }
+
+    /// Opens the draft in row `idx` of Drafts in a compose window, where it is changed, sent or discarded; the
+    /// window it already has, if it is open.
+    fn open_draft(self: &Rc<Self>, idx: usize) {
+        let Some(id) = self.threads.borrow().get(idx).map(|t| t.id.clone()) else {
+            return;
+        };
+        let Some(mail) = self.mail.clone() else { return };
+        self.draft_windows
+            .borrow_mut()
+            .retain(|(_, w)| w.upgrade().is_some_and(|w| w.is_visible()));
+        let open = self
+            .draft_windows
+            .borrow()
+            .iter()
+            .find(|(open, _)| *open == id)
+            .and_then(|(_, w)| w.upgrade());
+        if let Some(window) = open {
+            window.present();
+            return;
+        }
+        // Enter and a click both ask; one window is enough.
+        if !self.draft_opening.borrow_mut().insert(id.clone()) {
+            return;
+        }
+        let opening = id.clone();
+        util::run(
+            move || mail.draft(&id),
+            clone!(
+                #[weak(rename_to = ui)]
+                self,
+                move |result: Result<Saved, String>| {
+                    ui.draft_opening.borrow_mut().remove(&opening);
+                    match result {
+                        Ok(draft) => compose::open(&ui, Draft::from_saved(&draft)),
+                        Err(e) => {
+                            ui.shell.toast(&omui::tr!("Couldn't open the draft: {}", e));
+                            ui.load_list(true);
+                        }
+                    }
+                }
+            ),
+        );
+    }
+
+    /// A draft was saved, sent or deleted: Drafts is read again if it is on show.
+    pub fn drafts_changed(self: &Rc<Self>) {
+        self.account_cache.borrow_mut().remove(&View::Drafts);
+        if self.view.get() == View::Drafts {
+            self.load_list(true);
+        }
+    }
+
+    /// Deletes the selected draft, after asking: nothing brings it back from the worker, Gmail or HEY.
+    fn delete_draft(self: &Rc<Self>) {
+        let Some(id) = self
+            .selected_index()
+            .and_then(|i| self.threads.borrow().get(i).map(|t| t.id.clone()))
+        else {
+            return;
+        };
+        let ui = Rc::downgrade(self);
+        // In English: `confirm` translates it, now and after a switch of language while it is open.
+        omui::confirm(
+            &self.window,
+            "Delete this draft?",
+            "It has not been sent.",
+            "Delete",
+            omui::Appearance::Destructive,
+            move || {
+                let Some(ui) = ui.upgrade() else { return };
+                let Some(mail) = ui.mail.clone() else { return };
+                let idx = ui.threads.borrow().iter().position(|t| t.id == id);
+                if let Some(idx) = idx {
+                    ui.threads.borrow_mut().remove(idx);
+                    ui.remove_row(idx);
+                }
+                util::write(
+                    move || mail.delete_draft(&id),
+                    clone!(
+                        #[weak]
+                        ui,
+                        move |result: Result<(), String>| {
+                            match result {
+                                Ok(()) => ui.shell.toast(&tr("Draft deleted")),
+                                Err(e) => ui.shell.toast(&omui::tr!("Couldn't delete the draft: {}", e)),
+                            }
+                            ui.drafts_changed();
+                        }
+                    ),
+                );
+            },
         );
     }
 
@@ -1978,6 +2136,10 @@ impl Ui {
     /// to that account's Trash, where it can be restored.
     fn delete_current(self: &Rc<Self>) {
         if self.view.get() == View::Screener {
+            return;
+        }
+        if self.view.get() == View::Drafts {
+            self.delete_draft();
             return;
         }
         let Some(mail) = self.mail.clone() else { return };
@@ -2354,6 +2516,9 @@ impl Ui {
     }
 
     fn toggle_unread(self: &Rc<Self>) {
+        if self.view.get() == View::Drafts {
+            return;
+        }
         // In the Screener the rows are senders, not threads: act on the thread shown.
         let from_row = if self.view.get() == View::Screener {
             None
@@ -2528,7 +2693,7 @@ impl Ui {
                 body: util::quote(&text, &msg.from.display(), msg.date),
                 reply_to_message_id: Some(msg.id.clone()),
                 from,
-                id: None,
+                ..Default::default()
             }
         };
         compose::open(self, draft);
@@ -2544,6 +2709,7 @@ impl Ui {
         if matches!(self.view.get(), View::Sent | View::Inbox) {
             self.load_list(true);
         }
+        self.drafts_changed();
     }
 
     pub fn load_identities(self: &Rc<Self>) {
@@ -2791,11 +2957,14 @@ impl Ui {
             }
             return Proceed;
         }
-        if !typing
-            && self.mail.is_some()
-            && matches!(key, gdk::Key::Return | gdk::Key::KP_Enter)
-            && self.current.borrow().is_some()
-        {
+        let enter = matches!(key, gdk::Key::Return | gdk::Key::KP_Enter);
+        if !typing && self.mail.is_some() && enter && self.view.get() == View::Drafts {
+            if let Some(idx) = self.selected_index() {
+                self.open_draft(idx);
+            }
+            return Stop;
+        }
+        if !typing && self.mail.is_some() && enter && self.current.borrow().is_some() {
             self.webview.grab_focus();
             return Stop;
         }
@@ -2855,6 +3024,7 @@ fn subtitle_text(view: View, senders: usize, query: &str, count: usize, unread: 
         View::Screener => omui::trn!("{n} new senders · y lets them in, n blocks", senders),
         View::Search => omui::trn!("“{}” · {n} results", count, query),
         _ if count == 0 => String::new(),
+        View::Drafts => omui::trn!("{n} drafts", count),
         _ => match (more, unread) {
             (false, 0) => omui::trn!("{n} conversations", count),
             (true, 0) => omui::trn!("{n}+ conversations", count),

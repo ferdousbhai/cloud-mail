@@ -1,0 +1,258 @@
+import { deliver, type OutgoingAttachment, oversized, parseAttachments, readJson, senderIdentity, tooLarge } from "./api";
+import type { Caller } from "./users";
+import { type Address, byteLength, error, json, newId, parseAddressList, textToHtml } from "./util";
+
+interface DraftRow {
+  id: string;
+  from_address: string;
+  to_json: string;
+  cc_json: string;
+  bcc_json: string;
+  subject: string;
+  text_body: string;
+  reply_to_message_id: string | null;
+  thread_id: string | null;
+  updated_at: number;
+}
+
+interface FileRow {
+  id: string;
+  draft_id: string;
+  filename: string;
+  mime_type: string;
+  size: number;
+  r2_key: string;
+}
+
+interface DraftBody {
+  from?: unknown;
+  to?: unknown;
+  cc?: unknown;
+  bcc?: unknown;
+  subject?: unknown;
+  text?: unknown;
+  reply_to_message_id?: unknown;
+  attachments?: unknown;
+  keep_attachments?: unknown;
+}
+
+// A D1 row holds at most 2 MB; no letter comes near half of that.
+const MAX_TEXT_BYTES = 1024 * 1024;
+const MAX_LISTED = 200;
+
+const SELECT = `SELECT d.id, d.from_address, d.to_json, d.cc_json, d.bcc_json, d.subject, d.text_body, d.reply_to_message_id, d.updated_at,
+  (SELECT m.thread_id FROM messages m WHERE m.id = d.reply_to_message_id AND m.user_id = d.user_id) AS thread_id FROM drafts d`;
+
+function view(d: DraftRow, files: FileRow[]) {
+  return {
+    id: d.id,
+    from: d.from_address,
+    to: JSON.parse(d.to_json) as Address[],
+    cc: JSON.parse(d.cc_json) as Address[],
+    bcc: JSON.parse(d.bcc_json) as Address[],
+    subject: d.subject,
+    text: d.text_body,
+    reply_to_message_id: d.reply_to_message_id,
+    thread_id: d.thread_id,
+    attachments: files.filter((f) => f.draft_id === d.id).map((f) => ({ id: f.id, filename: f.filename, mime_type: f.mime_type, size: f.size, inline: false })),
+    updated_at: d.updated_at,
+  };
+}
+
+async function find(env: Env, userId: string, id: string): Promise<{ row: DraftRow; files: FileRow[] } | null> {
+  const row = await env.DB.prepare(`${SELECT} WHERE d.id = ? AND d.user_id = ?`).bind(id, userId).first<DraftRow>();
+  if (!row) return null;
+  const files = await env.DB.prepare("SELECT * FROM draft_attachments WHERE draft_id = ? ORDER BY rowid").bind(id).all<FileRow>();
+  return { row, files: files.results };
+}
+
+/** The fields of a request that were given, checked; a message for the first that is wrong. */
+async function fields(env: Env, userId: string, body: DraftBody) {
+  const out: { from?: string; to?: Address[]; cc?: Address[]; bcc?: Address[]; subject?: string; text?: string } = {};
+  for (const name of ["to", "cc", "bcc"] as const) {
+    const value = body[name];
+    if (value === undefined) continue;
+    if (typeof value !== "string" && !(Array.isArray(value) && value.every((v) => typeof v === "string"))) return `${name} must be a list of addresses`;
+    const list = parseAddressList(value as string | string[]);
+    const given = (Array.isArray(value) ? value : [value]).filter((v) => v.trim()).length;
+    if (list.length < given) return `${name} has something that is not an email address`;
+    out[name] = list;
+  }
+  for (const name of ["subject", "text"] as const) {
+    if (body[name] === undefined) continue;
+    if (typeof body[name] !== "string") return `${name} must be a string`;
+    out[name] = body[name];
+  }
+  if (out.text !== undefined && byteLength(out.text) > MAX_TEXT_BYTES) return "the text is too long for a draft (at most 1 MiB)";
+  if (body.from !== undefined) {
+    if (typeof body.from !== "string") return "from must be a string";
+    out.from = body.from.trim();
+    // A draft that could not be sent is refused when it is written, not when it is sent.
+    if (out.from && !(await senderIdentity(env, userId, out.from))) return "from must be one of your mailboxes";
+  }
+  return out;
+}
+
+/** Stores new files in R2; the rows to insert for them. Removes what landed if one fails. */
+async function storeFiles(env: Env, draftId: string, files: OutgoingAttachment[]): Promise<D1PreparedStatement[]> {
+  const rows = files.map((f) => ({ id: newId("da"), f }));
+  const settled = await Promise.allSettled(rows.map((r) => env.BUCKET.put(`draft/${r.id}`, r.f.bytes, { httpMetadata: { contentType: r.f.mimeType } })));
+  const failed = settled.find((s) => s.status === "rejected");
+  if (failed) {
+    await env.BUCKET.delete(rows.map((r) => `draft/${r.id}`)).catch(() => {});
+    throw (failed as PromiseRejectedResult).reason;
+  }
+  return rows.map((r) =>
+    env.DB.prepare("INSERT INTO draft_attachments (id, draft_id, filename, mime_type, size, r2_key) VALUES (?, ?, ?, ?, ?, ?)").bind(
+      r.id,
+      draftId,
+      r.f.filename,
+      r.f.mimeType,
+      r.f.bytes.length,
+      `draft/${r.id}`,
+    ),
+  );
+}
+
+async function remove(env: Env, id: string, files: FileRow[]): Promise<void> {
+  await env.DB.batch([env.DB.prepare("DELETE FROM draft_attachments WHERE draft_id = ?").bind(id), env.DB.prepare("DELETE FROM drafts WHERE id = ?").bind(id)]);
+  if (files.length) await env.BUCKET.delete(files.map((x) => x.r2_key)).catch(() => {});
+}
+
+/** `/api/drafts…`: messages written and not yet sent. A missing one is "draft not found", which no older worker says. */
+export async function drafts(env: Env, u: Caller, req: Request, path: string): Promise<Response> {
+  const method = req.method;
+  const missing = () => error("draft not found", 404);
+
+  if (path === "/api/drafts") {
+    if (method === "GET") {
+      const rows = await env.DB.prepare(`${SELECT} WHERE d.user_id = ? ORDER BY d.updated_at DESC LIMIT ?`).bind(u.id, MAX_LISTED).all<DraftRow>();
+      const files = await env.DB.prepare("SELECT a.* FROM draft_attachments a JOIN drafts d ON d.id = a.draft_id WHERE d.user_id = ? ORDER BY a.rowid")
+        .bind(u.id)
+        .all<FileRow>();
+      return json({ drafts: rows.results.map((d) => view(d, files.results)) });
+    }
+    if (method !== "POST") return error("not found", 404);
+    const big = oversized(req);
+    if (big) return big;
+    const body = await readJson<DraftBody>(req);
+    if (!body) return error("invalid JSON");
+    const given = await fields(env, u.id, body);
+    if (typeof given === "string") return error(given);
+    const attachments = parseAttachments(body.attachments);
+    if (typeof attachments === "string") return error(attachments);
+    const text = given.text ?? "";
+    const large = tooLarge(text, textToHtml(text), attachments.map((a) => a.bytes.length));
+    if (large) return error(large, 413);
+    let replyTo: string | null = null;
+    if (body.reply_to_message_id !== undefined && body.reply_to_message_id !== null) {
+      if (typeof body.reply_to_message_id !== "string") return error("reply_to_message_id must be a string");
+      const original = await env.DB.prepare("SELECT id FROM messages WHERE id = ? AND user_id = ?").bind(body.reply_to_message_id, u.id).first();
+      if (!original) return error("reply_to_message_id not found", 404);
+      replyTo = body.reply_to_message_id;
+    }
+    const id = newId("d");
+    const now = Date.now();
+    const inserts = await storeFiles(env, id, attachments);
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO drafts (id, user_id, from_address, to_json, cc_json, bcc_json, subject, text_body, reply_to_message_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).bind(id, u.id, given.from ?? "", JSON.stringify(given.to ?? []), JSON.stringify(given.cc ?? []), JSON.stringify(given.bcc ?? []), given.subject ?? "", text, replyTo, now, now),
+      ...inserts,
+    ]);
+    const made = await find(env, u.id, id);
+    return made ? json({ ok: true, draft: view(made.row, made.files) }) : missing();
+  }
+
+  const m = path.match(/^\/api\/drafts\/([\w-]+)(\/send)?$/);
+  if (!m) return error("not found", 404);
+  const id = m[1];
+
+  if (m[2]) {
+    if (method !== "POST") return error("not found", 404);
+    const draft = await find(env, u.id, id);
+    if (!draft) return missing();
+    const attachments: OutgoingAttachment[] = [];
+    for (const file of draft.files) {
+      const obj = await env.BUCKET.get(file.r2_key);
+      if (!obj) return error(`the draft's file ${file.filename} is gone; remove it from the draft and attach it again`, 409);
+      attachments.push({ filename: file.filename, mimeType: file.mime_type, bytes: new Uint8Array(await obj.arrayBuffer()) });
+    }
+    const d = view(draft.row, draft.files);
+    const res = await deliver(env, u, {
+      from: d.from || undefined,
+      to: d.to,
+      cc: d.cc,
+      bcc: d.bcc,
+      subject: d.subject,
+      text: d.text,
+      replyToMessageId: d.reply_to_message_id,
+      attachments,
+    });
+    if (res.status !== 200) return res;
+    // The mail has gone out: a draft that stays must not look like a failed send.
+    try {
+      await remove(env, id, draft.files);
+      return res;
+    } catch (err) {
+      console.error("sent but the draft was not removed", err);
+      const sent = (await res.json()) as Record<string, unknown>;
+      return json({ ...sent, warning: "it was sent, but its draft couldn't be removed: delete the draft, don't send it again" });
+    }
+  }
+
+  const draft = await find(env, u.id, id);
+  if (!draft) return missing();
+  if (method === "GET") return json({ draft: view(draft.row, draft.files) });
+  if (method === "DELETE") {
+    await remove(env, id, draft.files);
+    return json({ ok: true });
+  }
+  if (method !== "PATCH") return error("not found", 404);
+
+  const big = oversized(req);
+  if (big) return big;
+  const body = await readJson<DraftBody>(req);
+  if (!body) return error("invalid JSON");
+  const given = await fields(env, u.id, body);
+  if (typeof given === "string") return error(given);
+  const added = parseAttachments(body.attachments);
+  if (typeof added === "string") return error(added);
+  let kept = draft.files;
+  if (body.keep_attachments !== undefined) {
+    const keep = body.keep_attachments;
+    if (!Array.isArray(keep) || keep.some((k) => typeof k !== "string")) return error("keep_attachments must be a list of attachment ids");
+    const unknown = keep.find((k) => !draft.files.some((x) => x.id === k));
+    if (unknown) return error(`keep_attachments: ${unknown} is not a file of this draft`);
+    kept = draft.files.filter((x) => keep.includes(x.id));
+  }
+  if (kept.length + added.length > 32) return error(`too many attachments (${kept.length + added.length}); at most 32`);
+  const text = given.text ?? draft.row.text_body;
+  const large = tooLarge(text, textToHtml(text), [...kept.map((x) => x.size), ...added.map((a) => a.bytes.length)]);
+  if (large) return error(large, 413);
+
+  const dropped = draft.files.filter((x) => !kept.includes(x));
+  const inserts = await storeFiles(env, id, added);
+  const sets: string[] = ["updated_at = ?"];
+  const binds: unknown[] = [Date.now()];
+  const set = (column: string, value: unknown) => {
+    if (value === undefined) return;
+    sets.push(`${column} = ?`);
+    binds.push(value);
+  };
+  set("from_address", given.from);
+  set("to_json", given.to && JSON.stringify(given.to));
+  set("cc_json", given.cc && JSON.stringify(given.cc));
+  set("bcc_json", given.bcc && JSON.stringify(given.bcc));
+  set("subject", given.subject);
+  set("text_body", given.text);
+  await env.DB.batch([
+    env.DB.prepare(`UPDATE drafts SET ${sets.join(", ")} WHERE id = ? AND user_id = ?`).bind(...binds, id, u.id),
+    ...dropped.map((x) => env.DB.prepare("DELETE FROM draft_attachments WHERE id = ?").bind(x.id)),
+    ...inserts,
+  ]);
+  if (dropped.length) await env.BUCKET.delete(dropped.map((x) => x.r2_key)).catch(() => {});
+  const now = await find(env, u.id, id);
+  return now ? json({ ok: true, draft: view(now.row, now.files) }) : missing();
+}

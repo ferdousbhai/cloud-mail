@@ -330,6 +330,37 @@ impl Client {
         self.post("/api/send", req)
     }
 
+    /// Drafts kept in the worker, newest first.
+    pub fn drafts(&self) -> Result<Vec<Draft>> {
+        #[derive(serde::Deserialize)]
+        struct Drafts {
+            drafts: Vec<Draft>,
+        }
+        drafts_answer(self.get::<Drafts>("/api/drafts")).map(|d| d.drafts)
+    }
+
+    pub fn draft(&self, id: &str) -> Result<Draft> {
+        drafts_answer(self.get::<DraftEnvelope>(&format!("/api/drafts/{}", Self::enc(id)))).map(|d| d.draft)
+    }
+
+    /// Saves a message as a draft; unlike a message to send, it needs no recipient yet.
+    pub fn create_draft(&self, req: &SendRequest) -> Result<Draft> {
+        drafts_answer(self.post::<DraftEnvelope>("/api/drafts", req)).map(|d| d.draft)
+    }
+
+    pub fn update_draft(&self, id: &str, edit: &DraftEdit) -> Result<Draft> {
+        drafts_answer(self.patch::<DraftEnvelope>(&format!("/api/drafts/{}", Self::enc(id)), edit)).map(|d| d.draft)
+    }
+
+    /// Sends a draft as it stands; the worker then removes it.
+    pub fn send_draft(&self, id: &str) -> Result<SendResponse> {
+        drafts_answer(self.post(&format!("/api/drafts/{}/send", Self::enc(id)), &serde_json::json!({})))
+    }
+
+    pub fn delete_draft(&self, id: &str) -> Result<()> {
+        drafts_answer(self.delete(&format!("/api/drafts/{}", Self::enc(id))))
+    }
+
     pub fn download_attachment(&self, id: &str) -> Result<Download> {
         let raw = self.get_raw(&format!("/api/attachments/{}", Self::enc(id)))?;
         Ok(Download {
@@ -453,6 +484,26 @@ impl Client {
         let query = if purge { "?purge=1" } else { "" };
         self.delete(&format!("/api/users/{}{query}", Self::enc(name)))
     }
+}
+
+#[derive(serde::Deserialize)]
+struct DraftEnvelope {
+    draft: Draft,
+}
+
+/// A worker from before drafts answers any `/api/drafts` path with a plain "not found"; one that
+/// has them says "draft not found" of a draft that isn't there.
+fn drafts_answer<T>(r: Result<T>) -> Result<T> {
+    r.map_err(|e| {
+        if e.kind == ErrorKind::NotFound && e.message != "draft not found" {
+            Error::new(
+                ErrorKind::WorkerOutdated,
+                "your worker is older than this cloudmail and cannot keep drafts: update it with `cloudmail setup` (invited? its admin runs that)",
+            )
+        } else {
+            e
+        }
+    })
 }
 
 /// Extracts the filename from a Content-Disposition header (RFC 5987 `filename*` preferred).

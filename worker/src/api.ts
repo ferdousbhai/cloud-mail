@@ -1,3 +1,4 @@
+import { drafts } from "./drafts";
 import { deleteMailbox, findMailbox, getSettings, isForwardTarget, mailboxes, updateSettings, upsertMailbox } from "./mailboxes";
 import { deleteThread, senderStatus, setSenderStatus, setSenderStatuses, storeMessage } from "./store";
 import {
@@ -276,7 +277,7 @@ function safeDecode(s: string): string {
   }
 }
 
-async function readJson<T>(req: Request): Promise<T | null> {
+export async function readJson<T>(req: Request): Promise<T | null> {
   try {
     return (await req.json()) as T;
   } catch {
@@ -360,7 +361,7 @@ const MAX_ATTACHMENTS = 32;
 // Headers, MIME boundaries and part headers, generously.
 const MESSAGE_OVERHEAD = 16 * 1024;
 
-interface OutgoingAttachment {
+export interface OutgoingAttachment {
   filename: string;
   mimeType: string;
   bytes: Uint8Array;
@@ -410,33 +411,77 @@ export function parseAttachments(input: unknown): OutgoingAttachment[] | string 
   return out;
 }
 
+/** A message to send: what `POST /api/send` was asked for, or a saved draft. */
+export interface Outgoing {
+  from?: string;
+  to: Address[];
+  cc: Address[];
+  bcc: Address[];
+  subject?: string;
+  text: string;
+  html?: string;
+  replyToMessageId?: string | null;
+  attachments: OutgoingAttachment[];
+}
+
+/** Which of the user's mailboxes a message is from: the one asked for, or their first. */
+export async function senderIdentity(env: Env, userId: string, asked?: string): Promise<{ from: Address; ids: Address[] } | null> {
+  const ids = await identities(env, userId);
+  const requested = asked ? parseAddressList(asked)[0] : ids[0];
+  const identity = requested && ids.find((i) => i.email === requested.email);
+  return identity ? { from: { email: identity.email, name: requested.name || identity.name }, ids } : null;
+}
+
+/** Why a message with these bodies and files is past the Email Service's limit, if it is. */
+export function tooLarge(text: string, html: string, sizes: number[]): string | null {
+  if (!sizes.length) return null;
+  // Text and HTML bodies may be quoted-printable or base64 encoded: count them as base64.
+  const bodies = encodedSize(byteLength(text)) + encodedSize(byteLength(html)) + MESSAGE_OVERHEAD;
+  if (bodies + sizes.reduce((n, size) => n + encodedSize(size), 0) <= MAX_MESSAGE_BYTES) return null;
+  const files = sizes.reduce((n, size) => n + size, 0);
+  const room = Math.max(0, Math.floor(((MAX_MESSAGE_BYTES - bodies) * 3) / 4 / (78 / 76)));
+  return `the attachments are too large (${megabytes(files)}): Cloudflare Email Service sends at most ${megabytes(MAX_MESSAGE_BYTES)} per message once encoded, which leaves about ${megabytes(room)} for attachments`;
+}
+
+/** Far past the message limit, so not worth reading (base64 makes attachments a third bigger in a request). */
+export function oversized(req: Request): Response | null {
+  if (Number(req.headers.get("content-length")) <= 2 * MAX_MESSAGE_BYTES) return null;
+  return error(`the request is too large; a message can be at most ${megabytes(MAX_MESSAGE_BYTES)} with its attachments`, 413);
+}
+
 async function send(env: Env, u: Caller, req: Request): Promise<Response> {
-  // Base64 makes attachments a third bigger in the request than in the message; anything far past
-  // the message limit can't be sent anyway, so don't read it.
-  if (Number(req.headers.get("content-length")) > 2 * MAX_MESSAGE_BYTES) {
-    return error(`the request is too large; a message can be at most ${megabytes(MAX_MESSAGE_BYTES)} with its attachments`, 413);
-  }
+  const big = oversized(req);
+  if (big) return big;
   const body = await readJson<SendBody>(req);
   if (!body) return error("invalid JSON");
-
-  const to = parseAddressList(body.to);
-  const cc = parseAddressList(body.cc);
-  const bcc = parseAddressList(body.bcc);
-  if (to.length + cc.length + bcc.length === 0) return error("no recipients");
   if (typeof body.text !== "string") return error("text is required");
   const attachments = parseAttachments(body.attachments);
   if (typeof attachments === "string") return error(attachments);
+  return deliver(env, u, {
+    from: body.from,
+    to: parseAddressList(body.to),
+    cc: parseAddressList(body.cc),
+    bcc: parseAddressList(body.bcc),
+    subject: body.subject,
+    text: body.text,
+    html: body.html,
+    replyToMessageId: body.reply_to_message_id,
+    attachments,
+  });
+}
 
-  const ids = await identities(env, u.id);
-  const requested = body.from ? parseAddressList(body.from)[0] : ids[0];
-  const identity = requested && ids.find((i) => i.email === requested.email);
-  if (!identity) return error("from must be one of your mailboxes");
-  const from = { email: identity.email, name: requested.name || identity.name };
+/** Sends a message and keeps it in Sent. */
+export async function deliver(env: Env, u: Caller, msg: Outgoing): Promise<Response> {
+  const { to, cc, bcc, attachments } = msg;
+  if (to.length + cc.length + bcc.length === 0) return error("no recipients");
+  const sender = await senderIdentity(env, u.id, msg.from);
+  if (!sender) return error("from must be one of your mailboxes");
+  const { from, ids } = sender;
 
   let original: MessageRow | null = null;
-  if (body.reply_to_message_id) {
+  if (msg.replyToMessageId) {
     original = await env.DB.prepare("SELECT * FROM messages WHERE id = ? AND user_id = ?")
-      .bind(body.reply_to_message_id, u.id)
+      .bind(msg.replyToMessageId, u.id)
       .first<MessageRow>();
     if (!original) return error("reply_to_message_id not found", 404);
   }
@@ -449,21 +494,10 @@ async function send(env: Env, u: Caller, req: Request): Promise<Response> {
     headers["References"] = refs.join(" ");
   }
 
-  const subject = body.subject?.trim() || "(no subject)";
-  const html = body.html ?? textToHtml(body.text);
-
-  if (attachments.length) {
-    // Text and HTML bodies may be quoted-printable or base64 encoded: count them as base64.
-    const bodies = encodedSize(byteLength(body.text)) + encodedSize(byteLength(html)) + MESSAGE_OVERHEAD;
-    const files = attachments.reduce((n, a) => n + a.bytes.length, 0);
-    if (bodies + attachments.reduce((n, a) => n + encodedSize(a.bytes.length), 0) > MAX_MESSAGE_BYTES) {
-      const room = Math.max(0, Math.floor(((MAX_MESSAGE_BYTES - bodies) * 3) / 4 / (78 / 76)));
-      return error(
-        `the attachments are too large (${megabytes(files)}): Cloudflare Email Service sends at most ${megabytes(MAX_MESSAGE_BYTES)} per message once encoded, which leaves about ${megabytes(room)} for attachments`,
-        413,
-      );
-    }
-  }
+  const subject = msg.subject?.trim() || "(no subject)";
+  const html = msg.html ?? textToHtml(msg.text);
+  const large = tooLarge(msg.text, html, attachments.map((a) => a.bytes.length));
+  if (large) return error(large, 413);
 
   let result: EmailSendResult;
   try {
@@ -473,7 +507,7 @@ async function send(env: Env, u: Caller, req: Request): Promise<Response> {
       cc: cc.length ? cc.map(asRecipient) : undefined,
       bcc: bcc.length ? bcc.map(asRecipient) : undefined,
       subject,
-      text: body.text,
+      text: msg.text,
       html,
       headers,
       attachments: attachments.length
@@ -502,7 +536,7 @@ async function send(env: Env, u: Caller, req: Request): Promise<Response> {
       replyTo: [],
       envelopeTo: null,
       subject,
-      text: body.text,
+      text: msg.text,
       html,
       date: Date.now(),
       raw: null,
@@ -688,10 +722,17 @@ export async function handleApi(req: Request, env: Env): Promise<Response> {
 
   if (method === "POST" && path === "/api/send") return send(env, u, req);
 
+  if (path === "/api/drafts" || path.startsWith("/api/drafts/")) return drafts(env, u, req, path);
+
   if (method === "GET" && (m = path.match(/^\/api\/attachments\/([\w-]+)$/))) {
-    const a = await env.DB.prepare("SELECT a.* FROM attachments a JOIN messages m ON m.id = a.message_id WHERE a.id = ? AND m.user_id = ?")
-      .bind(m[1], u.id)
-      .first<AttachmentRow>();
+    // A sent or received message's file, or a draft's.
+    const a =
+      (await env.DB.prepare("SELECT a.* FROM attachments a JOIN messages m ON m.id = a.message_id WHERE a.id = ? AND m.user_id = ?")
+        .bind(m[1], u.id)
+        .first<AttachmentRow>()) ??
+      (await env.DB.prepare("SELECT a.* FROM draft_attachments a JOIN drafts d ON d.id = a.draft_id WHERE a.id = ? AND d.user_id = ?")
+        .bind(m[1], u.id)
+        .first<AttachmentRow>());
     const obj = a && (await env.BUCKET.get(a.r2_key));
     if (!a || !obj) return error("not found", 404);
     return new Response(obj.body, {

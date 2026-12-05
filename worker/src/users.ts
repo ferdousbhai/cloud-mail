@@ -156,7 +156,8 @@ export async function revokeUser(env: Env, user: UserRow, purge: boolean): Promi
     `SELECT raw_key AS k FROM messages WHERE user_id = ?1 AND raw_key IS NOT NULL
      UNION ALL SELECT html_key FROM messages WHERE user_id = ?1 AND html_key IS NOT NULL
      UNION ALL SELECT text_key FROM messages WHERE user_id = ?1 AND text_key IS NOT NULL
-     UNION ALL SELECT a.r2_key FROM attachments a JOIN messages m ON m.id = a.message_id WHERE m.user_id = ?1`,
+     UNION ALL SELECT a.r2_key FROM attachments a JOIN messages m ON m.id = a.message_id WHERE m.user_id = ?1
+     UNION ALL SELECT a.r2_key FROM draft_attachments a JOIN drafts d ON d.id = a.draft_id WHERE d.user_id = ?1`,
   )
     .bind(user.id)
     .all<{ k: string }>();
@@ -168,6 +169,8 @@ export async function revokeUser(env: Env, user: UserRow, purge: boolean): Promi
     env.DB.prepare(`DELETE FROM attachments WHERE message_id IN (${theirs})`).bind(user.id),
     env.DB.prepare("DELETE FROM messages WHERE user_id = ?").bind(user.id),
     env.DB.prepare("DELETE FROM threads WHERE user_id = ?").bind(user.id),
+    env.DB.prepare("DELETE FROM draft_attachments WHERE draft_id IN (SELECT id FROM drafts WHERE user_id = ?)").bind(user.id),
+    env.DB.prepare("DELETE FROM drafts WHERE user_id = ?").bind(user.id),
     env.DB.prepare("DELETE FROM senders WHERE user_id = ?").bind(user.id),
     env.DB.prepare("DELETE FROM settings WHERE user_id = ?").bind(user.id),
     env.DB.prepare("DELETE FROM mailboxes WHERE user_id = ?").bind(user.id),

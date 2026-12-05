@@ -3,6 +3,10 @@
 //! state directory, written while its compose window has something worth keeping, removed when the message is sent
 //! or discarded, and opened again in a compose window the next time the app starts. Attached files are not kept:
 //! they are still where they were attached from.
+//!
+//! This is the net under a compose window, not where drafts live: a message saved on purpose ("Save draft") goes to
+//! Drafts, in the worker or the linked account it would be sent from (`Mail::create_draft`). A draft opened from
+//! there and changed is kept here with that draft's ID (`remote`) until the change is saved, sent or discarded.
 
 use std::io;
 use std::path::PathBuf;
@@ -46,6 +50,7 @@ impl Store {
             "body": draft.body,
             "from": draft.from,
             "reply_to_message_id": draft.reply_to_message_id,
+            "remote": draft.remote,
         });
         files::replace_private(&self.path(id), json.to_string().as_bytes())
     }
@@ -81,6 +86,8 @@ impl Store {
                     from: text("from"),
                     reply_to_message_id: text("reply_to_message_id"),
                     id: Some(id),
+                    remote: text("remote"),
+                    files: Vec::new(),
                 })
             })
             .collect()
@@ -127,6 +134,7 @@ mod tests {
         let reply = Draft {
             reply_to_message_id: Some("m2".into()),
             from: Some("billing@example.org".into()),
+            remote: Some("d_1".into()),
             ..draft("sam@example.com", "Line one\n\n> quoted “text”")
         };
         store.save(&second, &draft("ines@example.net", "later")).unwrap();
@@ -146,6 +154,12 @@ mod tests {
         assert_eq!(loaded[0].from.as_deref(), Some("billing@example.org"));
         assert_eq!(loaded[1].body, "later, edited");
         assert_eq!(loaded[1].reply_to_message_id, None);
+        assert_eq!(
+            loaded[0].remote.as_deref(),
+            Some("d_1"),
+            "the draft in Drafts it is a change to"
+        );
+        assert_eq!(loaded[1].remote, None);
 
         store.remove(&first).unwrap();
         store.remove(&first).unwrap();

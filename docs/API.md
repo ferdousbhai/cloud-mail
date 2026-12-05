@@ -117,7 +117,13 @@ senders are blocked everywhere. Replying to / emailing someone approves them.
 | POST | `/api/senders/:email` | `{ "status": "approved"\|"blocked" }` | `{ "ok": true, "moved": 2 }` – approved moves their screener and blocked threads to inbox (mail back from blocked comes back unread); blocked moves their screener threads to blocked |
 | GET | `/api/senders` | `?status=approved\|pending\|blocked` (default `approved`) | `{ "senders": [{ "email", "name", "status", "decided_at" }] }` |
 | POST | `/api/send` | see below | `{ "ok": true, "thread_id": "t_…", "message": Message }`; if the mail was sent but couldn't be saved: `{ "ok": true, "thread_id": <the replied-to thread, or null>, "message": null, "warning": "…" }` (don't retry) |
-| GET | `/api/attachments/:id` | | raw bytes with `Content-Type` and `Content-Disposition` |
+| GET | `/api/drafts` | | `{ "drafts": [Draft] }` newest first (at most 200): messages written and not sent |
+| POST | `/api/drafts` | as `POST /api/send`, without `html`; nothing but a valid `from` is required | `{ "ok": true, "draft": Draft }` – saves it and sends nothing. What could never be sent is refused now: a `from` that isn't yours, an address that isn't one, a `reply_to_message_id` that isn't yours (404), attachments past the limit (413) |
+| GET | `/api/drafts/:id` | | `{ "draft": Draft }` |
+| PATCH | `/api/drafts/:id` | any of `from`, `to`, `cc`, `bcc`, `subject`, `text`; `keep_attachments`: the IDs of its files that stay (absent: all); `attachments`: files to add | `{ "ok": true, "draft": Draft }` – only the fields given change |
+| POST | `/api/drafts/:id/send` | | as `POST /api/send` answers; the draft is then gone. A draft with no recipient is a 400 and stays. If it was sent but the draft couldn't be removed, `warning` says so (don't send it again) |
+| DELETE | `/api/drafts/:id` | | `{ "ok": true }` – gone for good, with its files |
+| GET | `/api/attachments/:id` | | raw bytes with `Content-Type` and `Content-Disposition`; a draft's files too |
 | GET | `/api/messages/:id/raw` | | original `.eml` (`message/rfc822`) |
 | GET | `/api/identities` | | `{ "identities": [Address], "default": Address \| null }` – addresses you can send from (= mailboxes); `default` is null when there are none |
 | GET | `/api/mailboxes` | `?all=1` (admin: everyone's) | `{ "mailboxes": [Mailbox] }` in display order |
@@ -161,6 +167,27 @@ isn't `type/subtype` becomes `application/octet-stream`. Cloudflare Email Servic
 message, attachments included once base64-encoded, so attachments can total about 3.6 MiB (less with a
 long body). A bigger message gets `413` with an `error` saying how much room there is, and nothing is
 sent; malformed attachments get `400`.
+
+### Drafts
+
+```jsonc
+// Draft
+{
+  "id": "d_…",
+  "from": "Name <support@example.org>",  // "" = your first mailbox
+  "to": [Address], "cc": [Address], "bcc": [Address],
+  "subject": "Hello", "text": "plain body",
+  "reply_to_message_id": "m_…",          // or null; threads it when it is sent
+  "thread_id": "t_…",                    // the thread of that message, or null
+  "attachments": [Attachment],           // ids "da_…", downloadable from /api/attachments/:id
+  "updated_at": 1760000000000
+}
+```
+
+A draft is its writer's alone, like their mail. A draft that isn't there is `404` with the error
+`draft not found`; a worker from before drafts answers every `/api/drafts` path with a plain `not found`,
+which is how the CLI tells that the worker needs updating (`worker_outdated`: run `cloudmail setup`).
+Drafts are in D1 (`migrations/0008_drafts.sql`, which setup applies) and their files in R2 under `draft/`.
 
 Health check (no auth): `GET /health` → `{ "ok": true }`.
 

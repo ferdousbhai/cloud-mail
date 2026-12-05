@@ -83,6 +83,20 @@ pub fn quote(text: &str, who: &str, date_ms: i64) -> String {
     out
 }
 
+/// The first words of a message's own text: what it quotes, and a signature, left out.
+pub fn snippet(text: &str, max: usize) -> String {
+    let mut words: Vec<&str> = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if line == "--" || (line.starts_with("On ") && line.ends_with("wrote:")) {
+            break;
+        }
+        if !line.starts_with('>') {
+            words.extend(line.split_whitespace());
+        }
+    }
+    words.join(" ").chars().take(max).collect()
+}
+
 /// Very small HTML → text for quoting HTML-only mails.
 pub fn html_to_text(html: &str) -> String {
     let mut out = String::new();
@@ -196,6 +210,16 @@ mod tests {
         );
         assert_eq!(shell_arg("it's"), r"'it'\''s'");
         assert_eq!(shell_arg(""), "''");
+    }
+
+    #[test]
+    fn a_snippet_is_a_messages_own_first_words() {
+        assert_eq!(
+            snippet("Thursday  works.\nSee you.\n\nOn Mon, Ann wrote:\n> When?\n", 200),
+            "Thursday works. See you."
+        );
+        assert_eq!(snippet("> quoted\nmine\n--\nSam", 200), "mine");
+        assert_eq!(snippet("ærø øst", 3), "ærø");
     }
 
     #[test]

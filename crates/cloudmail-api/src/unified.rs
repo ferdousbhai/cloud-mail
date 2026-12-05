@@ -942,34 +942,120 @@ impl Mail {
         let sender = self.sender_for(req)?;
         crate::attach::check_limit(&req.attachments, sender.attachment_limit(), sender.label())?;
         let mut sent = sender.send(req)?;
-        if self.has_accounts() {
-            // People you write to are screened in everywhere, as the worker does for its own mail.
-            let people: Vec<Address> = req
-                .to
-                .iter()
-                .chain(&req.cc)
-                .chain(&req.bcc)
-                .flat_map(|r| crate::text::split_addresses(r))
-                .map(|a| crate::gmail::address_from(&a))
-                .filter(|a| a.email.contains('@'))
-                .collect();
-            let to: Vec<String> = people.iter().map(|a| a.email.to_ascii_lowercase()).collect();
-            let mut warnings = self.record_screening(&to, APPROVED, false);
-            // The worker screens in whom it sends to itself; mail sent through an account is told to it.
-            let by_account = self.accounts.iter().any(|p| std::ptr::addr_eq(p.as_ref(), sender));
-            if let Some(c) = self.client.as_ref().filter(|_| by_account)
-                && let Err(e) = c.decide_senders(&people, APPROVED, false)
-            {
-                warnings.push(AccountWarning::new("worker", &e));
-            }
-            if let Some(w) = warnings.first() {
-                sent.warning = Some(format!(
-                    "sent, but its recipients couldn't be screened in: {}",
-                    w.message
-                ));
+        let people = req
+            .to
+            .iter()
+            .chain(&req.cc)
+            .chain(&req.bcc)
+            .flat_map(|r| crate::text::split_addresses(r))
+            .map(|a| crate::gmail::address_from(&a))
+            .collect();
+        self.screen_in_recipients(people, sender, &mut sent);
+        Ok(sent)
+    }
+
+    /// People you write to are screened in everywhere, as the worker does for its own mail.
+    fn screen_in_recipients(&self, people: Vec<Address>, sender: &dyn Provider, sent: &mut SendResponse) {
+        if !self.has_accounts() {
+            return;
+        }
+        let people: Vec<Address> = people.into_iter().filter(|a| a.email.contains('@')).collect();
+        let to: Vec<String> = people.iter().map(|a| a.email.to_ascii_lowercase()).collect();
+        let mut warnings = self.record_screening(&to, APPROVED, false);
+        // The worker screens in whom it sends to itself; mail sent through an account is told to it.
+        let by_account = self.accounts.iter().any(|p| std::ptr::addr_eq(p.as_ref(), sender));
+        if let Some(c) = self.client.as_ref().filter(|_| by_account)
+            && let Err(e) = c.decide_senders(&people, APPROVED, false)
+        {
+            warnings.push(AccountWarning::new("worker", &e));
+        }
+        if let Some(w) = warnings.first() {
+            sent.warning = Some(format!(
+                "sent, but its recipients couldn't be screened in: {}",
+                w.message
+            ));
+        }
+    }
+
+    /// Drafts everywhere, newest first: each linked account's own (Gmail's Drafts, HEY's, iCloud
+    /// Mail's Drafts mailbox) and, for your own domains, the worker's. HEY and iCloud Mail list a
+    /// draft's first words only; `draft` reads one whole.
+    pub fn drafts(&self) -> Result<(Vec<Draft>, Vec<AccountWarning>)> {
+        if !self.has_accounts() {
+            return Ok((self.worker()?.drafts()?, self.broken.clone()));
+        }
+        let (worker, (mut drafts, mut warnings)) = std::thread::scope(|s| {
+            let accounts = s.spawn(|| self.accounts_drafts());
+            let worker = self.client.as_ref().map_or(Ok(Vec::new()), |c| c.drafts());
+            (worker, accounts.join().unwrap_or_default())
+        });
+        match worker {
+            Ok(list) => drafts.extend(list),
+            // An older worker keeps none: the accounts' are still shown, with how to get its own.
+            Err(e) if e.kind == ErrorKind::WorkerOutdated => warnings.push(AccountWarning::new("worker", &e)),
+            Err(e) => return Err(e),
+        }
+        warnings.extend(self.broken.iter().cloned());
+        drafts.sort_by_key(|d| std::cmp::Reverse(d.updated_at));
+        Ok((drafts, warnings))
+    }
+
+    /// The linked accounts' drafts, and the accounts that failed.
+    pub fn accounts_drafts(&self) -> (Vec<Draft>, Vec<AccountWarning>) {
+        let mut drafts = Vec::new();
+        let mut warnings = Vec::new();
+        for (name, r) in self.each_account(|p| p.drafts()) {
+            match r {
+                Ok(list) => drafts.extend(list),
+                Err(e) => warnings.push(AccountWarning::new(&name, &e)),
             }
         }
+        drafts.sort_by_key(|d| std::cmp::Reverse(d.updated_at));
+        (drafts, warnings)
+    }
+
+    /// One draft, whole.
+    pub fn draft(&self, id: &str) -> Result<Draft> {
+        self.provider(id)?.draft(id)
+    }
+
+    /// Saves a message as a draft and sends nothing. It is kept where the message would be sent
+    /// from (`sender_for`): an account's own drafts, so it shows in that account's apps too, or the
+    /// worker's for your own domains.
+    pub fn create_draft(&self, req: &SendRequest) -> Result<Draft> {
+        let keeper = self.sender_for(req)?;
+        crate::attach::check_limit(&req.attachments, keeper.attachment_limit(), keeper.label())?;
+        keeper.create_draft(req)
+    }
+
+    /// Changes what `edit` sets and nothing else. The draft's ID may change (iCloud Mail's does).
+    pub fn update_draft(&self, id: &str, edit: &DraftEdit) -> Result<Draft> {
+        let keeper = self.provider(id)?;
+        crate::attach::check_limit(&edit.add, keeper.attachment_limit(), keeper.label())?;
+        keeper.update_draft(id, edit)
+    }
+
+    /// Sends a draft as it stands; it is then no longer a draft.
+    pub fn send_draft(&self, id: &str) -> Result<SendResponse> {
+        let keeper = self.provider(id)?;
+        let draft = keeper.draft(id)?;
+        if draft.recipients().next().is_none() {
+            return Err(Error::new(
+                ErrorKind::BadRequest,
+                format!("draft {id} has no recipient yet"),
+            ));
+        }
+        let mut sent = keeper.send_draft(id)?;
+        if sent.thread_id.is_none() {
+            sent.thread_id = draft.thread_id.clone();
+        }
+        self.screen_in_recipients(draft.recipients().cloned().collect(), keeper, &mut sent);
         Ok(sent)
+    }
+
+    /// Deletes a draft: an account's goes to its own Trash where it has one; the worker's is gone.
+    pub fn delete_draft(&self, id: &str) -> Result<()> {
+        self.provider(id)?.delete_draft(id)
     }
 
     /// Screens in the people a newly linked account already corresponds with (never overriding

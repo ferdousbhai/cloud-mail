@@ -48,6 +48,27 @@ fn say_to<'a>(file: &Path, how: How, threads: impl IntoIterator<Item = &'a Threa
     }
 }
 
+/// Say the drafts a command showed: each as a thread would be, from "Draft to <whom>".
+pub fn say_drafts(how: How, drafts: &[cloudmail_api::Draft]) {
+    let rows: Vec<ThreadSummary> = drafts.iter().map(draft_row).collect();
+    say(how, &rows);
+}
+
+fn draft_row(d: &cloudmail_api::Draft) -> ThreadSummary {
+    let to = d.to_line();
+    ThreadSummary {
+        from: Some(cloudmail_api::Address {
+            name: Some(if to.is_empty() {
+                "Draft".into()
+            } else {
+                format!("Draft to {to}")
+            }),
+            email: String::new(),
+        }),
+        ..d.summary()
+    }
+}
+
 /// Say the threads a command showed, where a harness asked.
 pub fn say<'a>(how: How, threads: impl IntoIterator<Item = &'a ThreadSummary>) {
     if let Some(file) = std::env::var_os("GHOST_SOURCES").filter(|file| !file.is_empty()) {

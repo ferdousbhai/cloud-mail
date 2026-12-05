@@ -131,6 +131,105 @@ entry() { printf '{"id":"%s","snippet":"%s","historyId":"20%s"}' "$1" "$2" "${1:
 listing() { local IFS=,; printf '{"threads":[%s],"resultSizeEstimate":%s}\n' "$*" "$#"; }
 
 id=$(param id)
+# Drafts live in the config directory, like the account's own would at Google: a draft is a message of
+# its own (m-d<n>), whose files `messages get` and `messages attachments get` give out like any other's.
+if [[ "$method" == drafts\ * || "$id" == m-d* || "$(param messageId)" == m-d* ]]; then
+  if [[ -n "$upload" ]]; then
+    [[ "$(realpath -m "$upload")" == "$(realpath "$PWD")"/* ]] || err 3 400 validationError "--upload '$upload' resolves to '$(realpath -m "$upload")' which is outside the current directory"
+    [[ -f "$upload" ]] || err 3 400 validationError "Failed to get metadata for upload file '$upload'"
+    [[ "$upload_type" == message/rfc822 ]] || err 1 400 invalidArgument "Media type '$upload_type' is not supported."
+  fi
+  python3 -I - "$method" "$dir" "$params" "$body" "$upload" "$FAKE_GWS_LOG" <<'PY'
+import base64, email, json, os, sys
+method, d, params, body, upload, log = sys.argv[1:7]
+params = json.loads(params or "{}")
+body = json.loads(body) if body else {}
+path = os.path.join(d, "fake-drafts.json")
+try:
+    with open(path) as f: state = json.load(f)
+except FileNotFoundError:
+    state = {"n": 0, "drafts": {}}
+def save():
+    with open(path, "w") as f: json.dump(state, f)
+def fail(code, message, reason):
+    print(json.dumps({"error": {"code": code, "message": message, "reason": reason}})); sys.exit(1)
+def b64url(b): return base64.urlsafe_b64encode(b).decode().rstrip("=")
+def payload(part, part_id=""):
+    out = {"partId": part_id, "mimeType": part.get_content_type(), "filename": part.get_filename() or "",
+           "headers": [{"name": k, "value": str(v)} for k, v in part.items()]}
+    if part.is_multipart():
+        out["body"] = {"size": 0}
+        out["parts"] = [payload(p, f"{part_id}.{i}" if part_id else str(i)) for i, p in enumerate(part.get_payload())]
+    else:
+        data = part.get_payload(decode=True) or b""
+        out["body"] = {"attachmentId": f"ATT-{part_id}", "size": len(data)} if part.get_filename() else {"size": len(data), "data": b64url(data)}
+    return out
+def find(part, part_id=""):
+    if not part.is_multipart():
+        return {f"ATT-{part_id}": part.get_payload(decode=True) or b""} if part.get_filename() else {}
+    found = {}
+    for i, p in enumerate(part.get_payload()): found.update(find(p, f"{part_id}.{i}" if part_id else str(i)))
+    return found
+def message(draft):
+    raw = base64.b64decode(draft["raw"])
+    return {"id": draft["message"], "threadId": draft["thread"], "labelIds": ["DRAFT"], "snippet": "", "internalDate": str(draft["at"]),
+            "payload": payload(email.message_from_bytes(raw))}
+def stored():
+    if upload:
+        with open(upload, "rb") as f: return f.read()
+    raw = (body.get("message") or {}).get("raw")
+    if raw is None: fail(400, "Invalid value for ByteString", "invalidArgument")
+    return base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4))
+def by_id(key):
+    draft = state["drafts"].get(params.get(key, ""))
+    if not draft: fail(404, "Requested entity was not found.", "notFound")
+    return draft
+
+if method == "drafts list":
+    listed = sorted(state["drafts"].values(), key=lambda x: -x["at"])
+    print(json.dumps({"drafts": [{"id": x["id"], "message": {"id": x["message"], "threadId": x["thread"]}} for x in listed], "resultSizeEstimate": len(listed)}))
+elif method in ("drafts create", "drafts update"):
+    state["n"] += 1
+    n = state["n"]
+    thread = (body.get("message") or {}).get("threadId") or f"t-d{n}"
+    if method == "drafts update":
+        draft = by_id("id")
+    else:
+        draft = {"id": f"r-{n}"}
+        state["drafts"][draft["id"]] = draft
+    # Gmail gives a changed draft a new message of its own.
+    draft.update(message=f"m-d{n}", thread=thread, at=1790800000000 + n, raw=base64.b64encode(stored()).decode())
+    save()
+    print(json.dumps({"id": draft["id"], "message": {"id": draft["message"], "threadId": thread, "labelIds": ["DRAFT"]}}))
+elif method == "drafts get":
+    draft = by_id("id")
+    print(json.dumps({"id": draft["id"], "message": message(draft)}))
+elif method == "drafts send":
+    draft = state["drafts"].pop(body.get("id", ""), None)
+    if not draft: fail(404, "Requested entity was not found.", "notFound")
+    save()
+    if log:
+        with open(log + ".sent", "ab") as f: f.write(base64.b64decode(draft["raw"]))
+    print(json.dumps({"id": "m-sent-d", "threadId": draft["thread"], "labelIds": ["SENT"]}))
+elif method == "drafts delete":
+    by_id("id")
+    del state["drafts"][params["id"]]
+    save()
+elif method in ("messages get", "messages attachments get"):
+    key = params.get("messageId") or params.get("id")
+    draft = next((x for x in state["drafts"].values() if x["message"] == key), None)
+    if not draft: fail(404, "Requested entity was not found.", "notFound")
+    if method == "messages get":
+        print(json.dumps(message(draft)))
+    else:
+        files = find(email.message_from_bytes(base64.b64decode(draft["raw"])))
+        if params.get("id") not in files: fail(400, "Invalid attachment token", "invalidArgument")
+        print(json.dumps({"size": len(files[params["id"]]), "data": b64url(files[params["id"]])}))
+else:
+    fail(400, f"fake-gws doesn't know: gmail users {method}", "validationError")
+PY
+  exit $?
+fi
 case "$method" in
   "getProfile") printf '{"emailAddress":"%s","messagesTotal":1234,"threadsTotal":987,"historyId":"301"}\n' "$ME" ;;
   "settings sendAs list")

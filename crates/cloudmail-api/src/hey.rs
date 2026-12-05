@@ -131,6 +131,36 @@ fn parse_id(local: &str) -> Option<(i64, Option<i64>)> {
     Some((topic, item))
 }
 
+/// The longest body passed to `hey` as an argument; Linux takes at most 128 KiB in one.
+const ARG_LIMIT: usize = 96 * 1024;
+
+/// The plain text of a draft's body as `hey draft show` gives it (Markdown): hard line breaks, the
+/// backslashes before punctuation and the three entities it writes, undone.
+fn markdown_text(markdown: &str) -> String {
+    let mut out = String::with_capacity(markdown.len());
+    for (i, line) in markdown.lines().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        let line = line
+            .strip_suffix("  ")
+            .or_else(|| line.strip_suffix('\\'))
+            .unwrap_or(line);
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            match chars.next_if(|next| c == '\\' && next.is_ascii_punctuation()) {
+                Some(escaped) => out.push(escaped),
+                None => out.push(c),
+            }
+        }
+    }
+    out.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+        .trim_end()
+        .to_string()
+}
+
 /// Plain text as the HTML HEY sends: escaped, line breaks kept.
 fn text_html(text: &str) -> String {
     let escaped = text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
@@ -911,90 +941,146 @@ impl Provider for Hey {
     }
 
     fn send(&self, req: &SendRequest) -> Result<SendResponse> {
-        let text = req.text.as_str();
-        let html = text_html(text);
-        // The body goes as HTML (HEY reads -m as Markdown, which would join lines); a huge one
-        // goes on stdin as Markdown instead, since an argument can't be that long.
-        let (body_args, stdin): (Vec<String>, Option<&str>) = if html.len() < 96 * 1024 {
-            (vec!["--message-html".into(), html], None)
-        } else {
-            (Vec::new(), Some(text))
-        };
-        let bare = |list: &[String]| {
-            list.iter()
-                .map(|a| bare_email(a))
-                .filter(|a| !a.is_empty())
-                .collect::<Vec<_>>()
-        };
-        let mut args: Vec<String>;
-        let thread_id;
-        match req.reply_to_message_id.as_deref() {
-            Some(target) => {
-                let (topic, _) = self.ids(target)?;
-                thread_id = format!("{}:{topic}", self.name);
-                args = vec!["reply".into(), topic.to_string(), "--replace-recipients".into()];
-                for (flag, list) in [("--to", &req.to), ("--cc", &req.cc), ("--bcc", &req.bcc)] {
-                    for a in bare(list) {
-                        args.push(flag.into());
-                        args.push(a);
-                    }
-                }
-            }
-            None => {
-                thread_id = String::new();
-                args = vec![
-                    "compose".into(),
-                    "--to".into(),
-                    bare(&req.to).join(","),
-                    "--subject".into(),
-                    req.subject.clone(),
-                ];
-                for (flag, list) in [("--cc", &req.cc), ("--bcc", &req.bcc)] {
-                    if !list.is_empty() {
-                        args.push(flag.into());
-                        args.push(bare(list).join(","));
-                    }
-                }
-                if let Some(from) = req.from.as_deref().filter(|f| !f.is_empty()) {
-                    args.push("--from".into());
-                    args.push(bare_email(from));
-                }
-            }
-        }
-        args.extend(body_args);
-        // `hey` attaches files by path: each goes in a private directory, under its own name.
-        let files = if req.attachments.is_empty() {
-            None
-        } else {
-            let dir = PrivateDir::new(&std::env::temp_dir(), "cloudmail-hey-send").map_err(|e| {
-                self.fail(
-                    ErrorKind::AccountUnavailable,
-                    format!("could not create a temporary directory: {e}"),
-                )
-            })?;
-            for (i, a) in req.attachments.iter().enumerate() {
-                let path = dir
-                    .write(&i.to_string(), &crate::attach::safe_filename(&a.filename), &a.content)
-                    .map_err(|e| {
-                        self.fail(
-                            ErrorKind::AccountUnavailable,
-                            format!("could not write {} for hey: {e}", a.filename),
-                        )
-                    })?;
-                args.push("--attach".into());
-                args.push(path.to_string_lossy().into_owned());
-            }
-            Some(dir)
-        };
-        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let sent = self.run(&refs, stdin);
-        drop(files);
-        sent?;
+        let (args, thread_id) = self.compose_args(req, false)?;
+        self.run_composed(args, req)?;
         Ok(SendResponse {
             thread_id: nonempty(thread_id),
             message: None,
             warning: None,
         })
+    }
+
+    fn drafts(&self) -> Result<Vec<Draft>> {
+        let limit = BOX_LIMIT.to_string();
+        let data = self.run(&["draft", "list", "--limit", &limit], None)?;
+        let list = data.as_array().ok_or_else(|| self.shape_error("draft list"))?;
+        Ok(list
+            .iter()
+            .filter_map(|d| {
+                Some(Draft {
+                    id: format!("{}:draft:{}", self.name, d["id"].as_i64()?),
+                    to: contacts(&d["addressed_contacts"]),
+                    subject: text(&d["subject"]),
+                    // HEY lists a draft's first words; `draft` reads it whole.
+                    text: text(&d["summary"]),
+                    updated_at: millis(&d["updated_at"]),
+                    account: Some(self.name.clone()),
+                    ..Default::default()
+                })
+            })
+            .collect())
+    }
+
+    fn draft(&self, id: &str) -> Result<Draft> {
+        let local = self.draft_id(id)?;
+        let d = self.run(&["draft", "show", &local], None)?;
+        let people = |v: &Value| -> Vec<Address> {
+            v.as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e.as_str())
+                .map(|e| Address {
+                    name: None,
+                    email: e.to_string(),
+                })
+                .collect()
+        };
+        Ok(Draft {
+            id: format!("{}:draft:{local}", self.name),
+            from: text(&d["from"]),
+            to: people(&d["to"]),
+            cc: people(&d["cc"]),
+            bcc: people(&d["bcc"]),
+            subject: text(&d["subject"]),
+            text: markdown_text(d["body"].as_str().unwrap_or_default()),
+            // HEY's CLI says a draft is a reply, not to which thread, and lists no files.
+            thread_id: None,
+            reply_to_message_id: None,
+            attachments: Vec::new(),
+            updated_at: millis(&d["updated_at"]),
+            account: Some(self.name.clone()),
+        })
+    }
+
+    fn create_draft(&self, req: &SendRequest) -> Result<Draft> {
+        let (args, _) = self.compose_args(req, true)?;
+        let saved = self.run_composed(args, req)?;
+        let id = saved["id"]
+            .as_i64()
+            .ok_or_else(|| self.shape_error("compose --draft"))?;
+        let mut draft = self.draft(&format!("{}:draft:{id}", self.name))?;
+        // HEY keeps the files on the draft and sends them with it, but its CLI reads none back: the answer
+        // to the save names them from what was saved, without IDs.
+        draft.attachments = req
+            .attachments
+            .iter()
+            .map(|a| Attachment {
+                filename: a.filename.clone(),
+                mime_type: a.mime_type.clone(),
+                size: a.content.len() as i64,
+                ..Default::default()
+            })
+            .collect();
+        Ok(draft)
+    }
+
+    fn update_draft(&self, id: &str, edit: &DraftEdit) -> Result<Draft> {
+        let local = self.draft_id(id)?;
+        if edit.changes_files() {
+            return Err(self.fail(
+                ErrorKind::BadRequest,
+                "the hey CLI cannot change a draft's files; delete the draft and write it again with the files it should have",
+            ));
+        }
+        let mut args: Vec<String> = vec!["draft".into(), "edit".into(), local];
+        let bare = |list: &[String]| {
+            list.iter()
+                .map(|a| bare_email(a))
+                .filter(|a| !a.is_empty())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        if let Some(from) = edit.from.as_deref().filter(|f| !f.trim().is_empty()) {
+            args.extend(["--from".into(), bare_email(from)]);
+        }
+        if let Some(subject) = &edit.subject {
+            args.extend(["--subject".into(), subject.clone()]);
+        }
+        for (flag, list) in [("--to", &edit.to), ("--cc", &edit.cc), ("--bcc", &edit.bcc)] {
+            if let Some(list) = list {
+                args.extend([flag.into(), bare(list)]);
+            }
+        }
+        if let Some(body) = &edit.text {
+            let html = text_html(body);
+            if html.len() >= ARG_LIMIT {
+                return Err(self.fail(
+                    ErrorKind::BadRequest,
+                    "the text is too long for the hey CLI to take as a change to a draft; delete the draft and write it again",
+                ));
+            }
+            args.extend(["--message-html".into(), html]);
+        }
+        if args.len() > 3 {
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            self.run(&refs, None)?;
+        }
+        self.draft(id)
+    }
+
+    fn send_draft(&self, id: &str) -> Result<SendResponse> {
+        let local = self.draft_id(id)?;
+        let sent = self.run(&["draft", "send", &local], None)?;
+        Ok(SendResponse {
+            thread_id: sent["topic_id"].as_i64().map(|t| format!("{}:{t}", self.name)),
+            message: None,
+            warning: None,
+        })
+    }
+
+    fn delete_draft(&self, id: &str) -> Result<()> {
+        let local = self.draft_id(id)?;
+        self.run(&["draft", "delete", &local], None).map(drop)
     }
 
     fn attachment_limit(&self) -> u64 {
@@ -1036,6 +1122,116 @@ impl Provider for Hey {
 }
 
 impl Hey {
+    /// The draft's number in `hey:draft:<number>`.
+    fn draft_id(&self, id: &str) -> Result<String> {
+        self.local(id)?
+            .strip_prefix("draft:")
+            .filter(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+            .map(str::to_string)
+            .ok_or_else(|| {
+                self.fail(
+                    ErrorKind::NotFound,
+                    format!("{id} isn't a HEY draft ID (hey:draft:<number>)"),
+                )
+            })
+    }
+
+    /// `hey compose …` or `hey reply …` for a message (with `--draft`, saved instead of sent), without
+    /// its files, and the thread a reply answers.
+    fn compose_args(&self, req: &SendRequest, draft: bool) -> Result<(Vec<String>, String)> {
+        let bare = |list: &[String]| {
+            list.iter()
+                .map(|a| bare_email(a))
+                .filter(|a| !a.is_empty())
+                .collect::<Vec<_>>()
+        };
+        let mut args: Vec<String>;
+        let thread_id;
+        match req.reply_to_message_id.as_deref() {
+            Some(target) => {
+                let (topic, _) = self.ids(target)?;
+                thread_id = format!("{}:{topic}", self.name);
+                args = vec!["reply".into(), topic.to_string(), "--replace-recipients".into()];
+                for (flag, list) in [("--to", &req.to), ("--cc", &req.cc), ("--bcc", &req.bcc)] {
+                    for a in bare(list) {
+                        args.push(flag.into());
+                        args.push(a);
+                    }
+                }
+            }
+            None => {
+                thread_id = String::new();
+                args = vec!["compose".into()];
+                // A draft needs nobody on it yet, but `hey compose` wants a subject for one too.
+                if !draft || !req.to.is_empty() {
+                    args.extend(["--to".into(), bare(&req.to).join(",")]);
+                }
+                let subject = if draft && req.subject.trim().is_empty() {
+                    "(no subject)".to_string()
+                } else {
+                    req.subject.clone()
+                };
+                args.extend(["--subject".into(), subject]);
+                for (flag, list) in [("--cc", &req.cc), ("--bcc", &req.bcc)] {
+                    if !list.is_empty() {
+                        args.push(flag.into());
+                        args.push(bare(list).join(","));
+                    }
+                }
+                if let Some(from) = req.from.as_deref().filter(|f| !f.is_empty()) {
+                    args.push("--from".into());
+                    args.push(bare_email(from));
+                }
+            }
+        }
+        if draft {
+            args.push("--draft".into());
+        }
+        Ok((args, thread_id))
+    }
+
+    /// Runs a `compose` or `reply` with the message's body and files.
+    fn run_composed(&self, mut args: Vec<String>, req: &SendRequest) -> Result<Value> {
+        let text = req.text.as_str();
+        let html = text_html(text);
+        // The body goes as HTML (HEY reads -m as Markdown, which would join lines); a huge one
+        // goes on stdin as Markdown instead, since an argument can't be that long.
+        let stdin = if html.len() < ARG_LIMIT {
+            args.extend(["--message-html".into(), html]);
+            None
+        } else {
+            Some(text)
+        };
+        // `hey` attaches files by path: each goes in a private directory, under its own name.
+        let files = if req.attachments.is_empty() {
+            None
+        } else {
+            let dir = PrivateDir::new(&std::env::temp_dir(), "cloudmail-hey-send").map_err(|e| {
+                self.fail(
+                    ErrorKind::AccountUnavailable,
+                    format!("could not create a temporary directory: {e}"),
+                )
+            })?;
+            for (i, a) in req.attachments.iter().enumerate() {
+                let path = dir
+                    .write(&i.to_string(), &crate::attach::safe_filename(&a.filename), &a.content)
+                    .map_err(|e| {
+                        self.fail(
+                            ErrorKind::AccountUnavailable,
+                            format!("could not write {} for hey: {e}", a.filename),
+                        )
+                    })?;
+                args.push("--attach".into());
+                args.push(path.to_string_lossy().into_owned());
+            }
+            Some(dir)
+        };
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let done = self.run(&refs, stdin);
+        drop(files);
+        done
+    }
+
     fn screener_threads(&self) -> Result<Vec<ThreadSummary>> {
         Ok(self
             .clearances()?
@@ -1119,6 +1315,40 @@ mod tests {
             "<figure data-trix-attachment=\"{&quot;contentType&quot;:&quot;image/png&quot;}\"><img src=\"x\"></figure>";
         assert_eq!(unwrap_trix(image), image, "other attachments stay");
         assert_eq!(unwrap_trix("<p>plain</p>"), "<p>plain</p>");
+    }
+
+    #[test]
+    fn a_drafts_markdown_reads_back_as_the_text_it_was() {
+        // What `hey draft show` makes of `<div>a<br>b</div>` and of text with Markdown's own characters.
+        assert_eq!(
+            markdown_text("Tuesday at noon?  \nSee you."),
+            "Tuesday at noon?\nSee you."
+        );
+        assert_eq!(
+            markdown_text("2 \\* 3 \\_is\\_ 6 &amp; &lt;b&gt;"),
+            "2 * 3 _is_ 6 & <b>"
+        );
+        assert_eq!(markdown_text("a\\\\b C:\\dir"), "a\\b C:\\dir");
+        assert_eq!(markdown_text("one\n\ntwo\n"), "one\n\ntwo");
+    }
+
+    #[test]
+    fn draft_ids_are_not_thread_ids() {
+        let h = Hey::new("hey", &AccountConfig::default());
+        assert_eq!(h.draft_id("hey:draft:4101").unwrap(), "4101");
+        assert!(h.draft_id("hey:9001:7001").is_err());
+        assert!(h.draft_id("hey:draft:").is_err());
+        assert!(h.ids("hey:draft:4101").is_err(), "a draft is no thread");
+        let (args, _) = h
+            .compose_args(
+                &SendRequest {
+                    subject: " ".into(),
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(args, ["compose", "--subject", "(no subject)", "--draft"]);
     }
 
     #[test]

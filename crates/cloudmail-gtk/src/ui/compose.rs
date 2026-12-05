@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use super::{Live, Ui};
-use crate::api::{Address, OutgoingAttachment, SendRequest};
+use crate::api::{Address, Attachment, DraftEdit, Mail, OutgoingAttachment, SendRequest, SendResponse};
 use crate::drafts;
 use crate::util::{self, Draft};
 
@@ -39,6 +39,21 @@ struct Compose {
     save_failed: Cell<bool>,
     /// The message is on its way: the window can be put away, but not edited into another send.
     sending: Cell<bool>,
+    /// The worker and the linked accounts, where the message is sent from and its draft is kept.
+    mail: Mail,
+    /// The main window, for what it says and shows once this one is done.
+    ui: std::rc::Weak<Ui>,
+    /// The draft this is in Drafts (the worker's, or a linked account's own): Send sends that draft, Save draft
+    /// changes it and Discard deletes it. None for a message that was never saved there.
+    remote: RefCell<Option<String>>,
+    /// That draft's files still on it, each a chip before the ones attached here.
+    kept: RefCell<Vec<Attachment>>,
+    /// One of the draft's files was taken off it here.
+    unkept: Cell<bool>,
+    /// The address From stood at when it was last filled, to tell whether another was chosen.
+    from_filled: RefCell<Option<String>>,
+    /// The draft is being saved to Drafts.
+    saving: Cell<bool>,
 }
 
 fn fields(c: &Compose) -> [String; 4] {
@@ -74,7 +89,9 @@ pub fn open(ui: &Rc<Ui>, draft: Draft) {
         .default_height(600)
         .build();
     window.add_css_class("compose");
-    if draft.reply_to_message_id.is_some() {
+    if draft.remote.is_some() {
+        super::bind_title(&window, "Draft");
+    } else if draft.reply_to_message_id.is_some() {
         super::bind_title(&window, "Reply");
     } else {
         super::bind_title(&window, "New message");
@@ -173,7 +190,18 @@ pub fn open(ui: &Rc<Ui>, draft: Draft) {
         save_timer: Default::default(),
         save_failed: Cell::new(false),
         sending: Cell::new(false),
+        mail: ui.mail.clone().expect("checked above"),
+        ui: Rc::downgrade(ui),
+        remote: RefCell::new(draft.remote.clone()),
+        kept: RefCell::new(draft.files.clone()),
+        unkept: Cell::new(false),
+        from_filled: Default::default(),
+        saving: Cell::new(false),
     });
+    if let Some(id) = &draft.remote {
+        ui.draft_windows.borrow_mut().push((id.clone(), c.window.downgrade()));
+    }
+    render_chips(&c);
     #[cfg(debug_assertions)]
     OPEN.with(|o| o.borrow_mut().push(Rc::downgrade(&c)));
     // The Send button says what it is doing, in the language of the moment; the chips' sizes and names too.
@@ -397,6 +425,7 @@ fn fill_from(c: &Compose, ui: &Ui, wanted: Option<&str>) {
         .and_then(|w| options.iter().position(|o| o.email.eq_ignore_ascii_case(w)))
         .unwrap_or(0);
     c.from.set_selected(selected as u32);
+    *c.from_filled.borrow_mut() = options.get(selected).map(|a| a.email.clone());
     *c.from_emails.borrow_mut() = options.into_iter().map(|a| a.email).collect();
 }
 
@@ -407,8 +436,78 @@ fn caption(text: &'static str) -> &'static str {
 
 /// The window's own words that depend on its state, in the language of the moment.
 fn relabel(c: &Compose) {
-    c.send
-        .set_label(&if c.sending.get() { tr("Sending…") } else { tr("Send") });
+    c.send.set_label(&if c.sending.get() {
+        tr("Sending…")
+    } else if c.saving.get() {
+        tr("Saving…")
+    } else {
+        tr("Send")
+    });
+}
+
+fn from_now(c: &Compose) -> Option<String> {
+    c.from_emails.borrow().get(c.from.selected() as usize).cloned()
+}
+
+/// The window as a message: to send, or to save as a new draft.
+fn request(c: &Compose) -> SendRequest {
+    SendRequest {
+        from: from_now(c),
+        to: util::split_addresses(&c.to.text()),
+        cc: util::split_addresses(&c.cc.text()),
+        bcc: Vec::new(),
+        subject: c.subject.text().to_string(),
+        text: body_text(c),
+        reply_to_message_id: c.reply_to_message_id.clone(),
+        attachments: c.attachments.borrow().clone(),
+    }
+}
+
+/// What the window changed of the draft it was opened from, and nothing else: a field left alone is not sent, so
+/// what the window does not show (Bcc) or shows otherwise than the account keeps it stays as it is there.
+fn changes(c: &Compose) -> DraftEdit {
+    let now = fields(c);
+    let was = c.initial.borrow();
+    let changed = |i: usize| now[i].trim() != was[i].trim();
+    DraftEdit {
+        from: from_now(c).filter(|f| c.from_filled.borrow().as_ref() != Some(f)),
+        to: changed(0).then(|| util::split_addresses(&now[0])),
+        cc: changed(1).then(|| util::split_addresses(&now[1])),
+        bcc: None,
+        subject: changed(2).then(|| now[2].clone()),
+        text: changed(3).then(|| now[3].clone()),
+        keep: c
+            .unkept
+            .get()
+            .then(|| c.kept.borrow().iter().map(|a| a.id.clone()).collect()),
+        add: c.attachments.borrow().clone(),
+    }
+}
+
+/// The draft in Drafts is now `saved`: what the window holds is what is kept there.
+fn adopt(c: &Rc<Compose>, saved: &crate::api::Draft) {
+    c.remote.replace(Some(saved.id.clone()));
+    c.kept.replace(saved.attachments.clone());
+    c.attachments.borrow_mut().clear();
+    c.unkept.set(false);
+    c.from_filled.replace(from_now(c));
+    *c.initial.borrow_mut() = fields(c);
+    render_chips(c);
+}
+
+/// Sends the draft in Drafts, with what the window changed saved to it first. The draft as saved comes back even
+/// when the send then fails, since its ID may have changed (iCloud Mail's does).
+fn send_saved(mail: &Mail, id: String, edit: &DraftEdit) -> (Option<crate::api::Draft>, Result<SendResponse, String>) {
+    if edit.is_empty() {
+        return (None, mail.send_draft(&id).map_err(|e| e.to_string()));
+    }
+    match mail.update_draft(&id, edit) {
+        Ok(saved) => {
+            let sent = mail.send_draft(&saved.id).map_err(|e| e.to_string());
+            (Some(saved), sent)
+        }
+        Err(e) => (None, Err(e.to_string())),
+    }
 }
 
 fn body_text(c: &Compose) -> String {
@@ -432,17 +531,8 @@ fn send_message(c: &Rc<Compose>, ui: &Rc<Ui>) {
         c.error.set(|| tr("The message is empty."));
         return;
     }
-    let from = c.from_emails.borrow().get(c.from.selected() as usize).cloned();
-    let req = SendRequest {
-        from,
-        to,
-        cc: util::split_addresses(&c.cc.text()),
-        bcc: Vec::new(),
-        subject: c.subject.text().to_string(),
-        text,
-        reply_to_message_id: c.reply_to_message_id.clone(),
-        attachments: c.attachments.borrow().clone(),
-    };
+    let req = request(c);
+    let draft = c.remote.borrow().clone().map(|id| (id, changes(c)));
     c.error.set_plain("");
     c.save_failed.set(false);
     c.sending.set(true);
@@ -451,15 +541,24 @@ fn send_message(c: &Rc<Compose>, ui: &Rc<Ui>) {
     // The main window is held strongly, not weakly: this must run to its end even if that window has closed and
     // the app has been started again with a new one, or a failure would have nowhere to be said.
     util::write(
-        move || mail.send(&req),
+        move || {
+            Ok::<_, String>(match draft {
+                Some((id, edit)) => send_saved(&mail, id, &edit),
+                None => (None, mail.send(&req).map_err(|e| e.to_string())),
+            })
+        },
         clone!(
             #[strong]
             ui,
             #[strong]
             c,
-            move |result: Result<crate::api::SendResponse, String>| {
+            move |result: Result<(Option<crate::api::Draft>, Result<SendResponse, String>), String>| {
                 c.sending.set(false);
                 relabel(&c);
+                let (saved, result) = result.unwrap_or_else(|e| (None, Err(e)));
+                if let Some(saved) = &saved {
+                    adopt(&c, saved);
+                }
                 match result {
                     Ok(resp) => {
                         forget_draft(&c);
@@ -517,9 +616,76 @@ fn snapshot(c: &Compose) -> Draft {
         subject,
         body,
         reply_to_message_id: c.reply_to_message_id.clone(),
-        from: c.from_emails.borrow().get(c.from.selected() as usize).cloned(),
+        from: from_now(c),
         id: Some(c.draft_id.clone()),
+        remote: c.remote.borrow().clone(),
+        files: Vec::new(),
     }
+}
+
+/// Saves the message to Drafts and closes the window: a new draft where the message would be sent from, or the
+/// change to the draft it was opened from. A failure stays in the window, with the message.
+fn save_to_drafts(c: &Rc<Compose>) {
+    if c.saving.replace(true) {
+        return;
+    }
+    let mail = c.mail.clone();
+    let req = request(c);
+    let draft = c.remote.borrow().clone().map(|id| (id, changes(c)));
+    c.error.set_plain("");
+    c.save_failed.set(false);
+    c.send.set_sensitive(false);
+    relabel(c);
+    util::write(
+        move || match draft {
+            Some((id, edit)) => mail.update_draft(&id, &edit),
+            None => mail.create_draft(&req),
+        },
+        clone!(
+            #[strong]
+            c,
+            move |result: Result<crate::api::Draft, String>| {
+                c.saving.set(false);
+                c.send.set_sensitive(true);
+                relabel(&c);
+                match result {
+                    Ok(_) => {
+                        forget_draft(&c);
+                        c.window.destroy();
+                        if let Some(ui) = c.ui.upgrade() {
+                            ui.shell.toast(&tr("Saved to Drafts"));
+                            ui.drafts_changed();
+                        }
+                    }
+                    Err(e) => {
+                        c.error.set(move || omui::tr!("Couldn't save the draft: {}", e));
+                        c.window.present();
+                    }
+                }
+            }
+        ),
+    );
+}
+
+/// Discards the message: the window and what the disk kept of it go, and so does the draft in Drafts it was opened
+/// from.
+fn discard(c: &Rc<Compose>) {
+    forget_draft(c);
+    c.window.destroy();
+    let Some(id) = c.remote.borrow().clone() else { return };
+    let mail = c.mail.clone();
+    let ui = c.ui.clone();
+    util::write(
+        move || mail.delete_draft(&id),
+        move |result: Result<(), String>| {
+            let Some(ui) = ui.upgrade() else { return };
+            match result {
+                Ok(()) => ui.shell.toast(&tr("Draft deleted")),
+                Err(e) => ui.shell.toast(&omui::tr!("Couldn't delete the draft: {}", e)),
+            }
+            ui.drafts_changed();
+        },
+    );
 }
 
 /// Writes the draft once typing has paused, at most every [`SAVE_AFTER`].
@@ -610,7 +776,7 @@ fn restored_text(count: usize) -> Option<String> {
 }
 
 fn is_dirty(c: &Compose) -> bool {
-    dirty(&fields(c), &c.initial.borrow(), c.attachments.borrow().len())
+    c.unkept.get() || dirty(&fields(c), &c.initial.borrow(), c.attachments.borrow().len())
 }
 
 /// Whether closing would lose something: an edited, non-empty field, or any attached file.
@@ -709,12 +875,28 @@ fn add_files(c: &Rc<Compose>, files: Vec<gio::File>) {
 
 fn render_chips(c: &Rc<Compose>) {
     c.chips.remove_all();
-    for (i, a) in c.attachments.borrow().iter().enumerate() {
-        let (name, size) = chip_text(a);
+    // The draft's own files first, then the ones attached here; `i` counts through both.
+    let kept: Vec<(String, String, String)> = c
+        .kept
+        .borrow()
+        .iter()
+        .map(|a| (a.filename.clone(), crate::format::size(a.size), a.mime_type.clone()))
+        .collect();
+    let added: Vec<(String, String, String)> = c
+        .attachments
+        .borrow()
+        .iter()
+        .map(|a| {
+            let (name, size) = chip_text(a);
+            (name, size, a.mime_type.clone())
+        })
+        .collect();
+    let draft_files = kept.len();
+    for (i, (name, size, mime_type)) in kept.into_iter().chain(added).enumerate() {
         let chip = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         chip.add_css_class("attachment-chip");
         chip.set_halign(gtk::Align::Start);
-        chip.set_tooltip_text(Some(&a.mime_type));
+        chip.set_tooltip_text(Some(&mime_type));
         chip.append(
             &gtk::Label::builder()
                 .label(&name)
@@ -730,8 +912,13 @@ fn render_chips(c: &Rc<Compose>) {
             #[weak]
             c,
             move |_| {
-                if i < c.attachments.borrow().len() {
-                    c.attachments.borrow_mut().remove(i);
+                if i < draft_files {
+                    if i < c.kept.borrow().len() {
+                        c.kept.borrow_mut().remove(i);
+                        c.unkept.set(true);
+                    }
+                } else if i - draft_files < c.attachments.borrow().len() {
+                    c.attachments.borrow_mut().remove(i - draft_files);
                 }
                 render_chips(&c);
             }
@@ -739,7 +926,7 @@ fn render_chips(c: &Rc<Compose>) {
         chip.append(&remove);
         c.chips.append(&chip);
     }
-    c.chips.set_visible(!c.attachments.borrow().is_empty());
+    c.chips.set_visible(c.chips.child_at_index(0).is_some());
 }
 
 /// Debug builds: drops `path` on the open compose window, as dragging it there would.
@@ -802,16 +989,13 @@ fn close(c: &Rc<Compose>) {
         c.window.destroy();
         return;
     }
-    let attachments = !c.attachments.borrow().is_empty();
-    // Only text is kept in a draft, so one that is nothing but attached files has nothing to save.
-    let can_save = c.store.is_some() && dirty(&fields(c), &c.initial.borrow(), 0);
+    let attachments = !c.attachments.borrow().is_empty() || !c.kept.borrow().is_empty();
+    let saved = c.remote.borrow().is_some();
     // `omui::confirm` with the first button named for what it does here, and a third that keeps the draft. Its words
     // are written again after a switch of language while it is open, as `confirm`'s are.
     let dialog = omui::Dialog::new(Some(""), Some(""));
     dialog.add_response("keep", "");
-    if can_save {
-        dialog.add_response("save", "");
-    }
+    dialog.add_response("save", "");
     dialog.add_response("discard", "");
     dialog.bind(move |dialog| {
         dialog.set_heading(&if attachments {
@@ -819,11 +1003,9 @@ fn close(c: &Rc<Compose>) {
         } else {
             tr("Discard this draft?")
         });
-        dialog.set_body(&close_detail(can_save, attachments));
+        dialog.set_body(&close_detail(saved));
         dialog.set_response_label("keep", &tr("Keep editing"));
-        if can_save {
-            dialog.set_response_label("save", &tr("Save draft"));
-        }
+        dialog.set_response_label("save", &tr("Save draft"));
         dialog.set_response_label("discard", &tr("Discard"));
     });
     dialog.set_response_appearance("discard", omui::Appearance::Destructive);
@@ -833,12 +1015,9 @@ fn close(c: &Rc<Compose>) {
     dialog.connect_response(move |_, id| {
         let Some(c) = weak.upgrade() else { return };
         match id {
-            "discard" => {
-                forget_draft(&c);
-                c.window.destroy();
-            }
-            // A draft that could not be written stays open, with the reason in its window.
-            "save" if save_now(&c) => c.window.destroy(),
+            "discard" => discard(&c),
+            // A draft that could not be saved stays open, with the reason in its window.
+            "save" => save_to_drafts(&c),
             // Keep editing, Escape, and any answer not named here: nothing is lost.
             _ => {}
         }
@@ -846,15 +1025,13 @@ fn close(c: &Rc<Compose>) {
     dialog.present(&c.window);
 }
 
-/// What the question about closing a draft says under its heading: where a saved draft goes, and what is not saved.
-fn close_detail(can_save: bool, attachments: bool) -> String {
-    match (can_save, attachments) {
-        (true, false) => tr("A saved draft opens again the next time Cloudmail starts."),
-        (true, true) => tr(
-            "A saved draft opens again the next time Cloudmail starts, without its attached files: attach them again then.",
-        ),
-        (false, true) => tr("Attached files aren't saved with a draft."),
-        (false, false) => tr("Drafts can't be saved here: there is no state directory to keep them in."),
+/// What the question about closing a draft says under its heading: where a saved draft goes, and, for a draft
+/// opened from Drafts, that Discard is the end of it.
+fn close_detail(saved: bool) -> String {
+    if saved {
+        tr("Save draft keeps your changes in Drafts. Discard deletes the draft.")
+    } else {
+        tr("A saved draft waits in Drafts, with its attached files.")
     }
 }
 
@@ -877,11 +1054,9 @@ mod tests {
     }
 
     #[test]
-    fn closing_a_draft_says_what_saving_keeps() {
-        assert!(close_detail(true, false).contains("opens again"));
-        assert!(close_detail(true, true).contains("without its attached files"));
-        assert!(!close_detail(false, true).contains("opens again"));
-        assert!(close_detail(false, false).contains("can't be saved"));
+    fn closing_a_draft_says_what_saving_and_discarding_do() {
+        assert!(close_detail(false).contains("waits in Drafts"));
+        assert!(close_detail(true).contains("Discard deletes the draft"));
     }
 
     #[test]

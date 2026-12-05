@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# A stand-in for the `hey` CLI (basecamp/hey-cli 1.7) for tests and headless smoke runs.
+# A stand-in for the `hey` CLI (basecamp/hey-cli 1.7; drafts as 1.14 has them) for tests and headless smoke runs.
 # It answers with synthetic data shaped like real `hey … --json` output and changes nothing.
 #
 #   FAKE_HEY_LOG=<file>   append each invocation's arguments (tab-separated) to <file>, attached
@@ -117,13 +117,43 @@ case "$1 $2" in
   "account list") ok '[{"id":"all","name":"All Accounts","active":true},{"id":"1","name":"Sam Sample","email":"me@hey.example","purpose":"home","status":"active","active":false}]' "2" ;;
   "search "*)
     ok '[{"id":7001,"topic_id":9001,"subject":"Quarterly numbers","updated_at":"2026-09-30T08:00:00Z","messages":[{"id":8001,"kind":"message","created_at":"2026-09-30T07:00:00Z","creator":'"$carol"',"alternative_sender_name":"Carol Chen","summary":"Here are the numbers."}]},{"topic_id":9010,"subject":"Old numbers","updated_at":"2025-01-02T08:00:00Z","messages":[{"id":8010,"kind":"message","created_at":"2025-01-02T08:00:00Z","creator":'"$carol"',"alternative_sender_name":"Carol Chen","summary":"Last year."}]}]' "2 results" ;;
+  # Drafts: 4101 is a new message's, 4102 a reply's; `compose --draft` and `reply --draft` save 4101.
+  "draft list")
+    ok '[{"id":4101,"subject":"Lunch?","updated_at":"2026-10-01T09:00:00Z","creator":'"$me"',"account_id":1,"summary":"Tuesday at noon?","app_url":"https://app.hey.com/messages/4101","edit_url":"https://app.hey.com/messages/4101/edit","addressed_contacts":['"$carol"','"$joe"']},{"id":4102,"subject":"Re: Quarterly numbers","updated_at":"2026-09-30T09:00:00Z","creator":'"$me"',"account_id":1,"summary":"Looks right to me.","app_url":"https://app.hey.com/messages/4102","addressed_contacts":['"$carol"']}]' "2 drafts" ;;
+  "draft show")
+    case "$3" in
+      4101) ok '{"from":"me@hey.example","id":4101,"subject":"Lunch?","body":"Tuesday at noon?  \nBring the \\*menu\\* &amp; the map.\n\nSam","to":["carol@example.net"],"cc":["joe@x.com"],"updated_at":"2026-10-01T09:00:00Z","app_url":"https://app.hey.com/messages/4101/edit"}' "Draft 4101" ;;
+      4102) ok '{"from":"me@hey.example","id":4102,"subject":"Re: Quarterly numbers","body":"Looks right to me.","to":["carol@example.net"],"is_reply":true,"updated_at":"2026-09-30T09:00:00Z"}' "Draft 4102" ;;
+      4103) ok '{"from":"me@hey.example","id":4103,"subject":"Nobody yet","body":"Half a thought.","updated_at":"2026-09-29T09:00:00Z"}' "Draft 4103" ;;
+      *) fail 2 "draft $3 not found" not_found ;;
+    esac ;;
+  "draft edit")
+    [[ "$3" =~ ^410[123]$ ]] || fail 2 "draft $3 not found" not_found
+    ok "{\"id\":$3,\"app_url\":\"https://app.hey.com/messages/$3/edit\"}" "Draft updated" ;;
+  "draft send")
+    [[ "$3" =~ ^410[12]$ ]] || fail 2 "draft $3 not found" not_found
+    ok "{\"id\":$3,\"topic_id\":9050,\"subject\":\"Lunch?\",\"delayed\":false}" "Draft sent" ;;
+  "draft delete")
+    [[ "$3" =~ ^410[123]$ ]] || fail 2 "draft $3 not found" not_found
+    ok 'null' "1 draft deleted" ;;
   "reply "*)
+    if [[ " $* " == *" --draft "* ]]; then
+      [[ "$2" == 9001 ]] || fail 2 "topic $2 not found" not_found
+      ok '{"id":4102,"app_url":"https://app.hey.com/messages/4102/edit"}' "Draft saved"
+    fi
     if [[ " $* " == *" --dry-run "* ]]; then
       ok "{\"thread_id\":$2,\"entry_id\":8002,\"account_id\":1,\"subject\":\"Re: Quarterly numbers\",\"from\":{\"id\":34,\"email_address\":\"me@hey.example\"},\"to\":[\"carol@example.net\"],\"cc\":[],\"bcc\":[]}" "Reply preview; nothing sent"
     fi
     [[ "$2" == 9001 ]] || fail 2 "topic $2 not found" not_found
     ok 'null' "Reply sent" ;;
-  "compose "*) ok 'null' "Message sent" ;;
+  "compose "*)
+    if [[ " $* " == *" --draft "* ]]; then
+      # Like hey: a draft needs nobody on it yet, but a new message's needs a subject.
+      subject=""; for ((i=1; i<=$#; i++)); do [[ "${!i}" == "--subject" ]] && { j=$((i+1)); subject="${!j}"; }; done
+      [[ -n "$subject" ]] || fail 1 "--subject is required" usage
+      ok '{"id":4101,"app_url":"https://app.hey.com/messages/4101/edit"}' "Draft saved"
+    fi
+    ok 'null' "Message sent" ;;
   "move "*|"seen "*|"unseen "*|"trash "*)
     [[ "$2" =~ ^700[0-9]$ ]] || fail 2 "box item $2 not found" not_found
     ok 'null' "1 thread updated" ;;

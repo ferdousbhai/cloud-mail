@@ -37,8 +37,8 @@
 {"do":"wait","toasts":["Sent"]}
 
 # An edited draft asks before its window closes, by Escape or the title bar's close: Keep editing keeps it, Discard
-# closes it, and Save draft closes it and keeps it for the next start (dev/qa/drafts.jsonl is that start). The button
-# opens a message as c does.
+# closes it, and Save draft closes it and keeps it in Drafts (dev/qa/drafts.jsonl saves one). The button opens a
+# message as c does.
 {"do":"click","role":"button","name":"New message (c)"}
 {"do":"wait","role":"text-box","name":"To","focused":true}
 {"do":"type","text":"ines@example.net"}

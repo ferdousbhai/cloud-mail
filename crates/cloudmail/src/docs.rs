@@ -116,6 +116,55 @@ pub const EXAMPLES: &[(&str, &[&str])] = &[
             "cloudmail reply t_ad7e6e0b172e481aaa3c -m \"Here it is\" --attach report.pdf",
         ],
     ),
+    (
+        "draft",
+        &[
+            "cloudmail draft create --to alice@example.com --subject \"Lunch?\" -m \"Tuesday at noon?\"",
+            "cloudmail draft list",
+            "cloudmail draft send d_5c1f0e9a7b3d4c2e8f60",
+        ],
+    ),
+    (
+        "draft create",
+        &[
+            "cloudmail draft create --to alice@example.com --subject \"Lunch?\" -m \"Tuesday at noon?\"",
+            "cloudmail draft create --reply-to t_ad7e6e0b172e481aaa3c -m \"Thursday works.\"",
+            "cloudmail draft create --from you@gmail.com --to bob@x.com --subject Invoice --message-file body.txt --attach invoice.pdf",
+            "cloudmail draft create --subject \"Board update\" -m \"Numbers to follow.\" --json",
+        ],
+    ),
+    (
+        "draft list",
+        &[
+            "cloudmail draft list",
+            "cloudmail draft list --json",
+            "cloudmail draft list --ids-only",
+        ],
+    ),
+    (
+        "draft show",
+        &[
+            "cloudmail draft show d_5c1f0e9a7b3d4c2e8f60",
+            "cloudmail draft show gmail:draft:r-8412345678901234567 --json",
+        ],
+    ),
+    (
+        "draft edit",
+        &[
+            "cloudmail draft edit d_5c1f0e9a7b3d4c2e8f60 --subject \"Lunch on Thursday?\"",
+            "cloudmail draft edit d_5c1f0e9a7b3d4c2e8f60 --to alice@example.com bob@x.com -m \"Thursday at noon?\"",
+            "cloudmail draft edit d_5c1f0e9a7b3d4c2e8f60 --attach menu.pdf --detach old-menu.pdf",
+            "cloudmail draft edit d_5c1f0e9a7b3d4c2e8f60 --cc \"\"",
+        ],
+    ),
+    ("draft send", &["cloudmail draft send d_5c1f0e9a7b3d4c2e8f60"]),
+    (
+        "draft delete",
+        &[
+            "cloudmail draft delete d_5c1f0e9a7b3d4c2e8f60 --yes",
+            "cloudmail draft list --ids-only | xargs cloudmail draft delete --yes",
+        ],
+    ),
     ("attachment", &["cloudmail attachment list t_ad7e6e0b172e481aaa3c"]),
     (
         "attachment list",
@@ -319,6 +368,7 @@ pub const GROUPS: &[(&str, &[(&str, &str)])] = &[
             ("thread", "Read, archive, mark and delete threads"),
             ("reply", "Reply to a thread"),
             ("compose", "Write and send a new message"),
+            ("draft", "Write a message without sending it"),
             ("screener", "Decide who gets to email you"),
         ],
     ),
@@ -645,7 +695,7 @@ const ENVIRONMENT_TOPIC: &str = r#"Environment variables cloudmail reads:
 | CLOUDMAIL_HEY_COMMAND, CLOUDMAIL_GWS_COMMAND | the `hey` and `gws` commands to run, when not the ones on PATH |
 | CLOUDMAIL_BROWSER | the browser a Gmail sign-in opens in |
 | CLOUDMAIL_APP | the desktop app `cloudmail open` starts |
-| VISUAL, EDITOR | the editor `compose` and `reply` open for a body at a terminal |
+| VISUAL, EDITOR | the editor `compose`, `reply` and `draft create` open for a body at a terminal |
 | NO_COLOR | no bold or dim text |
 | COLUMNS | the width lists are drawn to (60 to 200) |
 "#;
@@ -754,7 +804,28 @@ Send new mail:
     cloudmail compose --to bob@x.com --subject "Hi" -m "Hello" --from support@example.com
     cloudmail compose --to bob@x.com --subject "Invoice" -m "Attached." --attach invoice.pdf --dry-run --json
 
-`--attach FILE` (repeatable, on compose and reply) sends files; the type comes from the extension.
+Write without sending. Asked to write, draft or prepare a message, save a draft; send only when asked to send:
+
+    cloudmail draft create --to bob@x.com --subject "Hi" -m "Hello" --json     # data: the draft, with its id
+    cloudmail draft create --reply-to <thread-id> -m "Thursday works." --json  # a reply: addressed, quoted, threaded
+    cloudmail draft list --json            # data: [{id, account, from, to, cc, bcc, subject, snippet, attachments, updated_at}]
+    cloudmail draft show <draft-id> --json # data: {id, from, to, cc, bcc, subject, text, thread_id, attachments, updated_at}
+    cloudmail draft edit <draft-id> --subject "Hi again" -m "New text"         # only what is named changes
+    cloudmail draft send <draft-id>        # sends it as it stands; only when asked to send
+    cloudmail draft delete <draft-id> --yes
+
+A draft is kept where the message would be sent from: with `--from` a linked account's address (or
+`--reply-to` one of its threads) it is that account's own draft (Gmail's Drafts, HEY's drafts, iCloud Mail's
+Drafts mailbox), which its phone and web apps show too; otherwise it is kept in your worker. Either way the
+desktop app lists it under Drafts, where it opens in the composer to change, send or discard. `draft create`
+takes `compose`'s flags (`--to` and `--subject` may wait), `draft edit` any of them: `--to`, `--cc` and `--bcc`
+replace the list (`""` clears it), `-m` replaces the whole text, `--attach` adds a file and `--detach <name>`
+removes one. A draft's ID is `d_…` in the worker, `gmail:draft:…`, `hey:draft:…` or `icloud:draft:…` in an
+account; iCloud Mail gives a changed draft a new ID (the answer's `data.id`). HEY's CLI does not list a draft's
+files or the thread it answers, and cannot change its files (they are still sent with it). A worker older than
+this cloudmail keeps no drafts: `worker_outdated`, until `cloudmail setup` updates it.
+
+`--attach FILE` (repeatable, on compose, reply and draft create) sends files; the type comes from the extension.
 A missing or unreadable file is a usage error before anything is sent. Your worker sends at most
 about 3.5 MiB of attachments (Cloudflare Email Service takes 5 MiB per message once encoded); HEY
 and Gmail 25 MB; iCloud Mail 14 MiB (20 MB per message once encoded). Over that is a `bad_request` naming the limit. `--dry-run` lists the files as
@@ -793,6 +864,7 @@ to their account:
     icloud:t…                an iCloud Mail thread (opaque; it names the mailbox it was listed in,
                              so list again after moving it)
     icloud:t…/m…             a message (also for `raw`)       icloud:a…   an iCloud Mail attachment
+    gmail:draft:<id>   hey:draft:<number>   icloud:draft:<uid>      an account's own draft (`draft …`)
 
 Folders: `inbox` = your Inbox + HEY's Imbox + Gmail's and iCloud's Inboxes; `archive` = your Archive +
 HEY's Paper Trail + Gmail threads out of the Inbox + iCloud's Archive mailbox (archiving a HEY thread
@@ -837,7 +909,7 @@ and `watch` follows your worker only.
 ## Environment
 
 {ENVIRONMENT}
-Destructive commands (`thread delete`, `mailbox remove`) need `--yes` when not on a terminal.
+Destructive commands (`thread delete`, `draft delete`, `mailbox remove`) need `--yes` when not on a terminal.
 `thread delete` of a linked account's thread moves it to that account's Trash instead (no `--yes`).
 `cloudmail commands --json` lists every command, flag and example; `cloudmail skill install` installs
 a short agent skill for Claude Code, Codex and others.

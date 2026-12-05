@@ -109,6 +109,17 @@ pub trait Provider: Send + Sync {
     fn identities(&self) -> Result<Vec<Address>>;
     /// Sends a new message, or a reply when `reply_to_message_id` is one of this provider's message IDs.
     fn send(&self, req: &SendRequest) -> Result<SendResponse>;
+    /// The drafts this provider keeps, newest first.
+    fn drafts(&self) -> Result<Vec<Draft>>;
+    fn draft(&self, id: &str) -> Result<Draft>;
+    /// Saves a message as a draft where this provider keeps drafts, sending nothing. A reply draft
+    /// has `reply_to_message_id`. Recipients and subject may be empty.
+    fn create_draft(&self, req: &SendRequest) -> Result<Draft>;
+    /// Changes the fields of a draft that `edit` sets. The draft's ID may change (the returned one).
+    fn update_draft(&self, id: &str, edit: &DraftEdit) -> Result<Draft>;
+    /// Sends a draft as it stands; it is then no longer a draft.
+    fn send_draft(&self, id: &str) -> Result<SendResponse>;
+    fn delete_draft(&self, id: &str) -> Result<()>;
     /// The most bytes of attachments one message can carry.
     fn attachment_limit(&self) -> u64;
     fn download_attachment(&self, id: &str) -> Result<Download>;
@@ -233,6 +244,30 @@ impl Provider for Client {
 
     fn send(&self, req: &SendRequest) -> Result<SendResponse> {
         Client::send(self, req)
+    }
+
+    fn drafts(&self) -> Result<Vec<Draft>> {
+        Client::drafts(self)
+    }
+
+    fn draft(&self, id: &str) -> Result<Draft> {
+        Client::draft(self, id)
+    }
+
+    fn create_draft(&self, req: &SendRequest) -> Result<Draft> {
+        Client::create_draft(self, req)
+    }
+
+    fn update_draft(&self, id: &str, edit: &DraftEdit) -> Result<Draft> {
+        Client::update_draft(self, id, edit)
+    }
+
+    fn send_draft(&self, id: &str) -> Result<SendResponse> {
+        Client::send_draft(self, id)
+    }
+
+    fn delete_draft(&self, id: &str) -> Result<()> {
+        Client::delete_draft(self, id)
     }
 
     fn attachment_limit(&self) -> u64 {

@@ -4186,3 +4186,789 @@ fn markdown_is_a_table_for_a_list_and_a_document_for_a_thread() {
     let o = cloudmail(&m, &["thread", "archive", "t_1", "--markdown"], None);
     assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "1 thread archived");
 }
+
+// ---------- drafts ----------
+
+/// The default worker, keeping drafts as a current worker does.
+fn drafts_worker() -> impl Fn(&Req) -> (u16, Vec<u8>, &'static str) + Send + Sync + 'static {
+    let kept: Arc<Mutex<(usize, Vec<Value>)>> = Default::default();
+    move |req: &Req| {
+        let p = req.path.as_str();
+        if p != "/api/drafts" && !p.starts_with("/api/drafts/") {
+            return default_handler(req);
+        }
+        let people = |v: &Value| -> Value {
+            v.as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(|a| match a.split_once(" <") {
+                    Some((name, email)) => json!({ "name": name, "email": email.trim_end_matches('>') }),
+                    None => json!({ "name": "", "email": a }),
+                })
+                .collect()
+        };
+        let files = |v: &Value, n: &mut usize| -> Vec<Value> {
+            v.as_array()
+                .into_iter()
+                .flatten()
+                .map(|a| {
+                    *n += 1;
+                    let content = a["content"].as_str().unwrap_or("");
+                    let size = content.len() / 4 * 3 - content.bytes().rev().take_while(|b| *b == b'=').count();
+                    json!({ "id": format!("da_{n}"), "filename": a["filename"], "mime_type": a["mime_type"], "size": size, "inline": false })
+                })
+                .collect()
+        };
+        let missing = (404, br#"{"error":"draft not found"}"#.to_vec(), "application/json");
+        let mut kept = kept.lock().unwrap();
+        let (n, drafts) = &mut *kept;
+        match (req.method.as_str(), p) {
+            ("GET", "/api/drafts") => ok(json!({ "drafts": drafts })),
+            ("POST", "/api/drafts") => {
+                *n += 1;
+                let b = &req.body;
+                let at = 1_790_000_000_000i64 + *n as i64;
+                let draft = json!({
+                    "id": format!("d_{n}"), "from": b["from"].as_str().unwrap_or(""), "to": people(&b["to"]), "cc": people(&b["cc"]),
+                    "bcc": people(&b["bcc"]), "subject": b["subject"], "text": b["text"], "reply_to_message_id": b["reply_to_message_id"],
+                    "thread_id": if b["reply_to_message_id"].is_string() { json!("t_1") } else { Value::Null },
+                    "attachments": files(&b["attachments"], n), "updated_at": at,
+                });
+                drafts.insert(0, draft.clone());
+                ok(json!({ "ok": true, "draft": draft }))
+            }
+            (method, _) => {
+                let rest = &p["/api/drafts/".len()..];
+                let (id, send) = rest.strip_suffix("/send").map_or((rest, false), |id| (id, true));
+                let Some(at) = drafts.iter().position(|d| d["id"] == id) else {
+                    return missing;
+                };
+                match (method, send) {
+                    ("POST", true) => {
+                        drafts.remove(at);
+                        ok(json!({ "ok": true, "thread_id": "t_sent", "message": null }))
+                    }
+                    ("GET", false) => ok(json!({ "draft": drafts[at] })),
+                    ("DELETE", false) => {
+                        drafts.remove(at);
+                        ok(json!({ "ok": true }))
+                    }
+                    ("PATCH", false) => {
+                        let b = &req.body;
+                        let added = files(&b["attachments"], n);
+                        let d = &mut drafts[at];
+                        for name in ["to", "cc", "bcc"] {
+                            if !b[name].is_null() {
+                                d[name] = people(&b[name]);
+                            }
+                        }
+                        for name in ["from", "subject", "text"] {
+                            if !b[name].is_null() {
+                                d[name] = b[name].clone();
+                            }
+                        }
+                        let mut now: Vec<Value> = d["attachments"].as_array().cloned().unwrap_or_default();
+                        if let Some(keep) = b["keep_attachments"].as_array() {
+                            now.retain(|f| keep.contains(&f["id"]));
+                        }
+                        now.extend(added);
+                        d["attachments"] = json!(now);
+                        ok(json!({ "ok": true, "draft": d }))
+                    }
+                    _ => missing,
+                }
+            }
+        }
+    }
+}
+
+/// What a command said it showed, where `GHOST_SOURCES` named a file.
+fn said(file: &std::path::Path) -> Vec<Value> {
+    std::fs::read_to_string(file)
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_draft_is_written_shown_changed_and_sent_only_when_asked() {
+    let m = mock(drafts_worker());
+    let files = attachment_files("drafts");
+    let (pdf, notes) = (path_arg(&files, "report.pdf"), path_arg(&files, "notes.txt"));
+    let sources = temp_home("drafts-sources").join("sources.jsonl");
+    let _ = std::fs::remove_file(&sources);
+    let env = [("GHOST_SOURCES", sources.to_str())];
+    let run = |args: &[&str]| cloudmail_env(&m, args, None, &env);
+    let last = |method: &str| requests(&m).into_iter().rfind(|r| r.method == method).unwrap();
+
+    // Written with compose's flags, and kept: nothing is sent.
+    let o = run(&[
+        "draft",
+        "create",
+        "--to",
+        "Al <al@b.com>",
+        "--subject",
+        "Plan",
+        "-m",
+        "First go.",
+        "--attach",
+        &pdf,
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let v = json_out(&o);
+    assert_eq!(v["data"]["id"], "d_1");
+    assert_eq!(
+        v["summary"],
+        "Draft saved, not sent: \"Plan\" to Al with 1 attachment (d_1)"
+    );
+    assert!(
+        v["breadcrumbs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["command"] == "cloudmail draft send d_1")
+    );
+    let made = last("POST");
+    assert_eq!(made.path, "/api/drafts");
+    assert_eq!(made.body["to"], json!(["Al <al@b.com>"]));
+    assert_eq!(
+        made.body["attachments"],
+        json!([{ "filename": "report.pdf", "mime_type": "application/pdf", "content": "JVBERgD/EA==" }])
+    );
+    assert!(
+        said(&sources).is_empty(),
+        "writing a draft shows nothing of the owner's"
+    );
+
+    // Listed with its first words, and said as listed.
+    let v = json_out(&run(&["draft", "list"]));
+    assert_eq!(ids(&v), ["d_1"]);
+    assert_eq!(v["summary"], "1 draft");
+    assert_eq!(v["data"][0]["snippet"], "First go.");
+    assert!(v["data"][0].get("text").is_none(), "a listing carries no whole text");
+    assert_eq!(
+        said(&sources),
+        [
+            json!({ "app": "cloudmail", "id": "d_1", "how": "listed", "title": "Plan", "from": "Draft to Al", "at": 1_790_000_000_001i64, "text": "First go." })
+        ]
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run(&["draft", "list", "--ids-only"]).stdout),
+        "d_1\n"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run(&["draft", "list", "--count"]).stdout),
+        "1\n"
+    );
+
+    // Shown whole, with its file, and said as read.
+    let v = json_out(&run(&["draft", "show", "d_1"]));
+    assert_eq!(v["data"]["text"], "First go.");
+    assert_eq!(v["data"]["to"], json!([{ "name": "Al", "email": "al@b.com" }]));
+    assert_eq!(v["data"]["attachments"][0]["filename"], "report.pdf");
+    assert_eq!(v["data"]["attachments"][0]["size"], 7);
+    let lines = said(&sources);
+    assert_eq!(
+        (
+            lines.last().unwrap()["how"].as_str(),
+            lines.last().unwrap()["id"].as_str()
+        ),
+        (Some("read"), Some("d_1"))
+    );
+    let styled = run(&["draft", "show", "d_1", "--styled"]);
+    let text = String::from_utf8_lossy(&styled.stdout);
+    assert!(
+        text.contains("To: Al <al@b.com>") && text.contains("First go.") && text.contains("📎 report.pdf"),
+        "{text}"
+    );
+
+    // A change names what changes, and nothing else is sent to the worker.
+    let o = run(&["draft", "edit", "d_1", "--subject", "Plan B"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(last("PATCH").body, json!({ "subject": "Plan B" }));
+    let v = json_out(&o);
+    assert_eq!(v["data"]["to"][0]["email"], "al@b.com", "the recipients stay");
+    assert_eq!(v["data"]["attachments"][0]["filename"], "report.pdf", "and the file");
+    let o = run(&[
+        "draft",
+        "edit",
+        "d_1",
+        "--to",
+        "",
+        "-m",
+        "Second go.",
+        "--detach",
+        "report.pdf",
+        "--attach",
+        &notes,
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(
+        last("PATCH").body,
+        json!({ "to": [], "text": "Second go.", "keep_attachments": [], "attachments": [{ "filename": "notes.txt", "mime_type": "text/plain", "content": "Zmlyc3Q=" }] })
+    );
+    let patches = requests(&m).iter().filter(|r| r.method == "PATCH").count();
+    assert_fails!(run(&["draft", "edit", "d_1"]), "usage");
+    let o = run(&["draft", "edit", "d_1", "--detach", "nope.pdf"]);
+    assert_fails!(o, "usage");
+    assert!(json_out(&o)["error"]["hint"].as_str().unwrap().contains("notes.txt"));
+    assert_eq!(requests(&m).iter().filter(|r| r.method == "PATCH").count(), patches);
+
+    // Sent only by `draft send`, and not while nobody is named.
+    let o = run(&["draft", "send", "d_1"]);
+    assert_fails!(o, "usage");
+    let v = json_out(&o);
+    assert!(v["error"]["message"].as_str().unwrap().contains("no recipient"), "{v}");
+    assert!(
+        v["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("cloudmail draft edit d_1 --to"),
+        "{v}"
+    );
+    assert!(run(&["draft", "edit", "d_1", "--to", "al@b.com"]).status.success());
+    assert!(
+        !requests(&m)
+            .iter()
+            .any(|r| r.path.ends_with("/send") || r.path == "/api/send")
+    );
+    let o = run(&["draft", "send", "d_1"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let v = json_out(&o);
+    assert_eq!(v["summary"], "Sent draft d_1");
+    assert_eq!(v["data"]["thread_id"], "t_sent");
+    assert_eq!(last("POST").path, "/api/drafts/d_1/send");
+    assert!(!requests(&m).iter().any(|r| r.path == "/api/send"));
+    let o = run(&["draft", "show", "d_1"]);
+    assert_fails!(o, "not_found");
+    assert_eq!(json_out(&o)["error"]["message"], "no draft d_1");
+    assert_fails!(run(&["draft", "send", "d_1"]), "not_found");
+
+    // A reply's draft is addressed, quoted and threaded as `reply` does it.
+    let o = run(&["draft", "create", "--reply-to", "t_1", "-m", "Thursday works."]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let made = last("POST");
+    assert_eq!(made.path, "/api/drafts");
+    assert_eq!(made.body["reply_to_message_id"], "m_1");
+    assert_eq!(made.body["to"], json!(["Joe <joe@x.com>"]));
+    assert_eq!(made.body["subject"], "Re: Order");
+    assert_eq!(made.body["from"], "support@example.org");
+    let text = made.body["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("Thursday works.\n\nOn ") && text.contains("> Where is"),
+        "{text}"
+    );
+    let reply = json_out(&o);
+    assert_eq!(reply["data"]["thread_id"], "t_1");
+    let reply = reply["data"]["id"].as_str().unwrap();
+    assert_fails!(run(&["draft", "create", "--all", "-m", "x"]), "usage");
+    assert_fails!(run(&["draft", "create", "--to", "a@b.com", "-m", " "]), "usage");
+
+    // Deleting asks first, and says which draft isn't there.
+    let o = run(&["draft", "delete", reply]);
+    assert_fails!(o, "usage");
+    assert_eq!(json_out(&o)["error"]["code"], "confirmation_required");
+    let v = json_out(&run(&["draft", "delete", reply, "--yes"]));
+    assert_eq!(v["summary"], "1 draft deleted");
+    assert_fails!(run(&["draft", "delete", reply, "--yes"]), "not_found");
+    assert_eq!(json_out(&run(&["draft", "list"]))["summary"], "0 drafts");
+}
+
+#[test]
+fn an_older_worker_says_it_keeps_no_drafts() {
+    // The worker from before drafts answers every /api/drafts path with a plain 404.
+    let m = mock(default_handler);
+    for args in [
+        &["draft", "list"][..],
+        &["draft", "create", "--to", "a@b.com", "--subject", "Hi", "-m", "Hello"],
+        &["draft", "show", "d_1"],
+        &["draft", "edit", "d_1", "--subject", "Hi"],
+        &["draft", "send", "d_1"],
+        &["draft", "delete", "d_1", "--yes"],
+    ] {
+        let o = cloudmail(&m, args, None);
+        assert_fails!(o, "unavailable", "{args:?}");
+        let v = json_out(&o);
+        assert_eq!(v["error"]["code"], "worker_outdated", "{args:?}: {v}");
+        let message = v["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("older than this cloudmail") && message.contains("`cloudmail setup`"),
+            "{v}"
+        );
+    }
+    assert!(!requests(&m).iter().any(|r| r.path == "/api/send"));
+
+    // A linked account's drafts are still listed, with whose are missing and how to get them.
+    let h = hey_home("drafts-older-worker");
+    let v = json_out(&h.run(&m, &["draft", "list"], &[]));
+    assert_eq!(ids(&v), ["hey:draft:4101", "hey:draft:4102"]);
+    let warning = &v["meta"]["warnings"][0];
+    assert_eq!(warning["code"], "worker_outdated", "{v}");
+}
+
+#[test]
+fn hey_drafts_are_hey_s_own() {
+    let m = mock(drafts_worker());
+    let h = hey_home("drafts");
+    let files = attachment_files("hey-drafts");
+    let _ = std::fs::remove_file(h.home.join("hey.log.attached"));
+
+    // From a HEY address the draft is saved by `hey compose --draft`, with its files; nothing is sent.
+    let o = h.run(
+        &m,
+        &[
+            "draft",
+            "create",
+            "--from",
+            "me@hey.example",
+            "--to",
+            "Carol <carol@example.net>",
+            "--cc",
+            "joe@x.com",
+            "--subject",
+            "Lunch?",
+            "-m",
+            "Tuesday at noon?",
+            "--attach",
+            &path_arg(&files, "notes.txt"),
+        ],
+        &[],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let calls = h.calls();
+    let saved = calls.iter().find(|c| c.starts_with("compose ")).unwrap();
+    assert!(
+        saved.starts_with("compose --to carol@example.net --subject Lunch? --cc joe@x.com --from me@hey.example --draft --message-html <div>Tuesday at noon?</div> --attach "),
+        "{saved}"
+    );
+    let attached = std::fs::read_to_string(h.home.join("hey.log.attached")).unwrap();
+    assert!(attached.starts_with("notes.txt\t700\t600\tZmlyc3Q="), "{attached}");
+    assert!(
+        !requests(&m).iter().any(|r| r.method == "POST"),
+        "the worker keeps none of it"
+    );
+    // The answer is the draft as HEY has it: its Markdown read back as the plain text it is.
+    let v = json_out(&o);
+    assert_eq!(v["data"]["id"], "hey:draft:4101");
+    assert_eq!(v["data"]["account"], "hey");
+    assert_eq!(
+        v["data"]["text"],
+        "Tuesday at noon?\nBring the *menu* & the map.\n\nSam"
+    );
+    assert_eq!(v["data"]["to"], json!([{ "name": null, "email": "carol@example.net" }]));
+    // HEY's CLI reads no files back: the answer to the save names them from what was saved.
+    assert_eq!(v["data"]["attachments"][0]["filename"], "notes.txt", "{v}");
+    assert_eq!(v["data"]["cc"][0]["email"], "joe@x.com");
+
+    // A draft needs nobody and no subject yet; `hey compose` wants a subject all the same.
+    let o = h.run(
+        &m,
+        &["draft", "create", "--from", "me@hey.example", "-m", "Half a thought."],
+        &[],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(
+        h.calls().iter().any(|c| c
+            == "compose --subject (no subject) --from me@hey.example --draft --message-html <div>Half a thought.</div>"),
+        "{:?}",
+        h.calls()
+    );
+
+    // A reply to a HEY thread is drafted by `hey reply --draft`.
+    let o = h.run(
+        &m,
+        &[
+            "draft",
+            "create",
+            "--reply-to",
+            "hey:9001:7001",
+            "--no-quote",
+            "-m",
+            "Looks right to me.",
+        ],
+        &[],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(
+        h.calls().iter().any(|c| c
+            == "reply 9001 --replace-recipients --to carol@example.net --draft --message-html <div>Looks right to me.</div>"),
+        "{:?}",
+        h.calls()
+    );
+    assert_eq!(json_out(&o)["data"]["id"], "hey:draft:4102");
+
+    // Listed beside the worker's own, newest first.
+    assert!(
+        h.run(
+            &m,
+            &["draft", "create", "--to", "a@b.com", "--subject", "Mine", "-m", "x"],
+            &[]
+        )
+        .status
+        .success()
+    );
+    let v = json_out(&h.run(&m, &["draft", "list"], &[]));
+    assert_eq!(ids(&v), ["hey:draft:4101", "hey:draft:4102", "d_1"]);
+    assert_eq!(v["data"][0]["to"][0]["email"], "carol@example.net");
+    assert_eq!(v["data"][0]["snippet"], "Tuesday at noon?");
+
+    // A change is `hey draft edit` with only what was named; its files can't be changed there.
+    let o = h.run(
+        &m,
+        &[
+            "draft",
+            "edit",
+            "hey:draft:4101",
+            "--subject",
+            "Lunch on Thursday?",
+            "--cc",
+            "",
+            "-m",
+            "Thursday?\nAt noon.",
+        ],
+        &[],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(
+        h.calls().iter().any(|c| c
+            == "draft edit 4101 --subject Lunch on Thursday? --cc  --message-html <div>Thursday?<br>At noon.</div>"),
+        "{:?}",
+        h.calls()
+    );
+    let o = h.run(
+        &m,
+        &[
+            "draft",
+            "edit",
+            "hey:draft:4101",
+            "--attach",
+            &path_arg(&files, "notes.txt"),
+        ],
+        &[],
+    );
+    assert_fails!(o, "usage");
+    assert!(
+        json_out(&o)["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("cannot change a draft's files")
+    );
+
+    // Sent by `hey draft send`, and only then; one without a recipient is refused before HEY is asked.
+    assert!(!h.calls().iter().any(|c| c.starts_with("draft send")));
+    let o = h.run(&m, &["draft", "send", "hey:draft:4103"], &[]);
+    assert_fails!(o, "usage");
+    assert!(!h.calls().iter().any(|c| c.starts_with("draft send")));
+    let v = json_out(&h.run(&m, &["draft", "send", "hey:draft:4101"], &[]));
+    assert_eq!(v["data"]["thread_id"], "hey:9050");
+    assert!(h.calls().iter().any(|c| c == "draft send 4101"));
+    assert_fails!(h.run(&m, &["draft", "show", "hey:draft:4999"], &[]), "not_found");
+    assert!(
+        h.run(&m, &["draft", "delete", "hey:draft:4102", "--yes"], &[])
+            .status
+            .success()
+    );
+    assert!(h.calls().iter().any(|c| c == "draft delete 4102"));
+}
+
+#[test]
+fn gmail_drafts_are_gmail_s_own() {
+    let m = mock(drafts_worker());
+    let h = gmail_home("drafts", GMAIL, true);
+    let _ = std::fs::remove_file(h.gws_dir().join("fake-drafts.json"));
+    let files = attachment_files("gmail-drafts");
+
+    // From a Gmail address the draft goes into Gmail's Drafts, whole, as an upload.
+    let o = h.run(
+        &m,
+        &[
+            "draft",
+            "create",
+            "--from",
+            "me@gmail.example",
+            "--to",
+            "Lee <lee@example.org>",
+            "--subject",
+            "Report",
+            "-m",
+            "First go.",
+            "--attach",
+            &path_arg(&files, "report.pdf"),
+        ],
+        &[],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let v = json_out(&o);
+    assert_eq!(v["data"]["id"], "gmail:draft:r-1");
+    assert_eq!(v["data"]["account"], "gmail");
+    let call = h
+        .calls()
+        .into_iter()
+        .find(|c| c.starts_with("gmail users drafts create"))
+        .unwrap();
+    assert!(
+        call.contains("--upload .outgoing-") && call.ends_with("--upload-content-type message/rfc822"),
+        "{call}"
+    );
+    assert!(
+        !h.calls().iter().any(|c| c.contains("messages send")),
+        "nothing is sent"
+    );
+    assert!(
+        !requests(&m).iter().any(|r| r.method == "POST"),
+        "the worker keeps none of it"
+    );
+    assert!(h.sent().is_empty());
+
+    // Shown as Gmail has it: recipients, text and the file, which can be saved.
+    let v = json_out(&h.run(&m, &["draft", "show", "gmail:draft:r-1"], &[]));
+    let d = &v["data"];
+    assert_eq!(d["subject"], "Report");
+    assert_eq!(d["text"].as_str().unwrap().trim_end(), "First go.");
+    assert_eq!(d["to"], json!([{ "name": "Lee", "email": "lee@example.org" }]));
+    assert_eq!(d["thread_id"], Value::Null, "a new message answers no thread");
+    let file = &d["attachments"][0];
+    assert_eq!(
+        (
+            file["filename"].as_str(),
+            file["mime_type"].as_str(),
+            file["size"].as_i64()
+        ),
+        (Some("report.pdf"), Some("application/pdf"), Some(7))
+    );
+    let out = h.home.join("saved.pdf");
+    let o = h.run(
+        &m,
+        &[
+            "attachment",
+            "save",
+            file["id"].as_str().unwrap(),
+            "-o",
+            out.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(std::fs::read(&out).unwrap(), [0x25, 0x50, 0x44, 0x46, 0x00, 0xff, 0x10]);
+
+    // A change keeps what it does not name, the file included: Gmail takes the draft whole again.
+    let o = h.run(
+        &m,
+        &[
+            "draft",
+            "edit",
+            "gmail:draft:r-1",
+            "--subject",
+            "Report, final",
+            "--attach",
+            &path_arg(&files, "notes.txt"),
+        ],
+        &[],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(h.calls().iter().any(|c| c.starts_with("gmail users drafts update")));
+    let v = json_out(&h.run(&m, &["draft", "show", "gmail:draft:r-1"], &[]));
+    let d = &v["data"];
+    assert_eq!(d["subject"], "Report, final");
+    assert_eq!(d["text"].as_str().unwrap().trim_end(), "First go.");
+    assert_eq!(d["to"][0]["email"], "lee@example.org");
+    let names: Vec<&str> = d["attachments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["filename"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["report.pdf", "notes.txt"]);
+    let o = h.run(&m, &["draft", "edit", "gmail:draft:r-1", "--detach", "report.pdf"], &[]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(json_out(&o)["data"]["attachments"].as_array().unwrap().len(), 1);
+
+    // A reply's draft joins the thread it answers and carries its headers.
+    let o = h.run(
+        &m,
+        &["draft", "create", "--reply-to", "gmail:t-a1", "-m", "Thursday works."],
+        &[],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let v = json_out(&o);
+    assert_eq!(v["data"]["id"], "gmail:draft:r-4");
+    assert_eq!(v["data"]["thread_id"], "gmail:t-a1");
+    let call = h
+        .calls()
+        .into_iter()
+        .rfind(|c| c.starts_with("gmail users drafts create"))
+        .unwrap();
+    assert!(call.contains(r#"--json {"message":{"threadId":"t-a1"}}"#), "{call}");
+    // Its threading outlives a change.
+    let o = h.run(&m, &["draft", "edit", "gmail:draft:r-4", "-m", "Friday, then."], &[]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(json_out(&o)["data"]["thread_id"], "gmail:t-a1");
+
+    // Listed newest first beside the worker's; Gmail's own drafts never show as mail in a thread.
+    let v = json_out(&h.run(&m, &["draft", "list"], &[]));
+    assert_eq!(ids(&v), ["gmail:draft:r-4", "gmail:draft:r-1"]);
+
+    // Sent by `drafts send`, as it then stands, files and all; then it is a draft no more.
+    assert!(h.sent().is_empty());
+    let v = json_out(&h.run(&m, &["draft", "send", "gmail:draft:r-1"], &[]));
+    assert_eq!(v["summary"], "Sent draft gmail:draft:r-1");
+    let call = h
+        .calls()
+        .into_iter()
+        .find(|c| c.starts_with("gmail users drafts send"))
+        .unwrap();
+    assert!(call.contains(r#"--json {"id":"r-1"}"#), "{call}");
+    let sent = h.sent();
+    assert!(
+        sent.contains("Subject: Report, final") && sent.contains("To: Lee <lee@example.org>"),
+        "{sent}"
+    );
+    assert!(
+        sent.contains("filename=\"notes.txt\"") && !sent.contains("report.pdf"),
+        "{sent}"
+    );
+    assert_fails!(h.run(&m, &["draft", "show", "gmail:draft:r-1"], &[]), "not_found");
+    assert_fails!(h.run(&m, &["draft", "send", "gmail:draft:r-1"], &[]), "not_found");
+    assert!(
+        h.run(&m, &["draft", "delete", "gmail:draft:r-4", "--yes"], &[])
+            .status
+            .success()
+    );
+    assert_eq!(json_out(&h.run(&m, &["draft", "list"], &[]))["summary"], "0 drafts");
+    assert!(!h.calls().iter().any(|c| c.contains("messages send")));
+}
+
+#[test]
+fn icloud_drafts_are_in_its_drafts_mailbox() {
+    let decisions = Arc::new(Mutex::new(HashMap::new()));
+    let m = mock(screening(decisions.clone()));
+    let h = icloud_home("drafts", true, true);
+    let files = attachment_files("icloud-drafts");
+
+    // Saved as the web app saves one (`message/savedraft`), and not sent.
+    let v = h.json(
+        &m,
+        &[
+            "draft",
+            "create",
+            "--from",
+            "ann@icloud.com",
+            "--to",
+            "Bob Lee <bob@example.com>",
+            "--subject",
+            "Menu",
+            "-m",
+            "First go.",
+            "--attach",
+            &path_arg(&files, "report.pdf"),
+        ],
+    );
+    let id = v["data"]["id"].as_str().unwrap().to_string();
+    assert_eq!(id, "icloud:draft:77");
+    assert_eq!(v["data"]["account"], "icloud");
+    assert_eq!(h.mail.log("/message/savedraft").len(), 1);
+    assert!(h.mail.log("/draft/send").is_empty(), "nothing is sent");
+    assert_eq!(h.mail.folder_of("77"), "Drafts");
+
+    // Listed from the Drafts mailbox and read whole, with its file.
+    let v = h.json(&m, &["draft", "list"]);
+    assert_eq!(ids(&v), ["icloud:draft:77"]);
+    assert_eq!(v["data"][0]["to"][0]["email"], "bob@example.com");
+    assert_eq!(v["data"][0]["snippet"], "First go.");
+    let v = h.json(&m, &["draft", "show", &id]);
+    let d = &v["data"];
+    assert_eq!(d["text"], "First go.");
+    assert_eq!(d["subject"], "Menu");
+    assert_eq!(d["thread_id"], Value::Null);
+    let file = &d["attachments"][0];
+    assert_eq!(
+        (file["filename"].as_str(), file["size"].as_i64()),
+        (Some("report.pdf"), Some(7))
+    );
+    let out = h.home.join("saved.pdf");
+    let _ = std::fs::remove_file(&out);
+    h.json(
+        &m,
+        &[
+            "attachment",
+            "save",
+            file["id"].as_str().unwrap(),
+            "-o",
+            out.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(std::fs::read(&out).unwrap(), [0x25, 0x50, 0x44, 0x46, 0x00, 0xff, 0x10]);
+
+    // A change saves the draft again in the old one's place: a new ID, the unnamed fields and the file kept.
+    let v = h.json(&m, &["draft", "edit", &id, "--subject", "Menu, final"]);
+    assert_eq!(v["data"]["id"], "icloud:draft:78");
+    assert!(
+        v["summary"].as_str().unwrap().contains("its ID was icloud:draft:77"),
+        "{v}"
+    );
+    let saved = h.mail.log("/message/savedraft").pop().unwrap();
+    assert_eq!(saved.body["draftGuid"], "Drafts/77");
+    assert_eq!(saved.body["subject"], "Menu, final");
+    assert_eq!(saved.body["textBody"], "First go.");
+    assert_eq!(saved.body["to"], json!(["Bob Lee <bob@example.com>"]));
+    assert_eq!(saved.body["attachments"][0]["name"], "report.pdf");
+    assert_eq!(h.mail.folder_of("77"), "", "the old draft is gone");
+    assert_fails!(h.run(&m, &["draft", "show", &id]), "not_found");
+    let v = h.json(&m, &["draft", "show", "icloud:draft:78"]);
+    assert_eq!(v["data"]["attachments"][0]["filename"], "report.pdf");
+
+    // A reply's draft lies in the conversation it answers, and is not read as mail of that thread.
+    let lunch = id_of(&h.json(&m, &["inbox"]), "Lunch?");
+    let v = h.json(&m, &["draft", "create", "--reply-to", &lunch, "-m", "See you there."]);
+    assert_eq!(v["data"]["id"], "icloud:draft:79");
+    let saved = h.mail.log("/message/savedraft").pop().unwrap();
+    assert_eq!(saved.body["headerInReplyTo"], "<12.t-lunch@example.com>");
+    assert_eq!(saved.body["subject"], "Re: Lunch?");
+    let v = h.json(&m, &["draft", "show", "icloud:draft:79"]);
+    assert!(v["data"]["thread_id"].as_str().unwrap().starts_with("icloud:t"), "{v}");
+    assert!(v["data"]["text"].as_str().unwrap().starts_with("See you there.\n\nOn "));
+    let read = h.json(&m, &["thread", "read", &lunch]);
+    assert_eq!(
+        read["data"]["messages"].as_array().unwrap().len(),
+        3,
+        "the draft is no message of it"
+    );
+    // Its reply headers outlive a change.
+    let v = h.json(&m, &["draft", "edit", "icloud:draft:79", "-m", "See you at noon."]);
+    assert_eq!(v["data"]["id"], "icloud:draft:80");
+    let saved = h.mail.log("/message/savedraft").pop().unwrap();
+    assert_eq!(saved.body["headerInReplyTo"], "<12.t-lunch@example.com>");
+    assert!(
+        saved.body["headerReferences"]
+            .as_str()
+            .unwrap()
+            .ends_with("<12.t-lunch@example.com>")
+    );
+
+    // Sent by `draft/send`, only when asked; then the draft is gone from Drafts.
+    assert!(h.mail.log("/draft/send").is_empty());
+    let v = h.json(&m, &["draft", "send", "icloud:draft:78"]);
+    assert_eq!(v["summary"], "Sent draft icloud:draft:78");
+    let sends = h.mail.log("/draft/send");
+    assert_eq!(sends.len(), 1);
+    assert_eq!(sends[0].body["messageGuid"], "Drafts/78");
+    assert_eq!(h.mail.state.lock().unwrap().sent[0]["subject"], "Menu, final");
+    assert_eq!(
+        decisions.lock().unwrap().get("bob@example.com").map(String::as_str),
+        Some("approved"),
+        "whom it went to is screened in"
+    );
+
+    // Deleted to iCloud Mail's Trash.
+    h.json(&m, &["draft", "delete", "icloud:draft:80", "--yes"]);
+    assert_eq!(h.mail.folder_of("80"), "Deleted Messages");
+    assert_eq!(
+        h.mail.folder_of("12"),
+        "INBOX",
+        "the mail it answered stays where it was"
+    );
+    assert_eq!(h.json(&m, &["draft", "list"])["summary"], "0 drafts");
+    assert_eq!(h.mail.log("/draft/send").len(), 1);
+}

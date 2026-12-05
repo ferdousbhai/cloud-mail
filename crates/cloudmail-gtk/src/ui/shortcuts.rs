@@ -25,8 +25,8 @@ pub fn sections() -> Vec<(String, Vec<(&'static str, String)>)> {
         (
             tr("Boxes and search"),
             vec![
-                ("1 2 3 4", tr("Screener · Inbox · Archive · Sent")),
-                ("5 6 7 8", tr("HEY: The Feed · Paper Trail · Set Aside · Reply Later")),
+                ("1 2 3 4 5", tr("Screener · Inbox · Archive · Sent · Drafts")),
+                ("6 7 8 9", tr("HEY: The Feed · Paper Trail · Set Aside · Reply Later")),
                 ("/", tr("Search")),
                 ("Esc", tr("Clear search")),
             ],
@@ -34,6 +34,7 @@ pub fn sections() -> Vec<(String, Vec<(&'static str, String)>)> {
         (
             tr("Writing"),
             vec![
+                ("Enter", tr("Drafts: open the draft, to change, send or discard it")),
                 ("Ctrl+Enter", tr("Send (in compose)")),
                 (
                     "Esc",

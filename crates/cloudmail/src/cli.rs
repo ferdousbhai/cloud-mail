@@ -74,6 +74,9 @@ pub enum Command {
     Compose(ComposeArgs),
     /// Reply to the latest incoming message in a thread
     Reply(ReplyArgs),
+    /// Write a message without sending it: a draft you read, change and send, here or in the app
+    #[command(subcommand)]
+    Draft(DraftCommand),
 
     /// List or save attachments
     #[command(subcommand)]
@@ -452,6 +455,94 @@ pub struct ReplyArgs {
     /// Show the request that would be sent, without sending
     #[arg(long)]
     pub dry_run: bool,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DraftCommand {
+    /// Save a new message, or a reply (--reply-to), as a draft; nothing is sent
+    Create(DraftCreateArgs),
+    /// List drafts, newest first: your linked accounts' own and your worker's
+    List,
+    /// Show a draft whole: who it is to, its text and its files
+    Show {
+        /// Draft ID (d_…, or gmail:draft:… / hey:draft:… / icloud:draft:… for a linked account's)
+        id: String,
+    },
+    /// Change a draft: only what you name changes
+    Edit(DraftEditArgs),
+    /// Send a draft as it stands; it is then no longer a draft
+    Send {
+        /// Draft ID (see `cloudmail draft list`)
+        id: String,
+    },
+    /// Delete drafts
+    Delete {
+        #[arg(required = true, num_args = 1..)]
+        ids: Vec<String>,
+        /// Confirm without prompting (required when not on a terminal)
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+}
+
+#[derive(Args, Debug)]
+pub struct DraftCreateArgs {
+    /// Recipient(s); repeat or comma-separate. A draft needs none until it is sent
+    #[arg(long, num_args = 1..)]
+    pub to: Vec<String>,
+    #[arg(long, num_args = 1..)]
+    pub cc: Vec<String>,
+    #[arg(long, num_args = 1..)]
+    pub bcc: Vec<String>,
+    /// One of your mailboxes, or a linked account's address: the draft is then kept in that account's
+    /// own drafts (Gmail, iCloud Mail, HEY), where its other apps show it too
+    #[arg(long)]
+    pub from: Option<String>,
+    #[arg(long, short = 's')]
+    pub subject: Option<String>,
+    #[command(flatten)]
+    pub body: BodyArgs,
+    /// Attach a file; repeat for more (the type is guessed from the extension)
+    #[arg(long, value_name = "FILE")]
+    pub attach: Vec<PathBuf>,
+    /// Draft a reply to this thread's latest incoming message: addressed, quoted and threaded as `reply` does
+    #[arg(long, value_name = "THREAD_ID")]
+    pub reply_to: Option<String>,
+    /// With --reply-to: reply to everyone on the latest message
+    #[arg(long, short = 'a', requires = "reply_to")]
+    pub all: bool,
+    /// With --reply-to: don't quote the original message
+    #[arg(long, requires = "reply_to")]
+    pub no_quote: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct DraftEditArgs {
+    /// Draft ID (see `cloudmail draft list`)
+    pub id: String,
+    /// Replace the recipients; --to "" clears them
+    #[arg(long, num_args = 1..)]
+    pub to: Option<Vec<String>>,
+    /// Replace the Cc recipients; --cc "" clears them
+    #[arg(long, num_args = 1..)]
+    pub cc: Option<Vec<String>>,
+    /// Replace the Bcc recipients; --bcc "" clears them
+    #[arg(long, num_args = 1..)]
+    pub bcc: Option<Vec<String>>,
+    /// Send it from another of the same account's addresses
+    #[arg(long)]
+    pub from: Option<String>,
+    #[arg(long, short = 's')]
+    pub subject: Option<String>,
+    /// Replace the text (the whole of it, a reply's quote included)
+    #[command(flatten)]
+    pub body: BodyArgs,
+    /// Add a file; repeat for more
+    #[arg(long, value_name = "FILE")]
+    pub attach: Vec<PathBuf>,
+    /// Remove a file by its name; repeat for more
+    #[arg(long, value_name = "NAME")]
+    pub detach: Vec<String>,
 }
 
 #[derive(Subcommand, Debug)]

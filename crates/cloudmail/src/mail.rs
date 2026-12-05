@@ -17,7 +17,11 @@ use crate::output::{self, CliError, CliResult, Kind, Response, crumb, exit};
 use crate::render;
 
 /// Names the missing object in a not-found error.
-fn missing<'a>(what: &'a str, id: &'a str, list_hint: &'a str) -> impl FnOnce(cloudmail_api::Error) -> CliError + 'a {
+pub(crate) fn missing<'a>(
+    what: &'a str,
+    id: &'a str,
+    list_hint: &'a str,
+) -> impl FnOnce(cloudmail_api::Error) -> CliError + 'a {
     move |e| {
         if e.kind == ErrorKind::NotFound {
             CliError::not_found(format!("no {what} {id}")).hint(list_hint)
@@ -570,7 +574,7 @@ fn edit(template: &str) -> CliResult<String> {
 }
 
 /// Body from -m, --message-file, piped stdin, or $EDITOR on a terminal (in that order).
-fn body(b: &BodyArgs, template: &str) -> CliResult<(String, bool)> {
+pub(crate) fn body(b: &BodyArgs, template: &str) -> CliResult<(String, bool)> {
     let text = match (&b.message, &b.message_file) {
         (Some(m), _) if m == "-" => read_stdin()?,
         (Some(m), _) => return Ok((m.clone(), false)),
@@ -588,12 +592,12 @@ fn body(b: &BodyArgs, template: &str) -> CliResult<(String, bool)> {
     Ok((text, false))
 }
 
-fn addresses(list: &[String]) -> Vec<String> {
+pub(crate) fn addresses(list: &[String]) -> Vec<String> {
     list.iter().flat_map(|s| split_addresses(s)).collect()
 }
 
 /// The files to send, read before anything else so a wrong path fails early.
-fn attachments(paths: &[PathBuf]) -> CliResult<Vec<OutgoingAttachment>> {
+pub(crate) fn attachments(paths: &[PathBuf]) -> CliResult<Vec<OutgoingAttachment>> {
     Ok(paths
         .iter()
         .map(|p| OutgoingAttachment::from_path(p))
@@ -601,7 +605,7 @@ fn attachments(paths: &[PathBuf]) -> CliResult<Vec<OutgoingAttachment>> {
 }
 
 /// " with 2 attachments", or nothing.
-fn with_attachments(req: &SendRequest) -> String {
+pub(crate) fn with_attachments(req: &SendRequest) -> String {
     if req.attachments.is_empty() {
         String::new()
     } else {
@@ -767,15 +771,33 @@ pub fn build_reply(
 
 pub fn reply(ctx: &Ctx, a: &ReplyArgs) -> CliResult {
     let files = attachments(&a.attach)?;
-    let mail = ctx.mail()?;
-    let on = mail.provider(&a.thread_id)?;
-    let detail = on.thread(&a.thread_id, false).map_err(missing(
-        "thread",
-        &a.thread_id,
-        "list threads with `cloudmail inbox`",
-    ))?;
+    let wanted = ReplyTo {
+        thread_id: &a.thread_id,
+        all: a.all,
+        from: a.from.as_deref(),
+        no_quote: a.no_quote,
+    };
+    let mut req = reply_request(ctx.mail()?, &wanted, &a.body, "the reply is empty; nothing sent")?;
+    req.attachments = files;
+    send_or_preview(ctx, req, a.dry_run)
+}
+
+/// What a reply answers and how: `reply`'s arguments, and `draft create --reply-to`'s.
+pub(crate) struct ReplyTo<'a> {
+    pub thread_id: &'a str,
+    pub all: bool,
+    pub from: Option<&'a str>,
+    pub no_quote: bool,
+}
+
+/// A reply to a thread's latest incoming message, with its text: addressed, quoted and threaded.
+pub(crate) fn reply_request(mail: &Mail, a: &ReplyTo, text: &BodyArgs, empty: &str) -> CliResult<SendRequest> {
+    let on = mail.provider(a.thread_id)?;
+    let detail =
+        on.thread(a.thread_id, false)
+            .map_err(missing("thread", a.thread_id, "list threads with `cloudmail inbox`"))?;
     // A linked account's thread is answered from that account's addresses.
-    let (identities, default) = match mail.account_for(&a.thread_id) {
+    let (identities, default) = match mail.account_for(a.thread_id) {
         Some(p) => {
             let ids = p.identities()?;
             let first = ids.first().cloned();
@@ -787,29 +809,28 @@ pub fn reply(ctx: &Ctx, a: &ReplyArgs) -> CliResult {
         }
     };
     let own: Vec<String> = identities.iter().map(|i| i.email.to_ascii_lowercase()).collect();
-    if let Some(f) = &a.from
+    if let Some(f) = a.from
         && !own.contains(&bare_email(f))
     {
         return Err(CliError::usage(format!("{f} is not one of your mailboxes")).hint("see `cloudmail mailbox list`"));
     }
     let default_from = default.as_ref().map(|d| d.email.as_str());
-    let (mut req, quoted) = build_reply(&detail, &own, default_from, a.all, a.from.as_deref())?;
+    let (mut req, quoted) = build_reply(&detail, &own, default_from, a.all, a.from)?;
     let template = if a.no_quote {
         String::new()
     } else {
         format!("\n{quoted}")
     };
-    let (text, edited) = body(&a.body, &template)?;
+    let (text, edited) = body(text, &template)?;
     if text.trim().is_empty() || (edited && text.trim() == template.trim()) {
-        return Err(CliError::usage("the reply is empty; nothing sent"));
+        return Err(CliError::usage(empty));
     }
     req.text = if edited || a.no_quote {
         text
     } else {
         format!("{}{quoted}", text.trim_end())
     };
-    req.attachments = files;
-    send_or_preview(ctx, req, a.dry_run)
+    Ok(req)
 }
 
 // ---------- files ----------

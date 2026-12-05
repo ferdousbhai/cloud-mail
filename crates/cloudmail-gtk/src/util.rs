@@ -44,6 +44,28 @@ pub struct Draft {
     pub from: Option<String>,
     /// What `drafts::Store` keeps it under, for a draft opened from there; a new message has none yet.
     pub id: Option<String>,
+    /// The draft it is in Drafts (the worker's, or a linked account's own), which Send and Discard then act on;
+    /// none for a message that was never saved there.
+    pub remote: Option<String>,
+    /// That draft's files, which stay on it unless they are removed.
+    pub files: Vec<cloudmail_api::Attachment>,
+}
+
+impl Draft {
+    /// A draft from Drafts, to open in a compose window.
+    pub fn from_saved(d: &cloudmail_api::Draft) -> Self {
+        Self {
+            to: format_addresses(&d.to),
+            cc: format_addresses(&d.cc),
+            subject: d.subject.clone(),
+            body: d.text.clone(),
+            reply_to_message_id: d.reply_to_message_id.clone(),
+            from: Some(cloudmail_api::text::bare_email(&d.from)).filter(|f| !f.is_empty()),
+            id: None,
+            remote: Some(d.id.clone()),
+            files: d.attachments.clone(),
+        }
+    }
 }
 
 /// The link that asks for the Screener: `cloudmail open cloudmail:screener`, which the bar widget's "Open Screener"
@@ -138,6 +160,37 @@ mod tests {
         ] {
             assert!(!is_screener_link(other), "{other:?}");
         }
+    }
+
+    #[test]
+    fn a_draft_from_drafts_opens_with_its_fields_and_files() {
+        let who = |name: Option<&str>, email: &str| cloudmail_api::Address {
+            name: name.map(str::to_string),
+            email: email.into(),
+        };
+        let saved = cloudmail_api::Draft {
+            id: "gmail:draft:r-1".into(),
+            from: "Robin Vale <billing@example.org>".into(),
+            to: vec![who(Some("Mika"), "mika@example.com"), who(None, "sam@example.com")],
+            cc: vec![who(None, "ines@example.net")],
+            subject: "Lake photos".into(),
+            text: "All forty.".into(),
+            attachments: vec![cloudmail_api::Attachment {
+                id: "gmail:m1:1".into(),
+                filename: "lake.jpg".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let d = Draft::from_saved(&saved);
+        assert_eq!(d.to, "Mika <mika@example.com>, sam@example.com");
+        assert_eq!(d.cc, "ines@example.net");
+        assert_eq!((d.subject.as_str(), d.body.as_str()), ("Lake photos", "All forty."));
+        assert_eq!(d.from.as_deref(), Some("billing@example.org"));
+        assert_eq!(d.remote.as_deref(), Some("gmail:draft:r-1"));
+        assert_eq!((d.id, d.files.len()), (None, 1));
+        let plain = Draft::from_saved(&cloudmail_api::Draft::default());
+        assert_eq!(plain.from, None, "the account's usual address");
     }
 
     #[test]

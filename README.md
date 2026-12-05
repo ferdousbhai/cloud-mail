@@ -242,6 +242,8 @@ cloudmail inbox --unread
 cloudmail thread read <id>
 cloudmail reply <id> -m "Sounds good."
 cloudmail compose --to a@example.com --subject Invoice -m "Attached." --attach invoice.pdf
+cloudmail draft create --to a@example.com --subject Invoice -m "Attached." --attach invoice.pdf   # saved, not sent
+cloudmail draft list          # also: draft show|edit|send|delete <id>
 cloudmail search invoice --from jane@example.com --date last_30_days --attachment pdfs
 cloudmail watch --folder all  # stream new mail (JSON lines when piped)
 ```
@@ -251,6 +253,16 @@ cloudmail watch --folder all  # stream new mail (JSON lines when piped)
 and `--attachment` (`any`, `images`, `pdfs`, `calendar_invites`, `documents`, `spreadsheets`, `presentations`,
 `media`, `zip_files`). The refinements need a worker updated since they were added (run `cloudmail setup` again):
 an older one is left out of a refined search, and the summary says so.
+
+**Drafts.** `cloudmail draft create` takes `compose`'s flags (or `--reply-to <thread id>` for a reply, addressed,
+quoted and threaded as `reply` does) and saves the message instead of sending it; `draft show`, `draft edit` (only
+what you name changes), `draft send` and `draft delete` do the rest. It is how an assistant prepares a message for
+you to read, change and send. A draft is kept where the message would be sent from: written from a linked account's
+address, it is that account's own draft (Gmail's Drafts, HEY's drafts, iCloud Mail's Drafts mailbox), so it is on
+your phone too; from one of your own addresses it is kept in your worker, which needs to have been updated since
+drafts were added (run `cloudmail setup` again; until then the draft commands say so). In the app every draft is
+under Drafts (`5`): Enter opens one in a compose window, where Send sends it and Discard deletes it, and a message
+you close with Save draft goes there, with its attached files.
 
 Desktop keys (`?` or `F1` lists them in the app). The single keys do nothing while you type in the search field:
 
@@ -268,19 +280,20 @@ Desktop keys (`?` or `F1` lists them in the app). The single keys do nothing whi
 | `y / n` | Screener: let in / block |
 | `L` | Load remote images |
 | `R` | Refresh |
-| `1 2 3 4` | Screener · Inbox · Archive · Sent |
-| `5 6 7 8` | HEY: The Feed · Paper Trail · Set Aside · Reply Later |
+| `1 2 3 4 5` | Screener · Inbox · Archive · Sent · Drafts |
+| `6 7 8 9` | HEY: The Feed · Paper Trail · Set Aside · Reply Later |
 | `/` | Search |
 | `Esc` | Clear search |
+| `Enter` | Drafts: open the draft, to change, send or discard it |
 | `Ctrl+Enter` | Send (in compose) |
 | `Esc` | Close the draft (in compose; asks first when there is something to lose) |
 | `Ctrl+W` | Close this window (a draft asks first) |
 | `Ctrl+Q` | Quit (every draft asks first) |
 | `? / F1` | These shortcuts (while typing: F1, and Ctrl+? in compose) |
 
-An archive, a move to the Inbox or a delete shows an Undo button for a few seconds. A message being written is kept
-on this computer while its window is open, and comes back the next time Cloudmail starts if it was neither sent nor
-discarded (attached files are not kept with it). Mail is checked for while Cloudmail's window is the active one, and
+An archive, a move to the Inbox or a delete shows an Undo button for a few seconds. A message being written is also kept
+on this computer while its window is open, and comes back the next time Cloudmail starts if it was neither sent, saved
+to Drafts nor discarded (files attached in that window are not kept with it). Mail is checked for while Cloudmail's window is the active one, and
 at once when you come back to it.
 
 To open `mailto:` links in Cloudmail: `xdg-mime default cloudmail.desktop x-scheme-handler/mailto`.

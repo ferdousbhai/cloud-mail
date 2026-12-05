@@ -394,6 +394,11 @@ pub struct FMessage {
     /// (partId, name, type, bytes)
     pub attachment: Option<(String, String, String, Vec<u8>)>,
     pub references: String,
+    pub cc: Vec<String>,
+    pub bcc: Vec<String>,
+    pub in_reply_to: String,
+    /// A saved draft's files after its first, as `attachment`.
+    pub more_attachments: Vec<(String, String, String, Vec<u8>)>,
 }
 
 impl FMessage {
@@ -412,7 +417,15 @@ impl FMessage {
             html: None,
             attachment: None,
             references: String::new(),
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            in_reply_to: String::new(),
+            more_attachments: Vec::new(),
         }
+    }
+
+    fn files(&self) -> impl Iterator<Item = &(String, String, String, Vec<u8>)> {
+        self.attachment.iter().chain(&self.more_attachments)
     }
 
     fn long_header(&self) -> String {
@@ -423,6 +436,9 @@ impl FMessage {
             self.subject,
             self.message_id
         );
+        if !self.in_reply_to.is_empty() {
+            h.push_str(&format!("In-Reply-To: {}\r\n", self.in_reply_to));
+        }
         if !self.references.is_empty() {
             h.push_str(&format!("References: {}\r\n", self.references));
         }
@@ -436,7 +452,7 @@ impl FMessage {
         if let Some(h) = &self.html {
             parts.push(json!({ "jsonType": "part", "partId": "2", "contentType": "text/html", "isAttach": false, "size": h.len() }));
         }
-        if let Some((id, name, kind, bytes)) = &self.attachment {
+        for (id, name, kind, bytes) in self.files() {
             parts.push(json!({ "jsonType": "part", "partId": id, "contentType": kind, "isAttach": true, "size": bytes.len(), "fileName": name, "disposition": "ATTACHMENT" }));
         }
         parts
@@ -610,7 +626,7 @@ fn answer(st: &mut MailState, r: &Request) -> (u16, Vec<u8>) {
                 .filter(|m| m.thread == t)
                 .map(|m| {
                     json!({
-                        "uid": m.uid, "folder": m.folder, "messageId": m.message_id, "from": [m.from], "to": m.to, "cc": [], "bcc": [], "subject": m.subject, "date": m.date,
+                        "uid": m.uid, "folder": m.folder, "messageId": m.message_id, "from": [m.from], "to": m.to, "cc": m.cc, "bcc": m.bcc, "subject": m.subject, "date": m.date,
                         "modseq": 1, "size": 100, "flags": if m.seen { vec!["\\Seen"] } else { vec![] }, "parts": m.parts(),
                     })
                 })
@@ -684,16 +700,82 @@ fn answer(st: &mut MailState, r: &Request) -> (u16, Vec<u8>) {
         }
         ("POST", "/mailws2/v1/message/savedraft") => {
             st.drafts.push(r.body.clone());
-            ok(json!({ "uid": format!("{}", 76 + st.drafts.len()) }))
+            let uid = format!("{}", 76 + st.drafts.len());
+            // The draft is a message in the Drafts mailbox: alone in a conversation, or, a reply's, in
+            // the one it answers. A save that names a draft (`draftGuid`) takes its place.
+            if let Some(old) = r.body["draftGuid"].as_str().and_then(|g| g.strip_prefix("Drafts/")) {
+                let before = st.messages.len();
+                st.messages.retain(|m| !(m.folder == "Drafts" && m.uid == old));
+                if st.messages.len() == before {
+                    return (
+                        404,
+                        br#"{"errorCode":"NOT_FOUND","errorDescription":"no such draft"}"#.to_vec(),
+                    );
+                }
+            }
+            let list = |v: &Value| -> Vec<String> {
+                v.as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|a| a.as_str().map(str::to_string))
+                    .collect()
+            };
+            let answers = r.body["headerInReplyTo"].as_str().unwrap_or("").to_string();
+            let thread = st
+                .messages
+                .iter()
+                .find(|m| !answers.is_empty() && m.message_id == answers)
+                .map_or(format!("draft-thread-{uid}"), |m| m.thread.clone());
+            let mut files: Vec<(String, String, String, Vec<u8>)> = r.body["attachments"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .filter_map(|(i, a)| {
+                    let n: usize = a["guid"].as_str()?.strip_prefix("cachedpart:")?.parse().ok()?;
+                    let (_, bytes) = st.uploads.get(n - 1)?;
+                    Some((
+                        format!("{}", i + 3),
+                        a["name"].as_str()?.to_string(),
+                        a["datatype"].as_str()?.to_string(),
+                        bytes.clone(),
+                    ))
+                })
+                .collect();
+            let mut m = FMessage::new(
+                &uid,
+                "Drafts",
+                &thread,
+                r.body["from"].as_str().unwrap_or(""),
+                r.body["subject"].as_str().unwrap_or(""),
+                1_790_900_000_000 + st.drafts.len() as i64 * 1000,
+            );
+            m.to = list(&r.body["to"]);
+            m.cc = list(&r.body["cc"]);
+            m.bcc = list(&r.body["bcc"]);
+            m.text = r.body["textBody"].as_str().unwrap_or("").to_string();
+            m.html = r.body["htmlBody"].as_str().map(str::to_string);
+            m.in_reply_to = answers;
+            m.references = r.body["headerReferences"].as_str().unwrap_or("").to_string();
+            if !files.is_empty() {
+                m.attachment = Some(files.remove(0));
+            }
+            m.more_attachments = files;
+            st.messages.push(m);
+            ok(json!({ "uid": uid }))
         }
         ("POST", "/mailws2/v1/draft/send") => {
             let guid = r.body["messageGuid"].as_str().unwrap_or("");
-            match guid
-                .strip_prefix("Drafts/")
-                .and_then(|u| u.parse::<usize>().ok())
-                .and_then(|u| st.drafts.get(u - 77).cloned())
+            let uid = guid.strip_prefix("Drafts/").unwrap_or("");
+            let saved = st.messages.iter().position(|m| m.folder == "Drafts" && m.uid == uid);
+            match uid
+                .parse::<usize>()
+                .ok()
+                .and_then(|u| st.drafts.get(u.checked_sub(77)?).cloned())
+                .zip(saved)
             {
-                Some(d) => {
+                Some((d, at)) => {
+                    st.messages.remove(at);
                     st.sent.push(d);
                     ok(json!({}))
                 }
@@ -713,9 +795,8 @@ fn answer(st: &mut MailState, r: &Request) -> (u16, Vec<u8>) {
         ("GET", "/mailws2/v1/message/part") => {
             let guid = r.query.get("guid").cloned().unwrap_or_default();
             let found = st.messages.iter().find_map(|m| {
-                m.attachment
-                    .as_ref()
-                    .filter(|(id, ..)| guid == format!("messagepart:{}/{}-{id}", m.folder, m.uid))
+                m.files()
+                    .find(|(id, ..)| guid == format!("messagepart:{}/{}-{id}", m.folder, m.uid))
                     .map(|(.., b)| b.clone())
             });
             found.map(|b| (200, b)).unwrap_or((404, Vec::new()))
