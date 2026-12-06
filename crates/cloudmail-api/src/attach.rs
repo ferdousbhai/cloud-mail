@@ -1,5 +1,4 @@
-//! Files sent with a message: reading them, guessing their type, and how much each way of sending
-//! takes.
+//! Files sent with a message: reading them, guessing their type, and how much one message takes.
 
 use std::path::Path;
 
@@ -10,13 +9,6 @@ use crate::types::OutgoingAttachment;
 /// Your Cloudmail worker: Cloudflare Email Service sends at most 5 MiB per message once encoded,
 /// and base64 makes files a third bigger, so about 3.6 MiB of files fit; this leaves the body room.
 pub const WORKER_LIMIT: u64 = 3584 * 1024;
-/// Gmail takes 25 MB of attachments per message (the limit gws's own `+send --attach` uses).
-pub const GMAIL_LIMIT: u64 = 25 * 1024 * 1024;
-/// HEY, like most mail services, takes 25 MB per message.
-pub const HEY_LIMIT: u64 = 25 * 1024 * 1024;
-/// iCloud Mail takes messages of up to 20 MB once encoded, and base64 makes files a third bigger,
-/// so about 14 MiB of files fit; this leaves the body room.
-pub const ICLOUD_LIMIT: u64 = 14 * 1024 * 1024;
 
 const TYPES: &[(&str, &str)] = &[
     ("pdf", "application/pdf"),

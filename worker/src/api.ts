@@ -1,6 +1,6 @@
 import { drafts } from "./drafts";
 import { deleteMailbox, findMailbox, getSettings, isForwardTarget, mailboxes, updateSettings, upsertMailbox } from "./mailboxes";
-import { deleteThread, senderStatus, setSenderStatus, setSenderStatuses, storeMessage } from "./store";
+import { deleteThread, senderStatus, setSenderStatus, storeMessage } from "./store";
 import {
   authenticate,
   type Caller,
@@ -157,8 +157,8 @@ function ftsQuery(q: string): string {
 const REFINEMENTS = ["from", "to", "subject", "exact", "any", "none", "date_since", "date_before", "in", "attachment"] as const;
 
 /**
- * Kinds of attached file (HEY's names), told apart by MIME type or file extension. The extensions are the
- * CLI's `AttachmentKind::extensions` (crates/cloudmail-api/src/search.rs), which asks Gmail for the same.
+ * Kinds of attached file, told apart by MIME type or file extension. The names are the CLI's `AttachmentKind`
+ * (crates/cloudmail-api/src/search.rs).
  */
 const ATTACHMENT_KINDS: Record<string, { mime: string[]; ext: string[] }> = {
   any: { mime: [], ext: [] },
@@ -680,35 +680,6 @@ export async function handleApi(req: Request, env: Env): Promise<Response> {
       .bind(u.id, status)
       .all();
     return json({ senders: rows.results });
-  }
-
-  // Decisions for many senders at once: clients record here what they decide for linked accounts
-  // (Gmail, iCloud Mail, which keep those decisions themselves), so this Screener agrees for its own mail.
-  if (method === "POST" && path === "/api/senders/lookup") {
-    const body = await readJson<{ emails?: unknown }>(req);
-    if (!Array.isArray(body?.emails) || body.emails.length > 1000) return error("emails must be a list of at most 1000 addresses");
-    const emails = [...new Set(body.emails.filter((e): e is string => typeof e === "string").map(normalizeEmail).filter((e) => e.includes("@")))];
-    const found: { email: string; status: string }[] = [];
-    for (let i = 0; i < emails.length; i += 90) {
-      const chunk = emails.slice(i, i + 90);
-      const rows = await env.DB.prepare(`SELECT email, status FROM senders WHERE user_id = ? AND email IN (${chunk.map(() => "?").join(",")})`)
-        .bind(u.id, ...chunk)
-        .all<{ email: string; status: string }>();
-      found.push(...rows.results);
-    }
-    return json({ senders: found });
-  }
-
-  if (method === "POST" && path === "/api/senders/batch") {
-    const body = await readJson<{ senders?: unknown; status?: string; only_undecided?: boolean }>(req);
-    if (body?.status !== "approved" && body?.status !== "blocked") return error("status must be approved or blocked");
-    if (!Array.isArray(body.senders) || body.senders.length > 1000) return error("senders must be a list of at most 1000 {email, name}");
-    const senders = body.senders
-      .filter((s): s is { email: string; name?: unknown } => typeof s === "object" && s !== null && typeof (s as { email?: unknown }).email === "string")
-      .map((s) => ({ email: normalizeEmail(s.email), name: typeof s.name === "string" && s.name.trim() ? s.name.trim() : null }))
-      .filter((s) => s.email.includes("@"));
-    const changed = await setSenderStatuses(env, u.id, senders, body.status, body.only_undecided === true);
-    return json({ ok: true, changed });
   }
 
   if (method === "POST" && (m = path.match(/^\/api\/senders\/([^/]+)$/))) {

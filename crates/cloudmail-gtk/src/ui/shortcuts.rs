@@ -12,7 +12,7 @@ pub fn sections() -> Vec<(String, Vec<(&'static str, String)>)> {
                 ("Enter / o", tr("Focus the message (scroll with arrows/space)")),
                 ("e", tr("Archive")),
                 ("i", tr("Move to Inbox")),
-                ("#", tr("Delete (a linked account's: to its Trash)")),
+                ("#", tr("Delete")),
                 ("u", tr("Toggle unread")),
                 ("r", tr("Reply")),
                 ("a", tr("Reply all")),
@@ -26,7 +26,6 @@ pub fn sections() -> Vec<(String, Vec<(&'static str, String)>)> {
             tr("Boxes and search"),
             vec![
                 ("1 2 3 4 5", tr("Screener · Inbox · Archive · Sent · Drafts")),
-                ("6 7 8 9", tr("HEY: The Feed · Paper Trail · Set Aside · Reply Later")),
                 ("/", tr("Search")),
                 ("Esc", tr("Clear search")),
             ],

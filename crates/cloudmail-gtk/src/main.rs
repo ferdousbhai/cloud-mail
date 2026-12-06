@@ -19,8 +19,6 @@ use std::rc::Rc;
 pub const APP_ID: &str = "com.ferdousbhai.Cloudmail";
 /// Omarchy's one name for the app: the command, the package, the `.desktop` file, the icon and the Wayland app id.
 pub const NAME: &str = "cloudmail";
-/// Set to start Cloudmail again once it quits (after the linked accounts change).
-pub static RESTART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn main() -> glib::ExitCode {
     register_catalogs();
@@ -114,16 +112,7 @@ fn main() -> glib::ExitCode {
     ));
     app.add_action(&open_link);
 
-    let code = app.run();
-    if RESTART.load(std::sync::atomic::Ordering::SeqCst)
-        && let Ok(exe) = std::env::current_exe()
-    {
-        use std::os::unix::process::CommandExt;
-        // Only returns when the new process couldn't start.
-        let e = std::process::Command::new(exe).exec();
-        eprintln!("{NAME}: couldn't restart: {e}");
-    }
-    code
+    app.run()
 }
 
 /// Before anything is translated; omui's own strings are in its catalog. English alone for now: its counted strings
@@ -149,7 +138,7 @@ pub fn setup_hint(e: &cloudmail_api::Error) -> String {
         return e.to_string();
     }
     omui::tr!(
-        "Cloudmail isn't configured yet.\n\n{}\n\nIf someone invited you, run `cloudmail connect <the invite link>` in a terminal. To run your own, `cloudmail setup you@yourdomain.com` deploys it to your Cloudflare account. Or just link Gmail, iCloud Mail or HEY with the accounts button in the sidebar to read those here. Then restart the app.",
+        "Cloudmail isn't configured yet.\n\n{}\n\nIf someone invited you, run `cloudmail connect <the invite link>` in a terminal. To run your own, `cloudmail setup you@yourdomain.com` deploys it to your Cloudflare account. Then restart the app.",
         e
     )
 }

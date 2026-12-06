@@ -8,7 +8,7 @@ use cloudmail_api::text::{
     bare_email, html_to_text, human_size, quote, reply_subject, short_time, split_addresses, unused_path,
 };
 use cloudmail_api::{
-    ErrorKind, Mail, OutgoingAttachment, SearchQuery, SendRequest, ThreadDetail, ThreadQuery, ThreadSummary,
+    Client, ErrorKind, OutgoingAttachment, SearchQuery, SendRequest, ThreadDetail, ThreadQuery, ThreadSummary,
 };
 
 use crate::Ctx;
@@ -49,21 +49,8 @@ fn thread_crumbs() -> Vec<output::Breadcrumb> {
     ]
 }
 
-/// A folder only a linked account has, asked for without one.
-fn needs_account(mail: &Mail, folder: Folder) -> CliResult<()> {
-    if mail.knows_folder(folder.as_str()) {
-        return Ok(());
-    }
-    Err(
-        CliError::usage(format!("{} is a HEY box, and no HEY account is linked", folder.arg()))
-            .hint("link one with `cloudmail account add hey`"),
-    )
-}
-
 pub fn list(ctx: &Ctx, folder: Folder, a: &ListArgs) -> CliResult {
-    let mail = ctx.mail()?;
-    needs_account(mail, folder)?;
-    let listing = mail.list(&ThreadQuery {
+    let mut threads = ctx.client()?.list_threads(&ThreadQuery {
         folder: folder.as_str().into(),
         q: None,
         before: a.before,
@@ -71,10 +58,9 @@ pub fn list(ctx: &Ctx, folder: Folder, a: &ListArgs) -> CliResult {
         limit: a.limit,
         unread: a.unread,
     })?;
-    let mut threads = listing.threads;
     // The page as the worker returned it decides whether there is more; an older worker that
     // ignores `unread=1` is filtered here too.
-    let full_page = listing.more || threads.len() as u32 >= a.limit;
+    let full_page = threads.len() as u32 >= a.limit.max(1);
     let oldest = threads.last().map(|t| t.last_at);
     if a.unread {
         threads.retain(|t| t.unread);
@@ -82,10 +68,6 @@ pub fn list(ctx: &Ctx, folder: Folder, a: &ListArgs) -> CliResult {
     let where_ = match folder {
         Folder::All => "all folders",
         Folder::Sent => "Sent",
-        Folder::Feed => "The Feed",
-        Folder::PaperTrail => "Paper Trail",
-        Folder::SetAside => "Set Aside",
-        Folder::ReplyLater => "Reply Later",
         f => f.as_str(),
     };
     let summary = format!("{} in {where_}", plural(threads.len(), "thread"));
@@ -93,7 +75,7 @@ pub fn list(ctx: &Ctx, folder: Folder, a: &ListArgs) -> CliResult {
     if full_page && let Some(before) = oldest {
         let mut next = format!(
             "cloudmail threads list --folder {} --before {before} --limit {}",
-            folder.arg(),
+            folder.as_str(),
             a.limit
         );
         if a.unread {
@@ -113,19 +95,15 @@ pub fn list(ctx: &Ctx, folder: Folder, a: &ListArgs) -> CliResult {
     let human = render::threads(&threads, folder == Folder::All);
     crate::sources::say(crate::sources::How::Listed, &threads);
     let ids = threads.iter().map(|t| t.id.clone()).collect();
-    let mut r = Response::new(&threads, summary)
+    Ok(Response::new(&threads, summary)
         .human(human)
         .markdown(render::threads_markdown(&threads))
         .ids(ids)
         .crumbs(crumbs)
-        .meta("folder", folder.as_str());
-    if listing.duplicates_hidden > 0 {
-        r = r.meta("duplicates_hidden", listing.duplicates_hidden);
-    }
-    Ok(r.warnings(&listing.warnings, ctx.mode))
+        .meta("folder", folder.as_str()))
 }
 
-/// What `search` was asked, in each provider's terms, and in words for the summary.
+/// What `search` was asked, and in words for the summary.
 fn search_query(a: &SearchArgs, now_ms: i64) -> CliResult<(SearchQuery, String)> {
     let given = |v: &Option<String>| {
         v.as_deref()
@@ -188,23 +166,12 @@ fn search_query(a: &SearchArgs, now_ms: i64) -> CliResult<(SearchQuery, String)>
 
 pub fn search(ctx: &Ctx, a: &SearchArgs) -> CliResult {
     let (q, said) = search_query(a, cloudmail_api::search::now_ms())?;
-    let listing = ctx.mail()?.search(&q)?;
-    let threads = listing.threads;
-    // What an account could not do as asked is part of the answer, not a footnote to miss.
-    let mut summary = format!("{} matching {said}", plural(threads.len(), "thread"));
-    for note in &listing.notes {
-        summary.push_str(&format!("; {note}"));
-    }
-    let mut human = render::threads(&threads, true);
-    if !threads.is_empty() && !listing.notes.is_empty() {
-        human = format!("{human}\n{}", listing.notes.join("\n"));
-    }
+    let threads = ctx.client()?.search_threads(&q)?;
+    let summary = format!("{} matching {said}", plural(threads.len(), "thread"));
+    let human = render::threads(&threads, true);
     crate::sources::say(crate::sources::How::Listed, &threads);
     let ids = threads.iter().map(|t| t.id.clone()).collect();
-    let mut markdown = render::threads_markdown(&threads);
-    for note in &listing.notes {
-        markdown.push_str(&format!("\n\n{}", render::md(note)));
-    }
+    let markdown = render::threads_markdown(&threads);
     let mut r = Response::new(&threads, summary)
         .human(human)
         .markdown(markdown)
@@ -219,27 +186,20 @@ pub fn search(ctx: &Ctx, a: &SearchArgs) -> CliResult {
     if !refinements.is_empty() {
         r = r.meta("refinements", refinements);
     }
-    if !listing.notes.is_empty() {
-        r = r.meta("notes", &listing.notes);
-    }
-    if listing.duplicates_hidden > 0 {
-        r = r.meta("duplicates_hidden", listing.duplicates_hidden);
-    }
-    Ok(r.warnings(&listing.warnings, ctx.mode))
+    Ok(r)
 }
 
 pub fn thread(ctx: &Ctx, cmd: ThreadCommand) -> CliResult {
-    let mail = ctx.mail()?;
-    let on = |id: &str| mail.provider(id);
+    let client = ctx.client()?;
     match cmd {
         ThreadCommand::Read { id, html, mark_read } => {
-            let mut detail = on(&id)?.thread(&id, html).map_err(missing(
+            let mut detail = client.thread(&id).map_err(missing(
                 "thread",
                 &id,
                 "list threads with `cloudmail inbox` or `cloudmail search <words>`",
             ))?;
             if mark_read && detail.thread.unread {
-                on(&id)?.set_unread(&id, false)?;
+                client.set_unread(&id, false)?;
                 detail.thread.unread = false;
             }
             let t = &detail.thread;
@@ -313,27 +273,14 @@ pub fn thread(ctx: &Ctx, cmd: ThreadCommand) -> CliResult {
             .ids(ids)
             .crumbs(crumbs))
         }
-        // A HEY thread's "archive" is a move to Paper Trail (HEY has no Archive); Gmail's drops the Inbox label.
-        ThreadCommand::Archive { ids } => each(&ids, "archived", |id| on(id)?.move_thread(id, "archive")),
-        ThreadCommand::Unarchive { ids } => each(&ids, "moved to the Inbox", |id| on(id)?.move_thread(id, "inbox")),
-        ThreadCommand::Unread { ids } => each(&ids, "marked unread", |id| on(id)?.set_unread(id, true)),
-        ThreadCommand::Markread { ids } => each(&ids, "marked read", |id| on(id)?.set_unread(id, false)),
-        // Your worker's threads are deleted for good, so that asks first; a linked account's go to
-        // its own Trash (Gmail, iCloud Mail, HEY), where they can be restored.
+        ThreadCommand::Archive { ids } => each(&ids, "archived", |id| client.move_thread(id, "archive")),
+        ThreadCommand::Unarchive { ids } => each(&ids, "moved to the Inbox", |id| client.move_thread(id, "inbox")),
+        ThreadCommand::Unread { ids } => each(&ids, "marked unread", |id| client.set_unread(id, true)),
+        ThreadCommand::Markread { ids } => each(&ids, "marked read", |id| client.set_unread(id, false)),
+        // Threads are deleted for good, so that asks first.
         ThreadCommand::Delete { ids, yes } => {
-            let permanent = ids
-                .iter()
-                .filter(|id| on(id).is_ok_and(|p| p.deletes_permanently()))
-                .count();
-            if permanent > 0 {
-                confirm(yes, &format!("Permanently delete {}?", plural(permanent, "thread")))?;
-            }
-            let verb = match permanent {
-                0 => "moved to the Trash",
-                n if n == ids.len() => "deleted",
-                _ => "deleted (a linked account's to its Trash)",
-            };
-            each(&ids, verb, |id| on(id)?.delete_thread(id))
+            confirm(yes, &format!("Permanently delete {}?", plural(ids.len(), "thread")))?;
+            each(&ids, "deleted", |id| client.delete_thread(id))
         }
     }
 }
@@ -387,19 +334,16 @@ pub fn confirm(yes: bool, question: &str) -> CliResult<()> {
 }
 
 pub fn screener(ctx: &Ctx, cmd: Option<ScreenerCommand>) -> CliResult {
-    let mail = ctx.mail()?;
+    let client = ctx.client()?;
     match cmd.unwrap_or(ScreenerCommand::List) {
         ScreenerCommand::List => {
-            let (senders, warnings) = mail.screener()?;
+            let senders = client.screener()?;
             let summary = if senders.is_empty() {
                 "The Screener is empty".to_string()
             } else {
                 format!("{} waiting in the Screener", plural(senders.len(), "sender"))
             };
-            let ids = senders
-                .iter()
-                .map(|s| s.id.clone().unwrap_or_else(|| s.email.clone()))
-                .collect();
+            let ids = senders.iter().map(|s| s.email.clone()).collect();
             Ok(Response::new(&senders, summary)
                 .human(render::screener(&senders))
                 .ids(ids)
@@ -415,48 +359,24 @@ pub fn screener(ctx: &Ctx, cmd: Option<ScreenerCommand>) -> CliResult {
                         "cloudmail threads list --folder screener",
                         "See the waiting threads",
                     ),
-                ])
-                .warnings(&warnings, ctx.mode))
+                ]))
         }
-        ScreenerCommand::Approve { emails } => decide(ctx, mail, &emails, "approved"),
-        ScreenerCommand::Block { emails } => decide(ctx, mail, &emails, "blocked"),
+        ScreenerCommand::Approve { emails } => decide(client, &emails, "approved"),
+        ScreenerCommand::Block { emails } => decide(client, &emails, "blocked"),
     }
 }
 
-fn decide(ctx: &Ctx, mail: &Mail, emails: &[String], status: &str) -> CliResult {
+fn decide(client: &Client, emails: &[String], status: &str) -> CliResult {
     // Check every address before deciding any, so a typo late in the list changes nothing.
-    let key = |e: &str| {
-        if mail.account_for(e).is_some() {
-            e.to_string()
-        } else {
-            bare_email(e)
-        }
-    };
-    if let Some(bad) = emails
-        .iter()
-        .find(|e| mail.account_for(e).is_none() && !bare_email(e).contains('@'))
-    {
+    if let Some(bad) = emails.iter().find(|e| !bare_email(e).contains('@')) {
         return Err(CliError::usage(format!("not an email address: {bad}")));
     }
-    // Into the accounts' Screener lists in one update each, rather than one per sender.
-    let addresses: Vec<String> = emails
-        .iter()
-        .map(|e| key(e))
-        .filter(|k| mail.account_for(k).is_none())
-        .map(|k| k.to_ascii_lowercase())
-        .collect();
-    let mut warnings = if addresses.len() > 1 {
-        mail.record_screening(&addresses, status, false)
-    } else {
-        Vec::new()
-    };
     let mut results = Vec::new();
     let mut done = Vec::new();
     let mut moved_total = 0;
     for e in emails {
-        let email = key(e);
-        let (moved, w) = mail.decide_sender(&email, status)?;
-        warnings.extend(w);
+        let email = bare_email(e);
+        let moved = client.decide_sender(&email, status)?;
         moved_total += moved;
         results.push(json!({ "email": email, "status": status, "moved": moved }));
         done.push(email);
@@ -476,68 +396,28 @@ fn decide(ctx: &Ctx, mail: &Mail, emails: &[String], status: &str) -> CliResult 
             "Undo by approving",
         )]
     };
-    Ok(Response::new(results, summary)
-        .crumbs(crumbs)
-        .ids(done)
-        .warnings(&warnings, ctx.mode))
+    Ok(Response::new(results, summary).crumbs(crumbs).ids(done))
 }
 
 pub fn senders(ctx: &Ctx, a: &SendersArgs) -> CliResult {
-    use cloudmail_api::screening::{APPROVED, BLOCKED};
-    let mail = ctx.mail()?;
-    let (all, places, warnings) = mail.decided_senders()?;
-    if let Some(name) = a.account.as_ref().filter(|n| !places.contains(n)) {
-        return Err(CliError::usage(format!("{name} keeps no Screener decisions here"))
-            .hint(format!("one of: {}", places.join(", "))));
-    }
+    let client = ctx.client()?;
     let search = a.search.as_deref().map(str::to_lowercase);
-    let list: Vec<cloudmail_api::Decided> = all
-        .into_iter()
-        .filter_map(|mut d| {
-            if let Some(name) = &a.account {
-                // As that place has it.
-                d.status = d.places.get(name)?.clone();
-            }
-            let status_ok = a.status.is_none_or(|s| s.as_str() == d.status);
-            let search_ok = search
-                .as_ref()
-                .is_none_or(|q| d.email.contains(q.as_str()) || d.name.to_lowercase().contains(q.as_str()));
-            (status_ok && search_ok && (!a.disagreeing || d.disagrees)).then_some(d)
-        })
-        .collect();
+    // Blocked first, each as the worker lists it: the most recent first.
+    let mut list = Vec::new();
+    for status in ["blocked", "approved"] {
+        if a.status.is_none_or(|s| s.as_str() == status) {
+            list.extend(client.senders(status)?);
+        }
+    }
+    list.retain(|d| {
+        search
+            .as_ref()
+            .is_none_or(|q| d.email.to_lowercase().contains(q.as_str()) || d.name.to_lowercase().contains(q.as_str()))
+    });
     let count = |s: &str| list.iter().filter(|d| d.status == s).count();
-    let mut summary = format!("{} approved, {} blocked", count(APPROVED), count(BLOCKED));
-    let mut crumbs = Vec::new();
-    let disagreeing = list.iter().filter(|d| d.disagrees).count();
-    if disagreeing > 0 {
-        summary.push_str(&format!("; {disagreeing} disagree between places"));
-        crumbs.push(crumb(
-            "settle",
-            "cloudmail screener approve|block <email>",
-            "Decide again: it's recorded everywhere",
-        ));
-    }
-    let mut human = render::decided(&list);
+    let summary = format!("{} approved, {} blocked", count("approved"), count("blocked"));
     let ids = list.iter().map(|d| d.email.clone()).collect();
-    let mut response = Response::new(&list, summary).ids(ids).crumbs(crumbs);
-    // Accounts with a Screener of their own (HEY) keep their decisions to themselves.
-    let own: Vec<&str> = mail
-        .accounts
-        .iter()
-        .filter(|p| !p.screened_by_cloudmail())
-        .map(|p| p.name())
-        .collect();
-    if !own.is_empty() {
-        human.push_str(&format!(
-            "\n\n{}",
-            output::dim(&format!(
-                "{} keep their own decisions; they aren't listed here.",
-                own.join(", ")
-            ))
-        ));
-        response = response.meta("not_included", &own);
-    }
-    Ok(response.human(human).warnings(&warnings, ctx.mode))
+    Ok(Response::new(&list, summary).human(render::decided(&list)).ids(ids))
 }
 
 // ---------- sending ----------
@@ -617,16 +497,8 @@ fn send_or_preview(ctx: &Ctx, req: SendRequest, dry_run: bool) -> CliResult {
     let to_text = req.to.join(", ");
     if dry_run {
         // A preview needs no worker, but one that couldn't be sent says so.
-        let unconfigured = match ctx.mail() {
-            Ok(mail) => {
-                if !req.attachments.is_empty() {
-                    let sender = mail.sender_for(&req)?;
-                    cloudmail_api::attach::check_limit(&req.attachments, sender.attachment_limit(), sender.label())?;
-                }
-                None
-            }
-            Err(e) => Some(e),
-        };
+        cloudmail_api::client::check_limit(&req.attachments)?;
+        let unconfigured = ctx.client().err();
         let mut summary = format!(
             "Would send \"{}\" to {to_text}{} (dry run)",
             req.subject,
@@ -676,7 +548,7 @@ fn send_or_preview(ctx: &Ctx, req: SendRequest, dry_run: bool) -> CliResult {
         }
         return Ok(resp);
     }
-    let resp = ctx.mail()?.send(&req)?;
+    let resp = ctx.client()?.send(&req)?;
     let mut summary = format!("Sent \"{}\" to {to_text}{}", req.subject, with_attachments(&req));
     if let Some(w) = &resp.warning {
         // The mail went out: retrying would send it twice.
@@ -777,7 +649,7 @@ pub fn reply(ctx: &Ctx, a: &ReplyArgs) -> CliResult {
         from: a.from.as_deref(),
         no_quote: a.no_quote,
     };
-    let mut req = reply_request(ctx.mail()?, &wanted, &a.body, "the reply is empty; nothing sent")?;
+    let mut req = reply_request(ctx.client()?, &wanted, &a.body, "the reply is empty; nothing sent")?;
     req.attachments = files;
     send_or_preview(ctx, req, a.dry_run)
 }
@@ -791,23 +663,13 @@ pub(crate) struct ReplyTo<'a> {
 }
 
 /// A reply to a thread's latest incoming message, with its text: addressed, quoted and threaded.
-pub(crate) fn reply_request(mail: &Mail, a: &ReplyTo, text: &BodyArgs, empty: &str) -> CliResult<SendRequest> {
-    let on = mail.provider(a.thread_id)?;
+pub(crate) fn reply_request(client: &Client, a: &ReplyTo, text: &BodyArgs, empty: &str) -> CliResult<SendRequest> {
     let detail =
-        on.thread(a.thread_id, false)
+        client
+            .thread(a.thread_id)
             .map_err(missing("thread", a.thread_id, "list threads with `cloudmail inbox`"))?;
-    // A linked account's thread is answered from that account's addresses.
-    let (identities, default) = match mail.account_for(a.thread_id) {
-        Some(p) => {
-            let ids = p.identities()?;
-            let first = ids.first().cloned();
-            (ids, first)
-        }
-        None => {
-            let ids = mail.worker()?.identities()?;
-            (ids.identities, ids.default)
-        }
-    };
+    let ids = client.identities()?;
+    let (identities, default) = (ids.identities, ids.default);
     let own: Vec<String> = identities.iter().map(|i| i.email.to_ascii_lowercase()).collect();
     if let Some(f) = a.from
         && !own.contains(&bare_email(f))
@@ -836,10 +698,10 @@ pub(crate) fn reply_request(mail: &Mail, a: &ReplyTo, text: &BodyArgs, empty: &s
 // ---------- files ----------
 
 pub fn attachment(ctx: &Ctx, cmd: AttachmentCommand) -> CliResult {
-    let mail = ctx.mail()?;
+    let client = ctx.client()?;
     match cmd {
         AttachmentCommand::List { thread_id } => {
-            let detail = mail.provider(&thread_id)?.thread(&thread_id, false).map_err(missing(
+            let detail = client.thread(&thread_id).map_err(missing(
                 "thread",
                 &thread_id,
                 "list threads with `cloudmail inbox`",
@@ -879,7 +741,7 @@ pub fn attachment(ctx: &Ctx, cmd: AttachmentCommand) -> CliResult {
             )]))
         }
         AttachmentCommand::Save { id, output } => {
-            let dl = mail.provider(&id)?.download_attachment(&id).map_err(missing(
+            let dl = client.download_attachment(&id).map_err(missing(
                 "attachment",
                 &id,
                 "list them with `cloudmail attachment list <thread-id>`",
@@ -935,8 +797,11 @@ fn target_path(output: Option<PathBuf>, name: &str) -> PathBuf {
 }
 
 pub fn raw(ctx: &Ctx, a: &RawArgs) -> CliResult {
-    let mail = ctx.mail()?;
-    let bytes = mail.provider(&a.id)?.raw_message(&a.id).map_err(missing("raw message", &a.id, "message IDs (m_…, gmail:<thread>/<message>) are in `cloudmail thread read <id> --json`; sent messages have no raw copy"))?;
+    let bytes = ctx.client()?.raw_message(&a.id).map_err(missing(
+        "raw message",
+        &a.id,
+        "message IDs (m_…) are in `cloudmail thread read <id> --json`; sent messages have no raw copy",
+    ))?;
     match &a.output {
         Some(p) if p.as_os_str() != "-" => {
             let path = target_path(Some(p.clone()), &format!("{}.eml", a.id.replace(['/', ':'], "_")));

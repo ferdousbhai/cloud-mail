@@ -1,7 +1,7 @@
 # Cloudmail
 
 Email for people and organizations on their own domains, run entirely from their own Cloudflare
-account, with Gmail, iCloud Mail and HEY in the same app. It has a HEY-style **Screener**, a fast
+account. It has a HEY-style **Screener**, a fast
 native Linux app, and a CLI that AI agents can drive without any special setup.
 
 **Screened email · native Linux app · agent-friendly CLI · no mail server.**
@@ -14,10 +14,6 @@ or [CloudMailin](https://www.cloudmailin.com). Different projects that happen to
   <img src="docs/images/cloudmail-screener.webp" alt="The Screener: two new senders, each with Yes and No" width="49%">
 </p>
 
-<p align="center">
-  <img src="docs/images/cloudmail-demo.gif" alt="28-second demo: the Screener, forged-mail protection, linked Gmail and iCloud, the JSON CLI, and install" width="100%">
-</p>
-
 ## Who it's for
 
 - You own a domain and want its mail out of Google Workspace, Fastmail and the like, without
@@ -25,9 +21,7 @@ or [CloudMailin](https://www.cloudmailin.com). Different projects that happen to
 - You're on Omarchy or another Arch Linux desktop and want a keyboard-first mail app that
   follows your theme. The CLI runs on other Linux systems too.
 - You want an inbox your scripts or your local AI agent can read and answer through a plain
-  CLI, without a Gmail API project.
-- You just want a keyboard-first Linux app and CLI for your Gmail, iCloud Mail or HEY. Link them
-  and go; no domain or Cloudflare account needed ([more](#your-hey-gmail-and-icloud-mail-too-optional)).
+  CLI.
 - You like HEY's Screener and want it on your own domain, in your own account.
 - Someone close to you, like a partner or a colleague, wants the same for their domains. You run it
   and invite them; they install the app and connect with a link, with no Cloudflare account of
@@ -52,7 +46,7 @@ cloudmail / its app ─HTTPS + token─▶ Worker /api/* ─▶ Email Service (o
 - **Several domains, one inbox.** Personal addresses are screened. Role addresses like `support@`
   deliver straight to the Inbox. Replies go out from the address the mail was sent to.
 - **Inbox and Archive**, that's it. A reply on an archived thread brings it back. Delete removes a
-  thread (for a linked account, it goes to that account's Trash).
+  thread for good.
 - **Privacy by default**: remote images and tracking pixels stay blocked until you ask for them.
 - **One admin, a few people.** Whoever deploys it is the admin and can invite others to read their
   own mail on it; each person sees only their own mailboxes, Screener and settings.
@@ -62,7 +56,7 @@ cloudmail / its app ─HTTPS + token─▶ Worker /api/* ─▶ Email Service (o
 | `worker/` | Cloudflare Worker (TypeScript): inbound handler, Screener, JSON API |
 | `crates/cloudmail` | `cloudmail` CLI |
 | `crates/cloudmail-gtk` | the desktop app (GTK4 + WebKitGTK), started by `cloudmail open`; it follows Omarchy's theme and language if present |
-| `crates/cloudmail-api` | Rust API client shared by both, plus linked accounts (HEY through the `hey` CLI, Gmail through Google's `gws` CLI, iCloud Mail through icloud-session) |
+| `crates/cloudmail-api` | Rust API client shared by both |
 | `docs/API.md` | HTTP API reference |
 
 ## What you need
@@ -83,14 +77,7 @@ To run it (the admin):
 Invited to someone's? You only need the app (or just the CLI) and a keyring, then
 [connect](#share-it-with-someone): no Cloudflare account, domain setup or Node.js.
 
-Only want your Gmail, iCloud Mail or HEY? The app (or CLI) and a keyring, then
-[link them](#your-hey-gmail-and-icloud-mail-too-optional); no worker at all.
-
 ## Install
-
-Coming from a Mac? [iCloud for Omarchy's installer](https://github.com/ferdousbhai/icloud-for-omarchy#install) installs this together with the other iCloud apps (Mail, Calendar, Contacts, Reminders, Notes, Photos and Find My) and signs you in to iCloud once for all of them ([what it does](https://ferdousbhai.com/icloud)).
-
-To install only this app:
 
 **Omarchy or any Arch Linux (x86_64 and aarch64):**
 
@@ -162,32 +149,27 @@ git clone https://github.com/ferdousbhai/cloud-mail && cd cloud-mail
 cloudmail init
 ```
 
-One command for every way in, asking in turn (Enter skips any of them):
+One command for either way in, asking in turn (Enter skips the first):
 
 1. **Invited?** Paste the link someone sent you ([more](#share-it-with-someone)).
 2. **Your own domain?** Type the addresses to receive mail at, and it runs [setup](#set-it-up).
-3. **Gmail, iCloud Mail, HEY?** Yes to each one you have, and it opens that sign-in once
-   ([more](#your-hey-gmail-and-icloud-mail-too-optional)).
 
-Both installers start it for you when run from a terminal (`CLOUDMAIL_NO_INIT=1` skips that). Run it
-again any time to add more.
+Both installers start it for you when run from a terminal (`CLOUDMAIL_NO_INIT=1` skips that).
 
 **For agents and scripts**, it never prompts when piped. With no flags it changes nothing and reports
-what's set up and what each provider needs; flags do the rest in one go:
+what's set up; flags do the rest in one go:
 
 ```sh
 cloudmail init --json                                  # state, plus the next commands as breadcrumbs
-cloudmail init --link all                              # every one of Gmail, iCloud Mail and HEY that's ready here
-cloudmail init --connect '<invite link>' --link gmail
-cloudmail init you@yourdomain.com --yes --link hey     # your own domains (as setup), then HEY
+cloudmail init --connect '<invite link>'
+cloudmail init you@yourdomain.com --yes                # your own domains (as setup)
 ```
 
 ## Set it up
 
 Setup is for the admin: the person whose Cloudflare account holds the domains. If someone invited
 you, skip this section and run `cloudmail connect <the link they sent you>` instead
-([more](#share-it-with-someone)); setup refuses to run for an invited user. If you only want
-Gmail, iCloud Mail or HEY, skip it too and [link them](#your-hey-gmail-and-icloud-mail-too-optional).
+([more](#share-it-with-someone)); setup refuses to run for an invited user.
 
 ```sh
 cloudmail setup you@yourdomain.com
@@ -206,7 +188,7 @@ Open **Cloudmail** from the app launcher.
   minutes. Stop waiting with Ctrl-C if it's slow; running setup again picks up where it left off.
 - If a domain already receives mail somewhere else (Google Workspace, Fastmail, …), setup tells you
   where and asks before moving it, because that replaces the domain's MX records.
-- `--forward-to me@gmail.com` keeps a copy of everything going to your old inbox while you switch.
+- `--forward-to you@old.example` keeps a copy of everything going to your old inbox while you switch.
   Cloudflare emails that address a link to confirm it. Turn it off later with
   `cloudmail settings set forward-to ""`.
 - `--dry-run` shows every step first. Running setup again is safe, and is how you update the
@@ -257,11 +239,8 @@ an older one is left out of a refined search, and the summary says so.
 
 **Drafts.** `cloudmail draft create` takes `compose`'s flags (or `--reply-to <thread id>` for a reply, addressed,
 quoted and threaded as `reply` does) and saves the message instead of sending it; `draft show`, `draft edit` (only
-what you name changes: a draft written in Gmail or iCloud Mail keeps its formatting unless you give a new text, and
-one with a picture in its text is changed in that app instead), `draft send` and `draft delete` do the rest. It is how an assistant prepares a message for
-you to read, change and send. A draft is kept where the message would be sent from: written from a linked account's
-address, it is that account's own draft (Gmail's Drafts, HEY's drafts, iCloud Mail's Drafts mailbox), so it is on
-your phone too; from one of your own addresses it is kept in your worker, which needs to have been updated since
+what you name changes), `draft send` and `draft delete` do the rest. It is how an assistant prepares a message for
+you to read, change and send. A draft is kept in your worker, which needs to have been updated since
 drafts were added (run `cloudmail setup` again; until then the draft commands say so). In the app every draft is
 under Drafts (`5`): Enter opens one in a compose window, where Send sends it and Discard deletes it, and a message
 you close with Save draft goes there, with its attached files.
@@ -274,7 +253,7 @@ Desktop keys (`?` or `F1` lists them in the app). The single keys do nothing whi
 | `Enter / o` | Focus the message (scroll with arrows/space) |
 | `e` | Archive |
 | `i` | Move to Inbox |
-| `#` | Delete (a linked account's: to its Trash) |
+| `#` | Delete |
 | `u` | Toggle unread |
 | `r` | Reply |
 | `a` | Reply all |
@@ -283,7 +262,6 @@ Desktop keys (`?` or `F1` lists them in the app). The single keys do nothing whi
 | `L` | Load remote images |
 | `R` | Refresh |
 | `1 2 3 4 5` | Screener · Inbox · Archive · Sent · Drafts |
-| `6 7 8 9` | HEY: The Feed · Paper Trail · Set Aside · Reply Later |
 | `/` | Search |
 | `Esc` | Clear search |
 | `Enter` | Drafts: open the draft, to change, send or discard it |
@@ -300,9 +278,9 @@ at once when you come back to it.
 
 To open `mailto:` links in Cloudmail: `xdg-mime default cloudmail.desktop x-scheme-handler/mailto`.
 
-`cloudmail open <id>` shows one item: a thread's ID (`t_…`, or a linked account's `hey:…`, `gmail:…`, `icloud:…`)
+`cloudmail open <id>` shows one item: a thread's ID (`t_…`)
 opens the thread in the window, in the list it is on if that lists it and over the Inbox otherwise, and a draft's
-ID (`d_…`, `gmail:draft:…`, `hey:draft:…`, `icloud:draft:…`) opens the draft in a compose window. The app is started
+ID (`d_…`) opens the draft in a compose window. The app is started
 if it is not running, and its window brought forward if it is. A thread opened so is marked read, as one you click
 is. Anything else but a `mailto:` link or `cloudmail:screener` is refused, and nothing opens.
 
@@ -398,7 +376,7 @@ exits 0 on success and 1 on any failure, with the error on stderr: JSON with a s
 (`usage`, `auth`, `not_found`, `unavailable`, `other`) when piped.
 
 ```sh
-cloudmail skill install       # install the agent skill (setup, linking accounts, daily use) for
+cloudmail skill install       # install the agent skill (setup, inviting people, daily use) for
                               # Claude Code, Codex and other agents reading ~/.agents/skills
 cloudmail skill remove        # remove it again
 cloudmail agent-guide         # concepts, output format, errors, workflows
@@ -407,49 +385,19 @@ cloudmail commands --json     # every command, flag and example
 ```
 
 The skill ([skills/cloudmail/SKILL.md](skills/cloudmail/SKILL.md)) walks an agent through setting
-up all your domains with the Cloudflare CLI (or connecting with an invite), inviting others, linking
-HEY, Gmail and iCloud Mail, and using the CLI, in about 2,000 tokens. The installed copy is
+up all your domains with the Cloudflare CLI (or connecting with an invite), inviting others,
+and using the CLI, in about 2,000 tokens. The installed copy is
 refreshed automatically when a new cloudmail runs, and only a copy cloudmail wrote (marked
 `.managed-by-cloudmail`) is ever changed or removed.
-
-## Your HEY, Gmail and iCloud Mail too (optional)
-
-If you also have a [HEY](https://hey.com), Gmail or iCloud Mail account, Cloudmail can show it next
-to your own mail, in the app and the CLI. It's opt-in: until you add an account, nothing changes.
-HEY goes through HEY's official [`hey` CLI](https://github.com/basecamp/hey-cli), so Cloudmail never
-sees a HEY password or token. Gmail goes through Google's
-[Workspace CLI `gws`](https://github.com/googleworkspace/cli), with one browser sign-in that asks for
-Gmail and its filters only (`account add gmail` installs `gws` for you when it's missing). iCloud
-Mail goes through the sign-in that [icloud-session](https://github.com/ferdousbhai/icloud-for-omarchy)
-keeps for every app on the computer, so there's no password to give Cloudmail and no IMAP.
-
-```sh
-cloudmail account add hey     # checks hey is installed; runs `hey auth login` if you aren't signed in
-cloudmail account add gmail   # installs gws if needed, then opens Google's sign-in, once
-cloudmail account add icloud  # opens icloud-session's sign-in window if you aren't signed in
-cloudmail account list        # which accounts are linked and working
-cloudmail account remove hey  # unlink (HEY itself is untouched)
-```
-
-**No worker needed.** On a computer that never ran `setup` or `connect`, linked accounts are all
-Cloudmail shows, Screener included; there are just no mailboxes of your own. In the app, the
-accounts button in the sidebar links them from the first screen.
-
-Gmail and iCloud Mail have no Screener of their own, so Cloudmail's decides for them, and keeps its
-decisions in the accounts themselves: Gmail filters and iCloud Mail rules. Every computer sees the
-same decisions, with or without a worker, and a "no" keeps that sender out of the Inbox on your
-phone too. HEY keeps its own Screener. One decision per sender, wherever their mail comes. A Gmail
-account linked before this asks you to sign in again once (`cloudmail account login gmail`): the
-filters need Gmail's "basic mail settings" permission.
-
-How HEY's boxes, Gmail's labels and iCloud's mailboxes map onto Inbox, Archive and the Screener,
-how forwarded copies are hidden, and what happens when a sign-in expires:
-[docs/linked-accounts.md](docs/linked-accounts.md).
 
 ## Limitations
 
 What it doesn't do (yet), so you know before you move a domain:
 
+- **Only mail on domains you own.** HEY, Gmail and iCloud Mail are not shown or sent from here: use
+  [`hey`](https://github.com/basecamp/hey-cli) (HEY's own CLI),
+  [`gws`](https://github.com/googleworkspace/cli) (Google's CLI) and
+  [iCloud for Omarchy](https://github.com/ferdousbhai/icloud-for-omarchy) for those.
 - **Linux only.** The desktop app (GTK4 + WebKitGTK) is packaged for Arch/Omarchy on x86_64 and
   aarch64; the CLI runs on other Linux systems too. Both keep their token in a Secret Service
   keyring, which macOS and Windows don't have.
@@ -460,11 +408,6 @@ What it doesn't do (yet), so you know before you move a domain:
 - **Cloudflare's Email Sending is still in beta.** One outgoing message can be at most 5 MiB
   once encoded, which leaves about 3.5 MiB for attachments. Messages to at most 50 recipients.
 - **No import of existing mail.** Cloudmail starts from the mail that arrives after setup.
-  (Linked HEY, Gmail and iCloud Mail accounts show their own history.)
-- **Gmail linking uses Cloudmail's Google app, which awaits Google's verification.** Until then
-  Google shows "Google hasn't verified this app" at sign-in, and at most 100 people can link a
-  Gmail account with it. You can use your own Google OAuth client instead
-  ([how](CONTRIBUTING.md#google-sign-in-for-gmail)).
 - **A few people, not an organization.** You can invite someone to read their own mail on your
   deployment ([Share it](#share-it-with-someone)), but you're the admin of their mail, and there are no
   roles, groups or shared mailboxes.
@@ -485,7 +428,7 @@ What it doesn't do (yet), so you know before you move a domain:
   accounts for many people. Cloudmail is for your mail across several domains, plus a few people you
   invite, with a Screener and a native app.
 - **HEY** is where the Screener idea comes from. HEY is hosted. Cloudmail runs on your domain in
-  your Cloudflare account, and can show your HEY mail next to it.
+  your Cloudflare account.
 
 ## Security notes
 
@@ -494,28 +437,16 @@ What it doesn't do (yet), so you know before you move a domain:
   keyring, Cloudmail stops and says so rather than keep it in a file. The first machine's token
   is the worker's `API_TOKEN` secret. Every other machine's token (the admin's later ones and invited
   people's) and one-time invite codes are stored on the worker only as SHA-256 hashes, and every API call answers for its token's user only.
-- iCloud Mail goes through icloud-session's sign-in; Cloudmail keeps no iCloud credential of its
-  own. Gmail's sign-in is gws's, in Cloudmail's own gws directory: gws keeps its encryption key in a
-  file there because its keyring backend shares one `gws-cli` entry with any gws of yours and still
-  writes that file on Linux. A Gmail OAuth client secret of your own goes in the keyring.
-- Cloudmail writes to your Gmail and iCloud Mail only what the Screener needs: Gmail filters (each
-  marked by a hidden `Cloudmail/Blocked` or `Cloudmail/Screened in` label) and iCloud Mail rules named
-  `Cloudmail Screener: …`, which hold the senders you approved or blocked. Your own filters and rules
-  are never changed. Of what Gmail's sign-in asks for, Cloudmail uses `gmail.modify` and `gmail.settings.basic`
-  (filters); the calendar and contacts permissions beside them are for Cloud Calendar and Cloud
-  Contacts, which share the sign-in ([linked accounts](docs/linked-accounts.md)).
 - Message HTML is untrusted. The desktop app renders it with JavaScript disabled, remote loads
   blocked and links opened in your browser.
 - Screening trusts the `From` address only when its domain authenticated the message: DMARC, or,
   for domains without a DMARC policy, DKIM or SPF aligned with the From domain (the same test DMARC
   applies). Mail from a domain with no working SPF or DKIM therefore waits in the Screener each time.
-  Gmail and iCloud Mail don't pass Cloudflare's verdict on, so their screening goes by the From
-  address alone (Gmail's and Apple's own spam filtering still applies).
 - Mail that can't be parsed or stored is never bounced: the raw message is kept in R2 under `failed/`.
 
 ## Contributing
 
-Development setup, tests, how linked accounts are built and how releases are cut:
+Development setup, tests and how releases are cut:
 [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License

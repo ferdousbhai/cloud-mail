@@ -1,4 +1,4 @@
-# The admin's People window and the Accounts window, on dev/fake-worker's stand-in data. QA's shots are of the main
+# The admin's People window, on dev/fake-worker's stand-in data. QA's shots are of the main
 # window; dev/preview.sh pictures these.
 
 # Who reads their mail on the worker; an invite needs a name, and then shows the link to send.
@@ -25,13 +25,4 @@
 {"do":"wait","role":"label","name":"Signed sam out.","visible":true}
 {"do":"click","role":"button","name":"Close","in":{"role":"window","name":"People"}}
 {"do":"wait","role":"window","name":"People","visible":false}
-
-# The linked accounts: none yet, and a button for each kind.
-{"do":"click","role":"button","name":"Linked accounts: HEY, Gmail, iCloud Mail"}
-{"do":"wait","role":"button","name":"Gmail","in":{"role":"window","name":"Accounts"},"visible":true}
-{"do":"wait","role":"button","name":"iCloud Mail","in":{"role":"window","name":"Accounts"},"visible":true}
-{"do":"wait","role":"button","name":"HEY","in":{"role":"window","name":"Accounts"},"visible":true}
-{"do":"wait","role":"label","name":"None yet: link one below.","visible":true}
-{"do":"click","role":"button","name":"Close","in":{"role":"window","name":"Accounts"}}
-{"do":"wait","role":"window","name":"Accounts","visible":false}
 {"do":"quit"}

@@ -1,4 +1,3 @@
-mod accounts;
 mod admin;
 mod agent_skill;
 mod app;
@@ -17,12 +16,12 @@ use std::cell::OnceCell;
 use std::io::Write;
 
 use cli::{Cli, Command};
-use cloudmail_api::{Client, Mail, config};
+use cloudmail_api::{Client, config};
 use output::{CliError, CliResult, Mode, Response, exit};
 
 pub struct Ctx {
     pub mode: Mode,
-    mail: OnceCell<Mail>,
+    client: OnceCell<Client>,
 }
 
 impl Ctx {
@@ -31,17 +30,13 @@ impl Ctx {
         self.mode == Mode::Human && output::stdin_is_tty() && output::stdout_is_tty()
     }
 
+    /// The worker, from the config.
     pub fn client(&self) -> CliResult<&Client> {
-        Ok(self.mail()?.worker()?)
-    }
-
-    /// The worker plus any linked accounts (HEY, Gmail) from the config.
-    pub fn mail(&self) -> CliResult<&Mail> {
-        if let Some(m) = self.mail.get() {
-            return Ok(m);
+        if let Some(c) = self.client.get() {
+            return Ok(c);
         }
         let cfg = config::load()?;
-        Ok(self.mail.get_or_init(|| Mail::from_config(&cfg)))
+        Ok(self.client.get_or_init(|| Client::new(&cfg)))
     }
 }
 
@@ -126,7 +121,7 @@ fn main() {
     };
     let ctx = Ctx {
         mode: mode_for(&cli.global),
-        mail: OnceCell::new(),
+        client: OnceCell::new(),
     };
     match dispatch(&ctx, cli.command) {
         Ok(r) => {
@@ -169,7 +164,6 @@ fn dispatch(ctx: &Ctx, command: Option<Command>) -> CliResult {
         Command::Open(a) => app::open(&a),
         Command::Machine(m) => admin::machine(ctx, m),
         Command::Config(c) => admin::config_cmd(c),
-        Command::Account(a) => accounts::account(ctx, a),
         Command::Setup(a) => setup::run(&a, ctx.interactive()),
         Command::Init(a) => init::run(ctx, &a),
         Command::Help { words } => docs::help(&words),

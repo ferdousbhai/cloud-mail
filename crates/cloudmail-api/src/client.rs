@@ -295,28 +295,6 @@ impl Client {
         .map(|d| d.moved)
     }
 
-    /// Records one decision for many senders; with `only_undecided`, a decision already made stays.
-    pub fn decide_senders(&self, senders: &[Address], status: &str, only_undecided: bool) -> Result<i64> {
-        #[derive(serde::Deserialize)]
-        struct Changed {
-            changed: i64,
-        }
-        let mut changed = 0;
-        for chunk in senders.chunks(1000) {
-            let list: Vec<_> = chunk
-                .iter()
-                .map(|a| serde_json::json!({ "email": a.email, "name": a.name }))
-                .collect();
-            changed += self
-                .post::<Changed>(
-                    "/api/senders/batch",
-                    &serde_json::json!({ "senders": list, "status": status, "only_undecided": only_undecided }),
-                )?
-                .changed;
-        }
-        Ok(changed)
-    }
-
     pub fn senders(&self, status: &str) -> Result<Vec<Sender>> {
         #[derive(serde::Deserialize)]
         struct Senders {
@@ -327,6 +305,7 @@ impl Client {
     }
 
     pub fn send(&self, req: &SendRequest) -> Result<SendResponse> {
+        check_limit(&req.attachments)?;
         self.post("/api/send", req)
     }
 
@@ -345,16 +324,30 @@ impl Client {
 
     /// Saves a message as a draft; unlike a message to send, it needs no recipient yet.
     pub fn create_draft(&self, req: &SendRequest) -> Result<Draft> {
+        check_limit(&req.attachments)?;
         drafts_answer(self.post::<DraftEnvelope>("/api/drafts", req)).map(|d| d.draft)
     }
 
     pub fn update_draft(&self, id: &str, edit: &DraftEdit) -> Result<Draft> {
+        check_limit(&edit.add)?;
         drafts_answer(self.patch::<DraftEnvelope>(&format!("/api/drafts/{}", Self::enc(id)), edit)).map(|d| d.draft)
     }
 
     /// Sends a draft as it stands; the worker then removes it.
     pub fn send_draft(&self, id: &str) -> Result<SendResponse> {
-        drafts_answer(self.post(&format!("/api/drafts/{}/send", Self::enc(id)), &serde_json::json!({})))
+        let draft = self.draft(id)?;
+        if draft.recipients().next().is_none() {
+            return Err(Error::new(
+                ErrorKind::BadRequest,
+                format!("draft {id} has no recipient yet"),
+            ));
+        }
+        let mut sent: SendResponse =
+            drafts_answer(self.post(&format!("/api/drafts/{}/send", Self::enc(id)), &serde_json::json!({})))?;
+        if sent.thread_id.is_none() {
+            sent.thread_id = draft.thread_id;
+        }
+        Ok(sent)
     }
 
     pub fn delete_draft(&self, id: &str) -> Result<()> {
@@ -484,6 +477,11 @@ impl Client {
         let query = if purge { "?purge=1" } else { "" };
         self.delete(&format!("/api/users/{}{query}", Self::enc(name)))
     }
+}
+
+/// An error when the files are more than one message sent through the worker can carry.
+pub fn check_limit(files: &[OutgoingAttachment]) -> Result<()> {
+    crate::attach::check_limit(files, crate::attach::WORKER_LIMIT, "Cloudmail")
 }
 
 #[derive(serde::Deserialize)]

@@ -43,9 +43,6 @@ pub struct ThreadSummary {
     pub unread: bool,
     pub has_attachments: bool,
     pub last_at: i64,
-    /// The linked account the thread lives in (e.g. "hey"); absent for your Cloudmail worker's own mail.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub account: Option<String>,
 }
 
 impl ThreadSummary {
@@ -143,12 +140,6 @@ pub struct PendingSender {
     pub thread_count: i64,
     pub last_subject: Option<String>,
     pub last_at: i64,
-    /// The linked account the sender waits in (e.g. "hey"); absent for your Cloudmail worker's Screener.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub account: Option<String>,
-    /// What to pass to `screener approve|block` for a linked account's sender (e.g. "hey:123").
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
 }
 
 impl PendingSender {
@@ -341,30 +332,26 @@ mod base64_content {
     }
 }
 
-/// A message written and not yet sent. It lives where its account keeps drafts (Gmail's Drafts,
-/// HEY's, iCloud Mail's Drafts mailbox), or in your worker for your own domains.
+/// A message written and not yet sent, kept in your worker.
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
 #[serde(default)]
 pub struct Draft {
     pub id: String,
-    /// The address it is from ("Name <address>" or an address); empty for the account's usual one.
+    /// The address it is from ("Name <address>" or an address); empty for your default mailbox.
     pub from: String,
     pub to: Vec<Address>,
     pub cc: Vec<Address>,
     pub bcc: Vec<Address>,
     pub subject: String,
     pub text: String,
-    /// The thread it answers, when the account says which.
+    /// The thread it answers, if any.
     pub thread_id: Option<String>,
-    /// The message it answers (the worker's drafts), so it threads when sent.
+    /// The message it answers, so it threads when sent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_to_message_id: Option<String>,
     pub attachments: Vec<Attachment>,
-    /// When it was last saved (Unix ms); 0 when the account doesn't say.
+    /// When it was last saved (Unix ms).
     pub updated_at: i64,
-    /// The linked account it lives in; absent for your Cloudmail worker's own.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub account: Option<String>,
 }
 
 impl Draft {
@@ -395,7 +382,6 @@ impl Draft {
             unread: false,
             has_attachments: !self.attachments.is_empty(),
             last_at: self.updated_at,
-            account: self.account.clone(),
         }
     }
 }
@@ -427,48 +413,6 @@ impl DraftEdit {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
-
-    /// Whether it changes which files the draft carries.
-    pub fn changes_files(&self) -> bool {
-        self.keep.is_some() || !self.add.is_empty()
-    }
-
-    /// The draft as it stands after this change, as a message to save again, and the files of the
-    /// draft that stay (for accounts that take a draft whole: Gmail, iCloud Mail). The caller adds the
-    /// kept files' bytes and the threading.
-    pub fn applied(&self, draft: &Draft) -> (SendRequest, Vec<Attachment>) {
-        let list = |edit: &Option<Vec<String>>, now: &[Address]| {
-            edit.clone()
-                .unwrap_or_else(|| now.iter().map(Address::formatted).collect())
-        };
-        let from = self.from.clone().unwrap_or_else(|| draft.from.clone());
-        let req = SendRequest {
-            from: Some(from).filter(|f| !f.trim().is_empty()),
-            to: list(&self.to, &draft.to),
-            cc: list(&self.cc, &draft.cc),
-            bcc: list(&self.bcc, &draft.bcc),
-            subject: self.subject.clone().unwrap_or_else(|| draft.subject.clone()),
-            text: self.text.clone().unwrap_or_else(|| draft.text.clone()),
-            reply_to_message_id: draft.reply_to_message_id.clone(),
-            attachments: self.add.clone(),
-        };
-        let kept = draft
-            .attachments
-            .iter()
-            .filter(|a| self.keep.as_ref().is_none_or(|keep| keep.contains(&a.id)))
-            .cloned()
-            .collect();
-        (req, kept)
-    }
-}
-
-/// Why a draft that shows files in its text (a picture in the middle of a letter) is not changed
-/// here: Gmail and iCloud Mail take a changed draft whole, as plain parts and attached files.
-pub fn inline_refusal(id: &str, names: &[String], app: &str) -> String {
-    format!(
-        "draft {id} shows {} in its text, which a change made here would drop: change it in {app}",
-        names.join(", ")
-    )
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -558,35 +502,18 @@ mod tests {
 
         // Nothing set: nothing on the wire, and the draft saved again is the draft.
         let none = DraftEdit::default();
-        assert!(none.is_empty() && !none.changes_files());
+        assert!(none.is_empty());
         assert_eq!(serde_json::to_value(&none).unwrap(), serde_json::json!({}));
-        let (req, kept) = none.applied(&draft);
-        assert_eq!(req.to, ["Ann <ann@x.com>", "bo@x.com"]);
-        assert_eq!(
-            (req.from.as_deref(), req.subject.as_str()),
-            (Some("Me <me@example.org>"), "Plan")
-        );
-        assert_eq!(req.reply_to_message_id.as_deref(), Some("m_1"));
-        assert_eq!(kept.len(), 2);
-
         let edit = DraftEdit {
             cc: Some(Vec::new()),
             subject: Some("Plan B".into()),
             keep: Some(vec!["da_2".into()]),
             ..Default::default()
         };
-        assert!(edit.changes_files());
         assert_eq!(
             serde_json::to_value(&edit).unwrap(),
             serde_json::json!({ "cc": [], "subject": "Plan B", "keep_attachments": ["da_2"] })
         );
-        let (req, kept) = edit.applied(&draft);
-        assert!(req.cc.is_empty());
-        assert_eq!(
-            (req.subject.as_str(), req.text.as_str()),
-            ("Plan B", draft.text.as_str())
-        );
-        assert_eq!(kept.iter().map(|a| a.filename.as_str()).collect::<Vec<_>>(), ["b.pdf"]);
     }
 
     #[test]

@@ -120,8 +120,8 @@
 {"do":"wait","role":"label","name":"No drafts.\n\nA message you save instead of sending waits here.\nEnter opens one to change or send it.","visible":true}
 
 # A worker from before drafts (the stand-in is one after a search for "worker old") keeps none: Drafts says how to
-# update it in a line over the list, which still shows what the linked accounts keep, and a message saved there stays
-# in its window with the reason. Updated, the line goes.
+# update it in a line over the list, and a message saved there stays in its window with the reason. Updated, the
+# line goes.
 {"do":"key","keys":"slash"}
 {"do":"type","text":"worker old"}
 {"do":"key","keys":"Return"}

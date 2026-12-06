@@ -1,7 +1,7 @@
 //! Human-readable rendering for terminals.
 
 use cloudmail_api::text::{format_addresses, human_size, long_time, short_time};
-use cloudmail_api::{Decided, Mailbox, PendingSender, ThreadDetail, ThreadSummary};
+use cloudmail_api::{Mailbox, PendingSender, Sender, ThreadDetail, ThreadSummary};
 
 use crate::output::{bold, dim};
 
@@ -52,28 +52,13 @@ pub fn clean_line(s: &str) -> String {
     clean(s).replace(['\n', '\t'], " ")
 }
 
-/// "HEY" or "Gmail" for a linked account's thread, "" for the worker's own.
-pub fn account_tag(account: Option<&str>) -> String {
-    account.map(cloudmail_api::provider::account_label).unwrap_or_default()
-}
-
 pub fn threads(list: &[ThreadSummary], show_folder: bool) -> String {
     let w = width();
     let id_w = list.iter().map(|t| t.id.chars().count()).max().unwrap_or(0);
     let from_w = 22;
     let when_w = 10;
-    // Only lists that mix in a linked account get the account column (and room for its box names).
-    let acct_w = list
-        .iter()
-        .map(|t| account_tag(t.account.as_deref()).chars().count())
-        .max()
-        .map_or(0, |n| if n == 0 { 0 } else { n + 1 });
-    let folder_w = match (show_folder, acct_w) {
-        (false, _) => 0,
-        (true, 0) => 10,
-        (true, _) => 12,
-    };
-    let subject_w = w.saturating_sub(id_w + from_w + when_w + folder_w + acct_w + 8).max(20);
+    let folder_w = if show_folder { 10 } else { 0 };
+    let subject_w = w.saturating_sub(id_w + from_w + when_w + folder_w + 8).max(20);
     list.iter()
         .map(|t| {
             let mark = if t.unread { "●" } else { " " };
@@ -90,13 +75,8 @@ pub fn threads(list: &[ThreadSummary], show_folder: bool) -> String {
             } else {
                 String::new()
             };
-            let acct = if acct_w > 0 {
-                dim(&pad(&account_tag(t.account.as_deref()), acct_w))
-            } else {
-                String::new()
-            };
             let line = format!(
-                "{mark} {} {acct}{folder}{} {} {}",
+                "{mark} {} {folder}{} {} {}",
                 dim(&pad(&t.id, id_w)),
                 pad(&truncate(&from, from_w), from_w),
                 pad(&truncate(&subject, subject_w), subject_w),
@@ -113,21 +93,12 @@ pub fn thread(detail: &ThreadDetail, html: bool) -> String {
     let mut out = format!(
         "{}\n{}",
         bold(&clean_line(&t.subject)),
-        dim(&clean_line(&match &t.account {
-            // A linked account's thread read by ID has no folder (its CLI doesn't say which box).
-            Some(a) => [
-                t.id.as_str(),
-                t.folder.as_str(),
-                t.to_address.as_deref().unwrap_or(""),
-                &account_tag(Some(a))
-            ]
-            .iter()
-            .filter(|s| !s.is_empty())
-            .copied()
-            .collect::<Vec<_>>()
-            .join(" · "),
-            None => format!("{} · {} · {}", t.id, t.folder, t.to_address.as_deref().unwrap_or("")),
-        }))
+        dim(&clean_line(&format!(
+            "{} · {} · {}",
+            t.id,
+            t.folder,
+            t.to_address.as_deref().unwrap_or("")
+        )))
     );
     for m in &detail.messages {
         out.push_str(&format!("\n\n{}\n", dim(&"─".repeat(width().min(80)))));
@@ -250,31 +221,26 @@ pub fn screener(list: &[PendingSender]) -> String {
             } else {
                 String::new()
             };
-            // A linked account's sender says where they wait and how to decide on them alone.
-            let tail = match (&s.account, &s.id) {
-                (Some(a), Some(id)) => format!("{}  {}", account_tag(Some(a)), clean_line(id)),
-                _ => short_time(s.last_at),
-            };
             format!(
                 "{}  {}{}  {}",
                 pad(&truncate(&who, 40), 40),
                 truncate(&subject, w.saturating_sub(62).max(20)),
                 dim(&count),
-                dim(&tail)
+                dim(&short_time(s.last_at))
             )
         })
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-/// Decided senders under Blocked and Approved, each with where its decision is kept.
-pub fn decided(list: &[Decided]) -> String {
+/// Decided senders under Blocked and Approved.
+pub fn decided(list: &[Sender]) -> String {
     if list.is_empty() {
         return "No decisions yet".into();
     }
     let mut out = Vec::new();
     for (status, title) in [("blocked", "Blocked"), ("approved", "Approved")] {
-        let rows: Vec<&Decided> = list.iter().filter(|d| d.status == status).collect();
+        let rows: Vec<&Sender> = list.iter().filter(|d| d.status == status).collect();
         if rows.is_empty() {
             continue;
         }
@@ -283,33 +249,11 @@ pub fn decided(list: &[Decided]) -> String {
         }
         out.push(bold(&format!("{title} ({})", rows.len())));
         for d in rows {
-            let agree: Vec<&str> = d
-                .places
-                .iter()
-                .filter(|(_, s)| *s == status)
-                .map(|(p, _)| p.as_str())
-                .collect();
-            let differ: Vec<String> = d
-                .places
-                .iter()
-                .filter(|(_, s)| *s != status)
-                .map(|(p, s)| format!("{p}: {s}"))
-                .collect();
-            let place = if d.disagrees {
-                let mut p = agree.join(", ");
-                if !differ.is_empty() {
-                    p.push_str(&format!(" · {}", differ.join(", ")));
-                }
-                format!("{p}  ← disagrees")
-            } else {
-                "everywhere".into()
-            };
             let when = d.decided_at.map(short_time).unwrap_or_default();
             out.push(format!(
-                "  {}  {}  {}  {}",
+                "  {}  {}  {}",
                 pad(&truncate(&clean_line(&d.email), 36), 36),
                 pad(&truncate(&clean_line(&d.name), 20), 20),
-                pad(&place, 28),
                 dim(&when)
             ));
         }

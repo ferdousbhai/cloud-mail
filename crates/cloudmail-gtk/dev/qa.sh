@@ -9,9 +9,6 @@ set -Eeuo pipefail
 # A directory `<script>.state` beside `<script>.jsonl` is what the app finds in its state directory as it starts (a
 # draft kept from an earlier run), and a file `<script>.state-after` lists the files that must be there once it has
 # quit, one path a line, sorted, with N for each run of digits: a draft's name is the time it was made.
-# Google is the tests' stand-in `gws` (crates/cloudmail/tests/fake-gws), which signs in at once as me@gmail.example
-# and opens no browser. A file `<script>.google` lists the Google sign-ins the other Cloud apps have as the app starts,
-# one a line: `<app's config directory>/<account> <address>`, as in `cloud-calendar/google sam@gmail.example`.
 # A file `<script>.args` holds what the app is started with, one argument a line: the links `cloudmail open` hands it.
 #
 #   dev/qa.sh <app-binary> <script.jsonl>...
@@ -76,17 +73,6 @@ run() {
   chmod 700 "$root/runtime"
   local seed=${script%.jsonl}.state after=${script%.jsonl}.state-after
   [[ ! -d $seed ]] || cp -r -- "$seed/." "$root/state/"
-  # Each sign-in as the stand-in gws keeps one: what its `auth status` says of it, and a key beside it.
-  local google=${script%.jsonl}.google where address
-  if [[ -f $google ]]; then
-    while read -r where address; do
-      [[ -n $where && $where != '#'* ]] || continue
-      mkdir -p "$root/config/${where%/*}/gws/${where##*/}"
-      printf 'key' > "$root/config/${where%/*}/gws/${where##*/}/.encryption_key"
-      printf '{"token_valid": true, "user": "%s", "scopes": ["https://www.googleapis.com/auth/gmail.modify", "https://www.googleapis.com/auth/gmail.settings.basic"]}\n' \
-        "$address" > "$root/config/${where%/*}/gws/${where##*/}/credentials.enc"
-    done < "$google"
-  fi
 
   # What the app is started with, as `cloudmail open <id>` starts it.
   local args=()
@@ -114,9 +100,9 @@ run() {
   done
   [[ -s $root/port ]] || { echo "qa: the stand-in worker did not start" >&2; return 1; }
 
-  # The worker and its token come from the environment, so neither a config file nor a keyring is looked for, and the
-  # stand-in commands keep a linked account from reaching the real services. In the background, waited for: bash runs
-  # a trap only once the foreground command ends, and `timeout` puts the app in a process group Ctrl-C does not reach.
+  # The worker and its token come from the environment, so neither a config file nor a keyring is looked for. In the
+  # background, waited for: bash runs a trap only once the foreground command ends, and `timeout` puts the app in a
+  # process group Ctrl-C does not reach.
   # Broadway has no OpenGL, and WebKit's DMA-BUF renderer warns that it fell back without it, which would fail the run;
   # WebKit's other renderer draws the same message without asking for OpenGL.
   local status=0
@@ -126,8 +112,6 @@ run() {
       HOME="$root/home" XDG_CONFIG_HOME="$root/config" XDG_STATE_HOME="$root/state" XDG_DATA_HOME="$root/data" \
       XDG_CACHE_HOME="$root/cache" XDG_RUNTIME_DIR="$root/runtime" \
       CLOUDMAIL_API_URL="http://127.0.0.1:$(< "$root/port")" CLOUDMAIL_API_TOKEN=qa \
-      CLOUDMAIL_HEY_COMMAND=/usr/bin/false CLOUDMAIL_GWS_COMMAND="$here/../../cloudmail/tests/fake-gws" \
-      CLOUDMAIL_BROWSER=/usr/bin/true \
       WEBKIT_DISABLE_DMABUF_RENDERER=1 GDK_BACKEND=broadway BROADWAY_DISPLAY=":$display" \
       OMUI_QA=1 OMUI_QA_INPUT="127.0.0.1:$port" OMUI_QA_FD=3 \
       timeout "${OMUI_QA_TIMEOUT:-120}" "$app" "${args[@]}" <"$script" 3>"$root/answers"

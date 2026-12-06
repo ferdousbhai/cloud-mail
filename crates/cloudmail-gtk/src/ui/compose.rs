@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use super::{Live, Ui};
-use crate::api::{Address, Attachment, DraftEdit, Mail, OutgoingAttachment, SendRequest, SendResponse};
+use crate::api::{Address, Attachment, Client, DraftEdit, OutgoingAttachment, SendRequest, SendResponse};
 use crate::drafts;
 use crate::util::{self, Draft};
 
@@ -39,11 +39,11 @@ struct Compose {
     save_failed: Cell<bool>,
     /// The message is on its way: the window can be put away, but not edited into another send.
     sending: Cell<bool>,
-    /// The worker and the linked accounts, where the message is sent from and its draft is kept.
-    mail: Mail,
+    /// The worker, where the message is sent from and its draft is kept.
+    client: Client,
     /// The main window, for what it says and shows once this one is done.
     ui: std::rc::Weak<Ui>,
-    /// The draft this is in Drafts (the worker's, or a linked account's own): Send sends that draft, Save draft
+    /// The draft this is in Drafts (the worker's): Send sends that draft, Save draft
     /// changes it and Discard deletes it. None for a message that was never saved there.
     remote: RefCell<Option<String>>,
     /// That draft's files still on it, each a chip before the ones attached here.
@@ -75,7 +75,7 @@ thread_local! {
 }
 
 pub fn open(ui: &Rc<Ui>, draft: Draft) {
-    if ui.mail.is_none() {
+    if ui.client.is_none() {
         return;
     }
     let window = gtk::Window::builder()
@@ -193,7 +193,7 @@ pub fn open(ui: &Rc<Ui>, draft: Draft) {
         save_timer: Default::default(),
         save_failed: Cell::new(false),
         sending: Cell::new(false),
-        mail: ui.mail.clone().expect("checked above"),
+        client: ui.client.clone().expect("checked above"),
         ui: Rc::downgrade(ui),
         remote: RefCell::new(draft.remote.clone()),
         kept: RefCell::new(draft.files.clone()),
@@ -380,30 +380,6 @@ fn fill_from(c: &Compose, ui: &Ui, wanted: Option<&str>) {
             }
         }
     }
-    // A linked account's addresses send through that account; they're labelled with it.
-    let mut via: Vec<Option<String>> = vec![None; options.len()];
-    for (account, a) in ui.account_identities.borrow().iter() {
-        if !options.iter().any(|o| o.email.eq_ignore_ascii_case(&a.email)) {
-            options.push(a.clone());
-            via.push(Some(crate::api::provider::account_label(account)));
-        }
-    }
-    // A reply in a linked account always goes out through it, from its address, even before
-    // that account's addresses have loaded.
-    let account_reply = c
-        .reply_to_message_id
-        .as_deref()
-        .and_then(|id| id.split_once(':'))
-        .map(|(account, _)| account.to_string());
-    if let (Some(account), Some(w)) = (account_reply, wanted.filter(|w| !w.is_empty()))
-        && !options.iter().any(|o| o.email.eq_ignore_ascii_case(w))
-    {
-        options.push(Address {
-            name: None,
-            email: w.to_string(),
-        });
-        via.push(Some(crate::api::provider::account_label(&account)));
-    }
     // Before your mailboxes load, show the wanted address alone; after, only mailboxes can send.
     if let Some(w) = wanted.filter(|w| !w.is_empty())
         && options.is_empty()
@@ -416,16 +392,8 @@ fn fill_from(c: &Compose, ui: &Ui, wanted: Option<&str>) {
             name,
             email: w.to_string(),
         });
-        via.push(None);
     }
-    let labels: Vec<String> = options
-        .iter()
-        .zip(&via)
-        .map(|(a, via)| match via {
-            Some(v) => format!("{}  · {v}", a.formatted()),
-            None => a.formatted(),
-        })
-        .collect();
+    let labels: Vec<String> = options.iter().map(Address::formatted).collect();
     let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
     c.from.set_model(Some(&gtk::StringList::new(&refs)));
     let selected = wanted
@@ -475,7 +443,7 @@ fn request(c: &Compose) -> SendRequest {
 }
 
 /// What the window changed of the draft it was opened from, and nothing else: a field left alone is not sent, so
-/// what the window does not show (Bcc) or shows otherwise than the account keeps it stays as it is there.
+/// what the window does not show (Bcc) or shows otherwise than the worker keeps it stays as it is there.
 fn changes(c: &Compose) -> DraftEdit {
     let now = fields(c);
     let was = c.initial.borrow();
@@ -508,21 +476,18 @@ fn adopt(c: &Rc<Compose>, saved: &crate::api::Draft) {
 }
 
 /// Sends the draft in Drafts, with what the window changed saved to it first. The draft as saved comes back even
-/// when the send then fails, since its ID may have changed (iCloud Mail's does).
-fn send_saved(mail: &Mail, id: String, edit: &DraftEdit) -> (Option<crate::api::Draft>, Result<SendResponse, String>) {
+/// when the send then fails: the window stays open on it.
+fn send_saved(
+    client: &Client,
+    id: String,
+    edit: &DraftEdit,
+) -> (Option<crate::api::Draft>, Result<SendResponse, String>) {
     if edit.is_empty() {
-        return (None, mail.send_draft(&id).map_err(|e| e.to_string()));
+        return (None, client.send_draft(&id).map_err(|e| e.to_string()));
     }
-    match mail.update_draft(&id, edit) {
+    match client.update_draft(&id, edit) {
         Ok(saved) => {
-            let sent = mail.send_draft(&saved.id).map_err(|e| e.to_string());
-            // The window stays open on a failed send, and takes a file off the draft by its ID, which iCloud Mail's
-            // answer to a save does not carry: the draft is read again for them.
-            let saved = if sent.is_err() && saved.attachments.iter().any(|a| a.id.is_empty()) {
-                mail.draft(&saved.id).unwrap_or(saved)
-            } else {
-                saved
-            };
+            let sent = client.send_draft(&saved.id).map_err(|e| e.to_string());
             (Some(saved), sent)
         }
         Err(e) => (None, Err(e.to_string())),
@@ -538,7 +503,7 @@ fn send_message(c: &Rc<Compose>, ui: &Rc<Ui>) {
     if !c.send.is_sensitive() {
         return;
     }
-    let Some(mail) = ui.mail.clone() else { return };
+    let Some(client) = ui.client.clone() else { return };
     let to = util::split_addresses(&c.to.text());
     if to.is_empty() {
         c.error.set(|| tr("Add at least one recipient."));
@@ -562,8 +527,8 @@ fn send_message(c: &Rc<Compose>, ui: &Rc<Ui>) {
     util::write(
         move || {
             Ok::<_, String>(match draft {
-                Some((id, edit)) => send_saved(&mail, id, &edit),
-                None => (None, mail.send(&req).map_err(|e| e.to_string())),
+                Some((id, edit)) => send_saved(&client, id, &edit),
+                None => (None, client.send(&req).map_err(|e| e.to_string())),
             })
         },
         clone!(
@@ -653,7 +618,7 @@ fn save_to_drafts(c: &Rc<Compose>) {
     if c.saving.replace(true) {
         return;
     }
-    let mail = c.mail.clone();
+    let client = c.client.clone();
     let req = request(c);
     let draft = c.remote.borrow().clone().map(|id| (id, changes(c)));
     c.error.set_plain("");
@@ -662,8 +627,8 @@ fn save_to_drafts(c: &Rc<Compose>) {
     relabel(c);
     util::write(
         move || match draft {
-            Some((id, edit)) => mail.update_draft(&id, &edit),
-            None => mail.create_draft(&req),
+            Some((id, edit)) => client.update_draft(&id, &edit),
+            None => client.create_draft(&req),
         },
         clone!(
             #[strong]
@@ -697,10 +662,10 @@ fn discard(c: &Rc<Compose>) {
     forget_draft(c);
     c.window.destroy();
     let Some(id) = c.remote.borrow().clone() else { return };
-    let mail = c.mail.clone();
+    let client = c.client.clone();
     let ui = c.ui.clone();
     util::write(
-        move || mail.delete_draft(&id),
+        move || client.delete_draft(&id),
         move |result: Result<(), String>| {
             let Some(ui) = ui.upgrade() else { return };
             match result {
@@ -782,7 +747,7 @@ thread_local! {
 /// a main window opened again later in the same run would otherwise open the drafts of windows that are still up,
 /// or of a message that is on its way.
 pub fn restore(ui: &Rc<Ui>) {
-    if ui.mail.is_none() || RESTORED.replace(true) {
+    if ui.client.is_none() || RESTORED.replace(true) {
         return;
     }
     let drafts = drafts::Store::open().map(|store| store.load()).unwrap_or_default();

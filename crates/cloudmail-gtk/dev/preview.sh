@@ -126,10 +126,8 @@ for _ in {1..50}; do
   sleep 0.1
 done
 [[ -s $root/port ]] || { echo "preview: the stand-in worker did not start" >&2; exit 1; }
-# The worker and its token come from the environment, so neither a config file nor a keyring is looked for; and the
-# stand-in commands keep a linked account, were one configured, from reaching the real services.
+# The worker and its token come from the environment, so neither a config file nor a keyring is looked for.
 export CLOUDMAIL_API_URL="http://127.0.0.1:$(< "$root/port")" CLOUDMAIL_API_TOKEN=preview
-export CLOUDMAIL_HEY_COMMAND=/usr/bin/false CLOUDMAIL_GWS_COMMAND=/usr/bin/false CLOUDMAIL_BROWSER=/usr/bin/true
 
 printf '%s\n' \
   "hl.monitor({ output = \"\", mode = \"${CLOUDMAIL_PREVIEW_SIZE:-1400x900}@60\", position = \"auto\", scale = 1 })" \

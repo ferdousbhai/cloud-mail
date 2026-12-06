@@ -132,7 +132,7 @@ test("a draft needs no recipient until it is sent, and says which draft is missi
   }
   // So is an ID that could be none of this worker's: another account's, a mistyped one, an empty one. A plain "not
   // found" would read as a worker from before drafts.
-  for (const id of ["hey%3Adraft%3A5", "my%20draft", "d_abc.", "", "d_1/send/again"]) {
+  for (const id of ["other%3Adraft%3A5", "my%20draft", "d_abc.", "", "d_1/send/again"]) {
     for (const method of ["GET", "PATCH", "DELETE"]) {
       expect(await api(method, `/api/drafts/${id}`, method === "PATCH" ? {} : undefined)).toEqual({ status: 404, body: { error: "draft not found" } });
     }

@@ -9,10 +9,7 @@ say yes or no, once, for that sender.
   and later mail from them goes there too. Nothing is bounced, so the sender can't tell. Changed
   your mind? Approve them, and their blocked mail comes back to the Inbox, unread.
 
-`cloudmail screener` lists who's waiting; `cloudmail senders` lists everyone you've already decided on,
-and where each decision is kept: your worker, Gmail's filters, iCloud Mail's rules. A sender
-decided differently in two places (say, unblocked on icloud.com) is marked; deciding again records
-it everywhere. A block anywhere wins.
+`cloudmail screener` lists who's waiting; `cloudmail senders` lists everyone you've already decided on.
 
 ## Who skips it
 
@@ -38,14 +35,3 @@ The same rules stop a sender who is still waiting from slipping into a conversat
 until you say yes, their mail only adds to their own Screener thread.
 
 A domain with no working SPF or DKIM therefore waits in the Screener every time. That's on purpose.
-
-## Linked accounts
-
-HEY has its own Screener, and Cloudmail shows it as is: a sender waiting in both shows once, and one
-decision covers both. Gmail and iCloud Mail have no Screener, so Cloudmail gives them one and keeps
-its decisions in the accounts themselves: Gmail filters and iCloud Mail rules, so a "no" keeps that
-sender's later mail out of the Inbox on your phone too, with or without a worker. One decision per
-sender, wherever their mail comes. The forged-sender checks above are for mail your worker
-receives; Gmail and iCloud Mail mail is screened by its From address. Linking an account screens in the people it already corresponds
-with, without overriding a "no" you've already given. Details:
-[linked-accounts.md](linked-accounts.md#one-screener-for-gmail-and-icloud-mail).

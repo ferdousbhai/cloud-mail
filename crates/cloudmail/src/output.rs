@@ -52,13 +52,9 @@ impl Kind {
             Kind::Usage => {
                 "invalid arguments, a destructive command run without --yes, or a request the worker rejected"
             }
-            Kind::Auth => {
-                "not configured, the API token was rejected, the Cloudflare CLI (cf) isn't logged in, or a linked account (HEY, Gmail) isn't signed in"
-            }
+            Kind::Auth => "not configured, the API token was rejected, or the Cloudflare CLI (cf) isn't logged in",
             Kind::NotFound => "the thread, message, attachment, mailbox or sender does not exist",
-            Kind::Unavailable => {
-                "the worker could not be reached or returned an error, or a linked account's CLI is missing or failed"
-            }
+            Kind::Unavailable => "the worker could not be reached or returned an error",
             Kind::Other => "any other failure (local I/O, a setup step, a cancelled confirmation or editor)",
         }
     }
@@ -385,9 +381,7 @@ impl From<ApiError> for CliError {
         let (kind, hint) = match e.kind {
             ErrorKind::Config => (
                 Kind::Auth,
-                Some(
-                    "invited? `cloudmail connect <invite link>`; your own deployment: `cloudmail setup`; only Gmail, iCloud Mail or HEY: `cloudmail account add`",
-                ),
+                Some("invited? `cloudmail connect <invite link>`; your own deployment: `cloudmail setup`"),
             ),
             ErrorKind::Unauthorized => (
                 Kind::Auth,
@@ -402,9 +396,6 @@ impl From<ApiError> for CliError {
                 Some("check api_url with `cloudmail config show` and your connection"),
             ),
             ErrorKind::Api | ErrorKind::Decode | ErrorKind::WorkerOutdated => (Kind::Unavailable, None),
-            // The message already says which account and what to run.
-            ErrorKind::AccountAuth => (Kind::Auth, None),
-            ErrorKind::AccountUnavailable => (Kind::Unavailable, Some("see `cloudmail account list`")),
         };
         let mut err = CliError::new(e.kind.code(), kind, e.message);
         err.hint = hint.map(str::to_string);
@@ -419,26 +410,6 @@ impl From<std::io::Error> for CliError {
 }
 
 pub type CliResult<T = Response> = Result<T, CliError>;
-
-impl Response {
-    /// Records linked-account failures the command carried on past: `meta.warnings` in JSON, a
-    /// line each on stderr for people.
-    pub fn warnings(self, warnings: &[cloudmail_api::AccountWarning], mode: Mode) -> Self {
-        if warnings.is_empty() {
-            return self;
-        }
-        if !mode.is_machine() {
-            for w in warnings {
-                // The message already names the account ("HEY: …", "Gmail: …").
-                eprintln!(
-                    "{}",
-                    terminal_safe(&format!("warning: {} (showing the rest)", w.message))
-                );
-            }
-        }
-        self.meta("warnings", warnings)
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -494,8 +465,6 @@ mod tests {
         assert_eq!(e.kind, Kind::Usage);
         let e: CliError = ApiError::new(ErrorKind::Network, "refused").into();
         assert_eq!(e.kind, Kind::Unavailable);
-        let e2: CliError = ApiError::new(ErrorKind::AccountAuth, "HEY: not signed in").into();
-        assert_eq!((e2.kind, e2.code.as_str()), (Kind::Auth, "account_unauthorized"));
         let j = e.json();
         assert_eq!(j["ok"], false);
         assert_eq!(j["error"]["code"], "network_error");

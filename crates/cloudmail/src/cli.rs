@@ -5,8 +5,8 @@ use std::path::PathBuf;
 #[command(
     name = "cloudmail",
     version,
-    about = "Email on your own domains, plus Gmail, iCloud Mail and HEY, from the terminal",
-    long_about = "cloudmail reads, screens and sends mail through your cloudmail worker (Cloudflare Email Service) and any linked HEY, Gmail and iCloud Mail accounts.\n\
+    about = "Email on your own domains, from the terminal",
+    long_about = "cloudmail reads, screens and sends mail through your cloudmail worker (Cloudflare Email Service).\n\
                   Output is human-readable on a terminal and a JSON envelope when piped; see `cloudmail help output`.",
     disable_help_subcommand = true
 )]
@@ -42,7 +42,7 @@ pub struct GlobalArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    /// Get started: connect with an invite, set up your own domains, link Gmail, iCloud Mail and HEY (asks at a terminal; agents pass flags)
+    /// Get started: connect with an invite, set up your own domains (asks at a terminal; agents pass flags)
     Init(InitArgs),
     /// Show configuration, worker health and mailbox counts
     Status,
@@ -67,7 +67,7 @@ pub enum Command {
 
     /// List senders waiting in the Screener, or screen them in or out
     Screener(ScreenerArgs),
-    /// List everyone you've screened in or out, and where each decision is kept (worker, Gmail, iCloud Mail)
+    /// List everyone you've screened in or out
     Senders(SendersArgs),
 
     /// Write and send a new message
@@ -106,9 +106,6 @@ pub enum Command {
     /// View or change the local config file
     #[command(subcommand)]
     Config(ConfigCommand),
-    /// Link other mail accounts (HEY, Gmail, iCloud Mail) so their mail shows next to yours
-    #[command(subcommand)]
-    Account(AccountCommand),
 
     /// Deploy (or update) your own mail service on Cloudflare: `cloudmail setup you@yourdomain.com` (invited? use `connect`)
     Setup(SetupArgs),
@@ -174,18 +171,6 @@ pub enum Folder {
     Blocked,
     /// Every folder except blocked
     All,
-    /// HEY's The Feed (needs `cloudmail account add hey`)
-    #[value(hide = true)]
-    Feed,
-    /// HEY's Paper Trail, which also stands in for HEY's Archive
-    #[value(hide = true)]
-    PaperTrail,
-    /// HEY's Set Aside
-    #[value(hide = true)]
-    SetAside,
-    /// HEY's Reply Later
-    #[value(hide = true)]
-    ReplyLater,
 }
 
 impl Folder {
@@ -197,16 +182,7 @@ impl Folder {
             Folder::Sent => "sent",
             Folder::Blocked => "blocked",
             Folder::All => "all",
-            Folder::Feed => "feed",
-            Folder::PaperTrail => "paper_trail",
-            Folder::SetAside => "set_aside",
-            Folder::ReplyLater => "reply_later",
         }
-    }
-
-    /// The name on the command line (`paper-trail`), for breadcrumbs.
-    pub fn arg(self) -> String {
-        self.as_str().replace('_', "-")
     }
 }
 
@@ -268,7 +244,7 @@ impl SearchFolder {
     }
 }
 
-/// Kinds of attached file, by HEY's names.
+/// Kinds of attached file.
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
 #[value(rename_all = "snake_case")]
 pub enum AttachmentKind {
@@ -304,7 +280,7 @@ impl AttachmentKind {
 pub enum ThreadCommand {
     /// Show every message in a thread (does not mark it read unless --mark-read)
     Read {
-        /// Thread ID (t_…, or hey:… / gmail:… / icloud:… for a linked account)
+        /// Thread ID (t_…)
         id: String,
         /// Output the original HTML bodies instead of plain text
         #[arg(long)]
@@ -333,12 +309,11 @@ pub enum ThreadCommand {
         #[arg(required = true, num_args = 1..)]
         ids: Vec<String>,
     },
-    /// Delete threads: your own mail permanently (messages and attachments); a linked account's
-    /// (Gmail, iCloud Mail, HEY) goes to its own Trash
+    /// Delete threads permanently (messages and attachments)
     Delete {
         #[arg(required = true, num_args = 1..)]
         ids: Vec<String>,
-        /// Confirm a permanent delete without prompting (required when not on a terminal)
+        /// Confirm without prompting (required when not on a terminal)
         #[arg(long, short = 'y')]
         yes: bool,
     },
@@ -356,13 +331,13 @@ pub enum ScreenerCommand {
     List,
     /// Screen senders in: their mail moves to the Inbox, future mail goes straight there
     Approve {
-        /// Addresses (decided everywhere the sender waits), or a linked account's sender ID (hey:…)
+        /// Their addresses
         #[arg(required = true, num_args = 1..)]
         emails: Vec<String>,
     },
     /// Screen senders out: their mail is hidden in Blocked (undo with approve)
     Block {
-        /// Addresses (decided everywhere the sender waits), or a linked account's sender ID (hey:…)
+        /// Their addresses
         #[arg(required = true, num_args = 1..)]
         emails: Vec<String>,
     },
@@ -376,12 +351,6 @@ pub struct SendersArgs {
     /// Only senders whose address or name contains this
     #[arg(long, value_name = "TEXT")]
     pub search: Option<String>,
-    /// Only what one place keeps: `worker`, or a linked account's name (see `cloudmail account list`)
-    #[arg(long, value_name = "NAME")]
-    pub account: Option<String>,
-    /// Only senders whose decision differs between places (or is missing from one)
-    #[arg(long)]
-    pub disagreeing: bool,
 }
 
 #[derive(ValueEnum, Debug, Clone, Copy)]
@@ -418,8 +387,7 @@ pub struct ComposeArgs {
     pub cc: Vec<String>,
     #[arg(long, num_args = 1..)]
     pub bcc: Vec<String>,
-    /// One of your mailboxes (see `cloudmail mailbox list`), or a linked account's address (sent
-    /// through that account); defaults to your first mailbox
+    /// One of your mailboxes (see `cloudmail mailbox list`); defaults to your first mailbox
     #[arg(long)]
     pub from: Option<String>,
     #[arg(long, short = 's', required = true)]
@@ -436,7 +404,7 @@ pub struct ComposeArgs {
 
 #[derive(Args, Debug)]
 pub struct ReplyArgs {
-    /// Thread ID (t_…, or hey:… / gmail:… / icloud:… to reply through that account)
+    /// Thread ID (t_…)
     pub thread_id: String,
     /// Reply to everyone on the latest message (your own addresses are left out)
     #[arg(long, short = 'a')]
@@ -461,11 +429,11 @@ pub struct ReplyArgs {
 pub enum DraftCommand {
     /// Save a new message, or a reply (--reply-to), as a draft; nothing is sent
     Create(DraftCreateArgs),
-    /// List drafts, newest first: your linked accounts' own and your worker's
+    /// List drafts, newest first
     List,
     /// Show a draft whole: who it is to, its text and its files
     Show {
-        /// Draft ID (d_…, or gmail:draft:… / hey:draft:… / icloud:draft:… for a linked account's)
+        /// Draft ID (d_…)
         id: String,
     },
     /// Change a draft: only what you name changes
@@ -494,8 +462,7 @@ pub struct DraftCreateArgs {
     pub cc: Vec<String>,
     #[arg(long, num_args = 1..)]
     pub bcc: Vec<String>,
-    /// One of your mailboxes, or a linked account's address: the draft is then kept in that account's
-    /// own drafts (Gmail, iCloud Mail, HEY), where its other apps show it too
+    /// One of your mailboxes; defaults to your first mailbox
     #[arg(long)]
     pub from: Option<String>,
     #[arg(long, short = 's')]
@@ -529,7 +496,7 @@ pub struct DraftEditArgs {
     /// Replace the Bcc recipients; --bcc "" clears them
     #[arg(long, num_args = 1..)]
     pub bcc: Option<Vec<String>>,
-    /// Send it from another of the same account's addresses
+    /// Send it from another of your mailboxes
     #[arg(long)]
     pub from: Option<String>,
     #[arg(long, short = 's')]
@@ -549,12 +516,12 @@ pub struct DraftEditArgs {
 pub enum AttachmentCommand {
     /// List the attachments in a thread
     List {
-        /// Thread ID (t_…, hey:… or gmail:…)
+        /// Thread ID (t_…)
         thread_id: String,
     },
     /// Download an attachment
     Save {
-        /// Attachment ID (a_…, hey:…, gmail:… or icloud:…)
+        /// Attachment ID (a_…)
         id: String,
         /// Output file or directory (- for stdout); defaults to the attachment's name in the current directory
         #[arg(long, short = 'o')]
@@ -725,9 +692,8 @@ pub enum MachineCommand {
 
 #[derive(Args, Debug)]
 pub struct OpenArgs {
-    /// What to show: a thread's ID (t_…, or hey:… / gmail:… / icloud:… for a linked account's), which opens in the
-    /// window; a draft's (d_…, or gmail:draft:… / hey:draft:… / icloud:draft:…), which opens in the composer; a
-    /// mailto: link to write to, as a browser passes one; or cloudmail:screener
+    /// What to show: a thread's ID (t_…), which opens in the window; a draft's (d_…), which opens in the composer;
+    /// a mailto: link to write to, as a browser passes one; or cloudmail:screener
     #[arg(value_name = "ID|LINK")]
     pub links: Vec<String>,
 }
@@ -780,9 +746,6 @@ pub struct InitArgs {
     /// Connect to someone's worker with the invite link they sent you
     #[arg(long, value_name = "INVITE LINK", conflicts_with = "mailboxes")]
     pub connect: Option<String>,
-    /// Link these accounts: hey, gmail, icloud, comma-separated, or `all` (every one ready here); a sign-in opens on this desktop when needed
-    #[arg(long, value_delimiter = ',', value_name = "PROVIDER")]
-    pub link: Vec<String>,
     /// Setup: move domains that receive mail elsewhere and take over existing routing rules without asking
     #[arg(long, short = 'y')]
     pub yes: bool,
@@ -827,52 +790,4 @@ pub struct SetupArgs {
     /// Command used to run the Cloudflare CLI (cf)
     #[arg(long = "cf", default_value = "npx cf", hide = true)]
     pub cf: String,
-}
-
-#[derive(Subcommand, Debug)]
-pub enum AccountCommand {
-    /// Show your worker and every linked account, with whether each is signed in
-    List,
-    /// Link an account: `cloudmail account add hey`, `… add gmail` (one browser sign-in if needed) or `… add icloud` (icloud-session's sign-in window if needed)
-    Add {
-        /// Provider to link (hey, gmail, icloud)
-        provider: String,
-        /// Name for the account, which prefixes its IDs (default: the provider)
-        #[arg(long)]
-        name: Option<String>,
-        /// The provider's CLI, when it isn't on PATH under its usual name
-        #[arg(long, value_name = "PATH")]
-        command: Option<String>,
-        /// HEY: only this one of its linked accounts (a `hey account list` ID; default: all)
-        #[arg(long, value_name = "ID")]
-        account: Option<String>,
-        /// Gmail: the address the account is for, when Cloud Calendar or Cloud Contacts is signed in to several
-        #[arg(long, value_name = "ADDRESS")]
-        address: Option<String>,
-        /// Gmail: sign in in the browser even when Cloud Calendar's or Cloud Contacts' sign-in could be used
-        #[arg(long)]
-        browser: bool,
-        /// Gmail: sign in with this Google OAuth client (a Desktop app client) instead of cloudmail's own
-        #[arg(long, value_name = "ID", requires = "client_secret")]
-        client_id: Option<String>,
-        /// Gmail: the secret of --client-id
-        #[arg(long, value_name = "SECRET", requires = "client_id")]
-        client_secret: Option<String>,
-        /// Don't start a browser sign-in even on a terminal; fail if not signed in
-        #[arg(long, conflicts_with = "login")]
-        no_login: bool,
-        /// Start the sign-in when needed even without a terminal (for a script that shows the browser or window)
-        #[arg(long)]
-        login: bool,
-    },
-    /// Sign a linked account in again, when its sign-in expired or was revoked (a browser sign-in; iCloud: icloud-session's window)
-    Login {
-        /// Account name (see `cloudmail account list`)
-        name: String,
-    },
-    /// Unlink an account (nothing changes in the account itself; Cloudmail's own Gmail sign-in is removed)
-    Remove {
-        /// Account name (see `cloudmail account list`)
-        name: String,
-    },
 }

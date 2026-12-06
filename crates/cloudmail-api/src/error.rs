@@ -17,10 +17,6 @@ pub enum ErrorKind {
     Decode,
     /// The worker is older than this client and lacks what was asked of it.
     WorkerOutdated,
-    /// A linked account (HEY, …) needs signing in again.
-    AccountAuth,
-    /// A linked account's tool is missing, failed, or answered something unexpected.
-    AccountUnavailable,
 }
 
 impl ErrorKind {
@@ -35,8 +31,6 @@ impl ErrorKind {
             ErrorKind::Network => "network_error",
             ErrorKind::Decode => "bad_response",
             ErrorKind::WorkerOutdated => "worker_outdated",
-            ErrorKind::AccountAuth => "account_unauthorized",
-            ErrorKind::AccountUnavailable => "account_unavailable",
         }
     }
 }

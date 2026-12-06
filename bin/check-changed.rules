@@ -16,12 +16,12 @@ groups: rust qa worker
 # Three crates built as one: Cargo is given all of them at once so that the library is compiled a single time, and
 # the QA's build is of all three too. A new crate has no line here, and runs everything until it has.
 crates/cloudmail-api/*                    rust qa
-crates/cloudmail/*                        rust qa  # tests/fake-gws is also the Google the app's QA signs in to
+crates/cloudmail/*                        rust qa
 crates/cloudmail-gtk/Cargo.toml           rust qa
 crates/cloudmail-gtk/src/*                rust qa
 crates/cloudmail-gtk/data/*               rust qa  # no crate reads them (the package installs them); with the crate, to be safe
 
-# The app's QA's own: its scripts with their state directories and Google sign-ins, and the stand-in worker. The
+# The app's QA's own: its scripts with their state directories, and the stand-in worker. The
 # stand-in Danish (dev/qa/da.json) is compiled into the app under feature `qa` alone, which only the QA's build has.
 crates/cloudmail-gtk/dev/qa.sh            qa
 crates/cloudmail-gtk/dev/qa/*             qa
@@ -63,6 +63,7 @@ bin/check-plugin                          nothing
 AGENTS.md                                 nothing
 CLAUDE.md                                 nothing
 CONTRIBUTING.md                           nothing
+CHANGELOG.md                              nothing
 SHARED_SUPPORT.md                         nothing
 THIRD_PARTY_NOTICES.md                    nothing
 LICENSE                                   nothing

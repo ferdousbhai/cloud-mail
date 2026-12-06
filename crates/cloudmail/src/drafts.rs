@@ -1,6 +1,5 @@
 //! Drafts: a message written and kept, which nothing sends until `draft send` (or the app's Send) is asked for.
-//! A draft lives where its account keeps drafts (Gmail's Drafts, HEY's, iCloud Mail's Drafts mailbox), so the
-//! account's other apps show it too, and in the worker for your own domains.
+//! A draft is kept in the worker.
 
 use serde_json::json;
 
@@ -61,7 +60,7 @@ fn draft_crumbs(id: &str) -> Vec<output::Breadcrumb> {
 
 fn create(ctx: &Ctx, a: &DraftCreateArgs) -> CliResult {
     let files = attachments(&a.attach)?;
-    let mail = ctx.mail()?;
+    let client = ctx.client()?;
     let mut req = match &a.reply_to {
         Some(thread_id) => {
             let wanted = ReplyTo {
@@ -70,7 +69,7 @@ fn create(ctx: &Ctx, a: &DraftCreateArgs) -> CliResult {
                 from: a.from.as_deref(),
                 no_quote: a.no_quote,
             };
-            let mut req = reply_request(mail, &wanted, &a.body, "the reply is empty; nothing saved")?;
+            let mut req = reply_request(client, &wanted, &a.body, "the reply is empty; nothing saved")?;
             // A reply is addressed by what it answers; anyone named is added, and a subject replaces its own.
             if !a.to.is_empty() {
                 req.to = addresses(&a.to);
@@ -101,7 +100,7 @@ fn create(ctx: &Ctx, a: &DraftCreateArgs) -> CliResult {
     };
     req.attachments = files;
     let n = req.attachments.len();
-    let saved = mail.create_draft(&req)?;
+    let saved = client.create_draft(&req)?;
     let summary = clean_line(&format!(
         "Draft saved, not sent: \"{}\" {}{} ({})",
         saved.subject,
@@ -117,10 +116,10 @@ fn create(ctx: &Ctx, a: &DraftCreateArgs) -> CliResult {
 }
 
 fn list(ctx: &Ctx) -> CliResult {
-    let (drafts, warnings) = ctx.mail()?.drafts()?;
+    let drafts = ctx.client()?.drafts()?;
     sources::say_drafts(How::Listed, &drafts);
     let rows: Vec<_> = drafts.iter().map(Draft::summary).collect();
-    // A listing gives each draft's first words (HEY and iCloud Mail list no more); `draft show` reads one whole.
+    // A listing gives each draft's first words; `draft show` reads one whole.
     let data: Vec<serde_json::Value> = drafts
         .iter()
         .zip(&rows)
@@ -185,12 +184,11 @@ fn list(ctx: &Ctx) -> CliResult {
         .human(human)
         .markdown(markdown)
         .ids(drafts.iter().map(|d| d.id.clone()).collect())
-        .crumbs(crumbs)
-        .warnings(&warnings, ctx.mode))
+        .crumbs(crumbs))
 }
 
 fn show(ctx: &Ctx, id: &str) -> CliResult {
-    let d = ctx.mail()?.draft(id).map_err(missing("draft", id, LIST_HINT))?;
+    let d = ctx.client()?.draft(id).map_err(missing("draft", id, LIST_HINT))?;
     sources::say_drafts(How::Read, std::slice::from_ref(&d));
     let summary = clean_line(&format!(
         "Draft \"{}\" {}{}, not sent",
@@ -212,10 +210,6 @@ fn show_human(d: &Draft) -> String {
         d.subject.as_str()
     };
     let mut head = vec![d.id.clone(), "draft".into()];
-    let account = render::account_tag(d.account.as_deref());
-    if !account.is_empty() {
-        head.push(account);
-    }
     if d.updated_at > 0 {
         head.push(format!("saved {}", long_time(d.updated_at)));
     }
@@ -271,7 +265,7 @@ fn show_markdown(d: &Draft) -> String {
 
 fn edit(ctx: &Ctx, a: &DraftEditArgs) -> CliResult {
     let files = attachments(&a.attach)?;
-    let mail = ctx.mail()?;
+    let client = ctx.client()?;
     // Only a body that was named replaces the text: stdin is read for `-m -` alone.
     let text = if a.body.message.is_some() || a.body.message_file.is_some() {
         let (text, _) = body(&a.body, "")?;
@@ -286,7 +280,7 @@ fn edit(ctx: &Ctx, a: &DraftEditArgs) -> CliResult {
     let keep = if a.detach.is_empty() {
         None
     } else {
-        let now = mail.draft(&a.id).map_err(missing("draft", &a.id, LIST_HINT))?;
+        let now = client.draft(&a.id).map_err(missing("draft", &a.id, LIST_HINT))?;
         if let Some(name) = a
             .detach
             .iter()
@@ -324,19 +318,15 @@ fn edit(ctx: &Ctx, a: &DraftEditArgs) -> CliResult {
             "name what changes: --to, --cc, --bcc, --from, --subject, -m <text>, --attach <file>, --detach <name>",
         ));
     }
-    let saved = mail
+    let saved = client
         .update_draft(&a.id, &change)
         .map_err(missing("draft", &a.id, LIST_HINT))?;
-    let mut summary = clean_line(&format!(
+    let summary = clean_line(&format!(
         "Draft changed, not sent: \"{}\" {} ({})",
         saved.subject,
         to_text(&saved),
         saved.id
     ));
-    if saved.id != a.id {
-        // iCloud Mail saves a changed draft as a new message.
-        summary.push_str(&format!("; its ID was {}", a.id));
-    }
     Ok(Response::new(&saved, summary)
         .human(show_human(&saved))
         .markdown(show_markdown(&saved))
@@ -345,7 +335,7 @@ fn edit(ctx: &Ctx, a: &DraftEditArgs) -> CliResult {
 }
 
 fn send(ctx: &Ctx, id: &str) -> CliResult {
-    let resp = ctx.mail()?.send_draft(id).map_err(|e| {
+    let resp = ctx.client()?.send_draft(id).map_err(|e| {
         let no_recipient = e.kind == ErrorKind::BadRequest && e.message.contains("no recipient");
         let err = missing("draft", id, LIST_HINT)(e);
         if no_recipient {
@@ -378,12 +368,12 @@ fn send(ctx: &Ctx, id: &str) -> CliResult {
 }
 
 fn delete(ctx: &Ctx, ids: &[String], yes: bool) -> CliResult {
-    let mail = ctx.mail()?;
+    let client = ctx.client()?;
     confirm(yes, &format!("Delete {}?", plural(ids.len(), "draft")))?;
     let mut done = Vec::new();
     let mut failed = Vec::new();
     for id in ids {
-        match mail.delete_draft(id) {
+        match client.delete_draft(id) {
             Ok(()) => done.push(id.clone()),
             Err(e) => failed.push((id.clone(), e)),
         }

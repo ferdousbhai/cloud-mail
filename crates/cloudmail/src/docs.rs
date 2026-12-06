@@ -15,10 +15,8 @@ pub const EXAMPLES: &[(&str, &[&str])] = &[
         &[
             "cloudmail init",
             "cloudmail init --json",
-            "cloudmail init --link all",
-            "cloudmail init --link gmail,hey --json",
             "cloudmail init --connect https://cloudmail.example.workers.dev/invite/inv_…",
-            "cloudmail init hi@example.com support@example.com:direct --link icloud --yes --json",
+            "cloudmail init hi@example.com support@example.com:direct --yes --json",
         ],
     ),
     ("status", &["cloudmail status", "cloudmail status --json"]),
@@ -94,8 +92,7 @@ pub const EXAMPLES: &[(&str, &[&str])] = &[
         &[
             "cloudmail senders",
             "cloudmail senders --status blocked --search example.com",
-            "cloudmail senders --disagreeing --json",
-            "cloudmail senders --account gmail",
+            "cloudmail senders --json",
         ],
     ),
     (
@@ -129,7 +126,7 @@ pub const EXAMPLES: &[(&str, &[&str])] = &[
         &[
             "cloudmail draft create --to alice@example.com --subject \"Lunch?\" -m \"Tuesday at noon?\"",
             "cloudmail draft create --reply-to t_ad7e6e0b172e481aaa3c -m \"Thursday works.\"",
-            "cloudmail draft create --from you@gmail.com --to bob@x.com --subject Invoice --message-file body.txt --attach invoice.pdf",
+            "cloudmail draft create --from support@example.com --to bob@x.com --subject Invoice --message-file body.txt --attach invoice.pdf",
             "cloudmail draft create --subject \"Board update\" -m \"Numbers to follow.\" --json",
         ],
     ),
@@ -145,7 +142,7 @@ pub const EXAMPLES: &[(&str, &[&str])] = &[
         "draft show",
         &[
             "cloudmail draft show d_5c1f0e9a7b3d4c2e8f60",
-            "cloudmail draft show gmail:draft:r-8412345678901234567 --json",
+            "cloudmail draft show d_5c1f0e9a7b3d4c2e8f60 --json",
         ],
     ),
     (
@@ -255,8 +252,7 @@ pub const EXAMPLES: &[(&str, &[&str])] = &[
         &[
             "cloudmail open",
             "cloudmail open t_4f0c2a9be1d34c7a8b10",
-            "cloudmail open hey:1234567:89012",
-            "cloudmail open gmail:draft:r-8412345678901234567",
+            "cloudmail open d_5c1f0e9a7b3d4c2e8f60",
             "cloudmail open 'mailto:sam@example.com?subject=Lake%20photos'",
             "cloudmail open cloudmail:screener",
         ],
@@ -284,47 +280,11 @@ pub const EXAMPLES: &[(&str, &[&str])] = &[
         ],
     ),
     ("config path", &["cloudmail config path"]),
-    ("account", &["cloudmail account list"]),
-    (
-        "account list",
-        &["cloudmail account list", "cloudmail account list --json"],
-    ),
-    (
-        "account add",
-        &[
-            "cloudmail account add gmail",
-            "cloudmail account add gmail --name work",
-            "cloudmail account add gmail --name work --address you@work.example",
-            "cloudmail account add gmail --name other --browser",
-            "cloudmail account add gmail --client-id 123-abc.apps.googleusercontent.com --client-secret GOCSPX-xyz",
-            "cloudmail account add hey",
-            "cloudmail account add hey --command ~/.local/bin/hey",
-            "cloudmail account add hey --no-login --json",
-            "cloudmail account add icloud",
-            "cloudmail account add icloud --no-login --json",
-        ],
-    ),
-    (
-        "account login",
-        &[
-            "cloudmail account login gmail",
-            "cloudmail account login hey",
-            "cloudmail account login icloud",
-        ],
-    ),
-    (
-        "account remove",
-        &[
-            "cloudmail account remove gmail",
-            "cloudmail account remove hey",
-            "cloudmail account remove icloud",
-        ],
-    ),
     (
         "setup",
         &[
             "cloudmail setup hi@example.com",
-            "cloudmail setup hi@example.com support@example.com:direct --forward-to me@gmail.com",
+            "cloudmail setup hi@example.com support@example.com:direct --forward-to me@example.net",
             "cloudmail setup hi@example.com --dry-run",
             "cloudmail setup hi@example.com --yes --account 0123456789abcdef0123456789abcdef --json",
         ],
@@ -390,7 +350,7 @@ pub const GROUPS: &[(&str, &[(&str, &str)])] = &[
     (
         "ORGANIZE",
         &[
-            ("senders", "List everyone screened in or out, and where"),
+            ("senders", "List everyone screened in or out"),
             ("mailbox", "Manage the addresses you receive and send at"),
             ("settings", "View and change worker settings (forwarding)"),
         ],
@@ -398,9 +358,8 @@ pub const GROUPS: &[(&str, &[(&str, &str)])] = &[
     (
         "ACCOUNT & SYSTEM",
         &[
-            ("init", "Get started: an invite, your own domains, linked accounts"),
+            ("init", "Get started: an invite, or your own domains"),
             ("status", "Show configuration, worker health and mailbox counts"),
-            ("account", "Link Gmail, iCloud Mail and HEY accounts"),
             ("connect", "Connect to a worker with an invite link"),
             ("machine", "Use your mail on another machine of yours"),
             ("user", "Invite, list and revoke users (admin)"),
@@ -446,7 +405,7 @@ fn pairs(rows: &[(&str, &str)]) -> Vec<(String, String)> {
 /// learn more.
 pub fn root_help(root: &Command) -> String {
     let mut out = String::from(
-        "Read, screen and send mail on your own domains, with Gmail, iCloud Mail and HEY alongside.\n\nUSAGE\n  cloudmail <command> [flags]\n  cloudmail open          Open the desktop app\n",
+        "Read, screen and send mail on your own domains.\n\nUSAGE\n  cloudmail <command> [flags]\n  cloudmail open          Open the desktop app\n",
     );
     for (heading, commands) in GROUPS {
         section(&mut out, heading, &pairs(commands));
@@ -683,8 +642,7 @@ program (JSON modes), as `error: ...` text on a terminal. `kind` is the broad cl
 {KIND_ROWS}
 
 Error codes: usage, not_configured, unauthorized, not_found, bad_request, api_error, network_error,
-bad_response, worker_outdated, confirmation_required, cancelled, not_logged_in, not_installed, account_unauthorized,
-account_unavailable, error.
+bad_response, worker_outdated, confirmation_required, cancelled, not_logged_in, error.
 "#;
 
 const ENVIRONMENT_TOPIC: &str = r#"Environment variables cloudmail reads:
@@ -694,9 +652,6 @@ const ENVIRONMENT_TOPIC: &str = r#"Environment variables cloudmail reads:
 | CLOUDMAIL_API_URL, CLOUDMAIL_API_TOKEN | the worker to use, over the config file and the keyring |
 | CLOUDFLARE_API_TOKEN | `setup` and `--route`: a Cloudflare API token, instead of `npx cf auth login` |
 | CLOUDFLARE_ACCOUNT_ID | `setup` and `init`: the Cloudflare account, as `--account` |
-| CLOUDMAIL_GOOGLE_CLIENT_ID, CLOUDMAIL_GOOGLE_CLIENT_SECRET | Gmail: your own Google OAuth client, as `--client-id`/`--client-secret` |
-| CLOUDMAIL_HEY_COMMAND, CLOUDMAIL_GWS_COMMAND | the `hey` and `gws` commands to run, when not the ones on PATH |
-| CLOUDMAIL_BROWSER | the browser a Gmail sign-in opens in |
 | CLOUDMAIL_APP | the desktop app `cloudmail open` starts |
 | VISUAL, EDITOR | the editor `compose`, `reply` and `draft create` open for a body at a terminal |
 | NO_COLOR | no bold or dim text |
@@ -724,10 +679,8 @@ people: its admin deployed it with `setup` and invites others, who `connect` wit
   direct one (`screen: false`, e.g. support@) delivers them to the Inbox.
 - The Screener lists senders (by email) waiting for a decision. Approving moves their threads to the
   Inbox; blocking hides them. Anyone you send mail to is approved automatically.
-- No worker: with only linked accounts (Gmail, iCloud Mail, HEY), every mail command works on them;
-  `status` has `api_url: null`. The Screener still works (Gmail's and iCloud's decisions live in
-  the accounts), and worker-only commands (`mailbox`, `user`, `settings`, `watch`, `senders`) fail with
-  `not_configured`.
+- Only mail on domains you own, through your worker. HEY, Gmail and iCloud Mail are not covered: use
+  `hey` (HEY's own CLI), `gws` (Google's CLI) and iCloud for Omarchy for those.
 - Users: each person's token sees only their own mailboxes, threads, Screener and settings.
   `cloudmail status --json` shows `data.user` (`{name, role}`, role `admin` or `user`). Only the admin
   manages users, adds or routes mailboxes, and runs `setup`.
@@ -737,12 +690,9 @@ people: its admin deployed it with `setup` and invites others, who `connect` wit
 
 Get started (one command for every path; piped, it never prompts):
 
-    cloudmail init --json                       # what's set up, what each provider needs, what to run next
-    cloudmail init --link all --json            # link Gmail, iCloud Mail and HEY, where ready here
+    cloudmail init --json                       # what's set up, what to run next
     cloudmail init --connect '<invite link>'    # or: cloudmail init you@example.com --yes (your own domains)
 
-`data.accounts[]` is `{provider, ready, signed_in, linked, hint}`: a provider that isn't `ready`
-needs its `hint` done first. Linking opens its sign-in on the user's desktop unless `signed_in`.
 `data.steps[]` reports each thing init did (`ok`, `summary` or `error`); one failing doesn't stop the rest.
 
 Connect with an invite (someone else runs the worker; no Cloudflare account needed):
@@ -789,8 +739,7 @@ Triage the Screener:
     cloudmail threads list --folder screener --json # the waiting threads themselves
     cloudmail screener approve alice@example.com
     cloudmail screener block spam@bad.biz
-    cloudmail senders --json                        # everyone decided, and where: {email, status, in, disagrees}
-    cloudmail senders --disagreeing                 # decided differently in two places; decide again to settle
+    cloudmail senders --json                        # everyone decided: [{email, name, status, decided_at}]
 
 Read and reply:
 
@@ -814,113 +763,44 @@ Write without sending. Asked to write, draft or prepare a message, save a draft;
 
     cloudmail draft create --to bob@x.com --subject "Hi" -m "Hello" --json     # data: the draft, with its id
     cloudmail draft create --reply-to <thread-id> -m "Thursday works." --json  # a reply: addressed, quoted, threaded
-    cloudmail draft list --json            # data: [{id, account, from, to, cc, bcc, subject, snippet, attachments, updated_at}]
+    cloudmail draft list --json            # data: [{id, from, to, cc, bcc, subject, snippet, attachments, updated_at}]
     cloudmail draft show <draft-id> --json # data: {id, from, to, cc, bcc, subject, text, thread_id, attachments, updated_at}
     cloudmail draft edit <draft-id> --subject "Hi again" -m "New text"         # only what is named changes
     cloudmail draft send <draft-id>        # sends it as it stands; only when asked to send
     cloudmail draft delete <draft-id> --yes
 
-A draft is kept where the message would be sent from: with `--from` a linked account's address (or
-`--reply-to` one of its threads) it is that account's own draft (Gmail's Drafts, HEY's drafts, iCloud Mail's
-Drafts mailbox), which its phone and web apps show too; otherwise it is kept in your worker. Either way the
-desktop app lists it under Drafts, where it opens in the composer to change, send or discard. `draft create`
-takes `compose`'s flags (`--to` and `--subject` may wait), `draft edit` any of them: `--to`, `--cc` and `--bcc`
-replace the list (`""` clears it), `-m` replaces the whole text, `--attach` adds a file and `--detach <name>`
-removes one. A draft's ID is `d_…` in the worker, `gmail:draft:…`, `hey:draft:…` or `icloud:draft:…` in an
-account; iCloud Mail gives a changed draft a new ID (the answer's `data.id`). HEY's CLI does not list a draft's
-files or the thread it answers, and cannot change its files (they are still sent with it). A Gmail or iCloud
-Mail draft written in their own apps keeps its formatting through a change, unless `-m` gives a new text, which
-is plain; one that shows a picture in its text is not changed here (`usage`: change it in that app). iCloud Mail
-deletes a conversation's drafts together, so one of two drafts answering the same thread is not deleted alone
-(`usage`, naming the other). A worker older than this cloudmail keeps no drafts: `worker_outdated`, until
-`cloudmail setup` updates it.
+A draft is kept in your worker, and the desktop app lists it under Drafts, where it opens in the composer to
+change, send or discard. `draft create` takes `compose`'s flags (`--to` and `--subject` may wait), `draft edit`
+any of them: `--to`, `--cc` and `--bcc` replace the list (`""` clears it), `-m` replaces the whole text,
+`--attach` adds a file and `--detach <name>` removes one. A worker older than this cloudmail keeps no drafts:
+`worker_outdated`, until `cloudmail setup` updates it.
 
 `--attach FILE` (repeatable, on compose, reply and draft create) sends files; the type comes from the extension.
 A missing or unreadable file is a usage error before anything is sent. Your worker sends at most
-about 3.5 MiB of attachments (Cloudflare Email Service takes 5 MiB per message once encoded); HEY
-and Gmail 25 MB; iCloud Mail 14 MiB (20 MB per message once encoded). Over that is a `bad_request` naming the limit. `--dry-run` lists the files as
-`{filename, mime_type, size}`; a worker send's `message.attachments` lists them as stored.
+about 3.5 MiB of attachments (Cloudflare Email Service takes 5 MiB per message once encoded). Over that is a
+`bad_request` naming the limit. `--dry-run` lists the files as `{filename, mime_type, size}`; a send's
+`message.attachments` lists them as stored.
 
 Watch for new mail (JSONL, one object per new or updated thread):
 
     cloudmail watch --folder all --interval 30
     # {"event":"thread","thread":{"id":"t_…","folder":"screener","from":{…},"subject":"…",…}}
 
-## Linked accounts (HEY, Gmail, iCloud Mail)
-
-Optional. `cloudmail account add hey` links a HEY account through the official `hey` CLI (it must be
-installed and signed in; on a terminal, add runs `hey auth login` for you, otherwise it fails with
-`not_logged_in` and the hint). `cloudmail account add gmail` links Gmail through Google's Workspace CLI
-`gws` (when it isn't installed, add installs it with npm into ~/.local/share/cloudmail/gws); on a terminal it opens one Google sign-in
-in the browser (Gmail access only, kept in cloudmail's own gws directory, apart from any gws of yours),
-otherwise it fails with `not_logged_in`; `--login` signs in without a terminal. A build without
-cloudmail's Google client fails with `not_configured` until CLOUDMAIL_GOOGLE_CLIENT_ID/SECRET or
-`--client-id/--client-secret` name one (the secret is kept in the keyring). `cloudmail account add
-icloud` links iCloud Mail through icloud-session (icloud-for-omarchy), which keeps this computer's
-iCloud sign-in for every app: on a terminal it opens icloud-session's sign-in window if needed,
-otherwise it fails with `not_logged_in` (`--login` opens it anyway); `not_installed` without
-icloud-session. Your addresses and name come from iCloud Mail's own settings. `cloudmail account list
---json` shows each account and whether it works.
-
-Once linked, their mail appears next to yours with `"account": "hey"` / `"gmail"` / `"icloud"` on threads
-and HEY's Screener senders (your worker's own mail has no `account` key). IDs are prefixed and go back
-to their account:
-
-    hey:<topic>:<box-item>   a thread in a box (read, reply, archive, markread/unread)
-    hey:<topic>              a thread outside any box (read and reply only)
-    hey:<topic>/<entry>      a message        hey:<id>   an attachment or a Screener sender
-    gmail:<thread>           a Gmail thread   gmail:<thread>/<message>   a message (also for `raw`)
-    gmail:<message>:<part>   a Gmail attachment
-    icloud:t…                an iCloud Mail thread (opaque; it names the mailbox it was listed in,
-                             so list again after moving it)
-    icloud:t…/m…             a message (also for `raw`)       icloud:a…   an iCloud Mail attachment
-    gmail:draft:<id>   hey:draft:<number>   icloud:draft:<uid>      an account's own draft (`draft …`)
-
-Folders: `inbox` = your Inbox + HEY's Imbox + Gmail's and iCloud's Inboxes; `archive` = your Archive +
-HEY's Paper Trail + Gmail threads out of the Inbox + iCloud's Archive mailbox (archiving a HEY thread
-moves it to Paper Trail, a Gmail thread loses its Inbox label, an iCloud thread moves to Archive;
-unarchive undoes each); `sent` = yours + Gmail's + iCloud's; `screener` = yours + HEY's + Gmail's and
-iCloud's waiting mail (a sender waiting in several places shows once). Gmail and iCloud Mail have no
-Screener, so Cloudmail's decides for them and keeps the decisions in the accounts (Gmail filters,
-iCloud Mail rules; worker or not): a new sender's thread waits in `screener` and stays out of `inbox`
-until approved; a blocked sender's is left out of everything but `archive`/`sent`, blocking archives
-their Inbox threads in the account, and their later mail skips its Inbox on the server. Linking one screens in the people it already
-corresponds with; people you write to through it are screened in. `blocked` is yours only. HEY's other boxes are extra folders: `threads list --folder
-feed|paper-trail|set-aside|reply-later`. Search covers all of them (Gmail reads its own search syntax).
+## Search
 
 Search takes words, refinements, or both: `--from`, `--to`, `--subject`, `--exact "a phrase"`, `--any "one of
 these"`, `--none "none of these"`, `--date last_7_days|last_30_days|last_90_days|<year>` (or `--since`/`--before`
 in Unix ms), `--in inbox|archive|sent` and `--attachment any|images|pdfs|calendar_invites|documents|
-spreadsheets|presentations|media|zip_files`. Each is asked of every place in its own terms (the worker's index,
-HEY's flags, Gmail's operators, iCloud Mail's fields); what a place could not do as asked is said in `summary`
-and listed in `meta.notes` (HEY has no Sent box; iCloud Mail finds a phrase's words in any order; a worker older
-than this cloudmail is not searched until `cloudmail setup` updates it, `worker_outdated` when it is all there is).
+spreadsheets|presentations|media|zip_files`. A worker older than this cloudmail cannot do a refinement:
+`worker_outdated`, until `cloudmail setup` updates it.
 
     cloudmail search --from jane@example.com --date last_30_days --json
     cloudmail search invoice --attachment pdfs --in archive --json
-
-    cloudmail inbox --json                           # merged by time
-    cloudmail thread read hey:9001:7001 --json
-    cloudmail reply hey:9001:7001 -m "Thanks"        # sent by `hey reply`, from your HEY address
-    cloudmail reply gmail:18c2f0a1b2 -m "Thanks"     # sent through Gmail, threaded, from your Gmail address
-    cloudmail compose --from you@gmail.com --to a@b.com --subject Hi -m "Hello"   # sent through Gmail
-    cloudmail screener approve alice@example.com     # decides her everywhere she waits
-    cloudmail screener approve hey:5001              # only in HEY
-
-If your worker forwards to a linked address (or Gmail forwards into your worker), the account's copy of
-each message is hidden (`meta.duplicates_hidden`): Gmail copies by Message-ID, HEY and iCloud copies by sender,
-subject and time. A linked account's failure never fails a command about your own mail: the rest is
-returned and `meta.warnings` lists `{account, code, message}`. A command about a linked account's ID
-fails with `account_unauthorized` (kind `auth`: `cloudmail account login <name>` signs it in again in the
-browser, or icloud-session's window for iCloud), `account_unavailable` (kind `unavailable`: its CLI
-missing or failing, or Google or iCloud unreachable), or `not_found`. Linked accounts can't delete threads from here, HEY gives out no raw .eml,
-and `watch` follows your worker only.
 
 ## Environment
 
 {ENVIRONMENT}
 Destructive commands (`thread delete`, `draft delete`, `mailbox remove`) need `--yes` when not on a terminal.
-`thread delete` of a linked account's thread moves it to that account's Trash instead (no `--yes`).
 `cloudmail commands --json` lists every command, flag and example; `cloudmail skill install` installs
 a short agent skill for Claude Code, Codex and others.
 "#;

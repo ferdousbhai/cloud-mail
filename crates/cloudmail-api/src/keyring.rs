@@ -3,9 +3,8 @@
 //! can't be reached, commands that need a secret fail and say so.
 //!
 //! Items carry the attributes `application=cloudmail` and `secret=<name>` (e.g. `api_token`), in
-//! the default collection. The client follows icloud-session's (icloud-for-omarchy,
-//! `sessiond/src/secrets.rs`): one bus connection and one "plain" session, since the secret only
-//! crosses the local session bus, as every other call's arguments do.
+//! the default collection. The client keeps one bus connection and one "plain" session, since the
+//! secret only crosses the local session bus, as every other call's arguments do.
 //!
 //! A secret is stored as standard base64. GNOME Keyring's unencrypted keyring file writes a text
 //! secret as it is but reads it back unescaped, so a `\` or a newline in one comes back changed,

@@ -41,53 +41,18 @@ Mail that can't be parsed or stored is never bounced: the raw message is kept in
 Packages install the worker source under `/usr/share/cloudmail/worker`. `cloudmail setup` copies it
 to `~/.local/share/cloudmail/worker` and deploys from there.
 
-## Linked accounts
+## Tests
 
-Linked accounts live in `crates/cloudmail-api`: `provider.rs` is the `Provider` trait (your worker's
-`Client` implements it too), `hey.rs` maps `hey … --json` into it, `gmail.rs` maps raw Gmail API calls
-through `gws gmail users … --params '<json>'`, `icloud.rs` maps the requests icloud.com's own Mail
-app sends (its doc comment says what each is and where that is established) with the session from
-`session.rs` (icloud-session's D-Bus interface), `accounts.rs` links and unlinks accounts for the CLI
-and the app, `keyring.rs` keeps secrets in the Secret Service, `screening.rs` holds the Screener's
-lists that Gmail filters and iCloud Mail rules keep, and `unified.rs` merges providers, screens Gmail
-and iCloud Mail with those lists (recording each decision in every account and the worker), turns
-their failures into warnings and hides forwarded copies. The worker is optional (`Mail.client`). A
-new provider implements `Provider`, prefixes its IDs with
-its account name and is added to `provider::open`; the config entry is `[accounts.<name>] provider =
-"…"`. Tests and headless runs never touch a real account: `CLOUDMAIL_HEY_COMMAND=crates/cloudmail/tests/fake-hey`
-and `CLOUDMAIL_GWS_COMMAND=crates/cloudmail/tests/fake-gws` answer with synthetic data
-(`FAKE_HEY_MODE=logged_out|crash|garbage`, `FAKE_GWS_MODE=expired|revoked|offline|crash|garbage`,
-`FAKE_GWS_SCOPE=modify` for a sign-in without the filters scope); the fake gws keeps labels and
-filters in its config directory, and the fake iCloud keeps rules.
-The CLI tests never reach the real session bus: each that needs one starts a private `dbus-daemon`
-(the `dbus` package) with stand-ins for the Secret Service and icloud-session, and iCloud Mail's
-web services as an in-process HTTP server (`crates/cloudmail/tests/support`); every other test runs
-with no session bus at all.
-
-## Google sign-in for Gmail
-
-Cloudmail's Google sign-in is one OAuth client, `GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET` in
-`crates/cloudmail-api/src/gmail.rs` (a desktop client's secret isn't secret), and builds ship with it.
-A build or a user can use its own client instead with
-`CLOUDMAIL_GOOGLE_CLIENT_ID`/`CLOUDMAIL_GOOGLE_CLIENT_SECRET` or `--client-id`/`--client-secret`; if
-the built-in values are ever blanked out and none is given, `account add gmail` says the sign-in isn't
-configured. To make a client: a Google Cloud project with the Gmail API enabled, an OAuth consent
-screen (External, published "In production", since test-mode sign-ins expire after 7 days) with the
-`https://www.googleapis.com/auth/gmail.modify` and `https://www.googleapis.com/auth/gmail.settings.basic`
-scopes (the second for the Screener's filters), and an OAuth client of type "Desktop app". Both are
-restricted scopes: until Google verifies the app, users see the unverified-app screen and at most 100
-people can sign in. Adding a scope means everyone signs in again once.
-
-Cloud Calendar and Cloud Contacts sign in with this same client. The browser sign-in asks for
-`SIGN_IN_SCOPES`, all three apps' scopes, and the same list is in
-`cloud-calendar/crates/cloud-calendar-api/src/google.rs` and
-`cloud-contacts/crates/cloud-contacts/src/google.rs`: a scope added to one app is added to all three.
-An account that isn't signed in first copies a working sign-in from the other two apps' gws
-directories (`Gmail::adopt`); it is a copy, never a shared directory.
+`crates/cloudmail-api` is the worker's `Client`, shared by the CLI and the app. Tests and headless runs never touch
+a real account: the CLI's tests (`crates/cloudmail/tests/cli.rs`) answer as the worker from an in-process HTTP
+server, and the app's QA from `crates/cloudmail-gtk/dev/fake-worker`, both with made-up mail. The CLI tests never
+reach the real session bus: each that needs one starts a private `dbus-daemon` (the `dbus` package) with a stand-in
+for the Secret Service (`crates/cloudmail/tests/support`); every other test runs with no session bus at all.
 
 ## Releasing
 
-Bump `version` in `Cargo.toml` and `pkgver` in the PKGBUILD. If `packaging/repo/install.sh` changed
+Bump `version` in `Cargo.toml` and `pkgver` in the PKGBUILD. `CHANGELOG.md` holds what changed since the last
+release that its notes must say: put it in the tag's message and empty the section. If `packaging/repo/install.sh` changed
 since the last release, point the install commands in the README and `skills/cloudmail/SKILL.md` at
 this version and the file's new SHA-256 (`packaging/repo/test.sh` says which pages; `bin/release`
 refuses a release whose pages name an install.sh that is not its own). Commit, then push an annotated

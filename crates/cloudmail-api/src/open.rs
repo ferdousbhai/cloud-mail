@@ -1,6 +1,6 @@
 //! What `cloudmail open <argument>` is asked to show, told by the argument's shape alone: a `mailto:` link to write
 //! to, the Screener, or one item by the ID every command prints for it (and says to a harness, `GHOST_SOURCES`): a
-//! thread or a draft, the worker's or a linked account's.
+//! thread or a draft.
 //!
 //! The command line is one program and the app another, reached through GApplication, which takes files and links.
 //! So an item goes to the app as a link of Cloudmail's own, `cloudmail:thread/<id>` or `cloudmail:draft/<id>` with
@@ -13,18 +13,15 @@ pub enum Target {
     Mailto(String),
     /// `cloudmail:screener`.
     Screener,
-    /// A thread, by its ID: `t_…`, or `<account>:…`.
+    /// A thread, by its ID: `t_…`.
     Thread(String),
-    /// A draft, by its ID: `d_…`, or `<account>:draft:…`.
+    /// A draft, by its ID: `d_…`.
     Draft(String),
 }
 
 impl Target {
-    /// Reads an argument, or `None` for one that is none of Cloudmail's. `accounts` are the linked accounts, each
-    /// its name, which prefixes its IDs, and its provider, which says what a thread's or a draft's ID looks like
-    /// there: `gmail:18c2…` is a thread only where a Gmail account is named `gmail`, and `gmail:18c2…:1`, one of its
-    /// attachments, is nothing to open.
-    pub fn parse<N: AsRef<str>, P: AsRef<str>>(arg: &str, accounts: &[(N, P)]) -> Option<Target> {
+    /// Reads an argument, or `None` for one that is none of Cloudmail's.
+    pub fn parse(arg: &str) -> Option<Target> {
         if arg.starts_with("mailto:") {
             return Some(Target::Mailto(arg.to_string()));
         }
@@ -34,18 +31,7 @@ impl Target {
         if own_id(arg, "t_") {
             return Some(Target::Thread(arg.to_string()));
         }
-        if own_id(arg, "d_") {
-            return Some(Target::Draft(arg.to_string()));
-        }
-        let (account, rest) = arg.split_once(':')?;
-        let provider = accounts.iter().find(|(name, _)| name.as_ref() == account)?.1.as_ref();
-        if !printable(rest) || rest == "draft" {
-            return None;
-        }
-        match rest.strip_prefix("draft:") {
-            Some(draft) => draft_shape(provider, draft).then(|| Target::Draft(arg.to_string())),
-            None => thread_shape(provider, rest).then(|| Target::Thread(arg.to_string())),
-        }
+        own_id(arg, "d_").then(|| Target::Draft(arg.to_string()))
     }
 
     /// The argument the app is started with for it.
@@ -63,38 +49,6 @@ impl Target {
 fn own_id(arg: &str, prefix: &str) -> bool {
     arg.strip_prefix(prefix)
         .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric()))
-}
-
-fn digits(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
-}
-
-/// Letters, digits, `-` and `_`: Gmail's IDs, and base64url.
-fn word(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
-
-/// Whether `id`, an ID without its account's name, is a thread's as that provider's module writes one. A message
-/// (`<thread>/<message>`) and an attachment are not what is opened.
-fn thread_shape(provider: &str, id: &str) -> bool {
-    match provider {
-        // `<topic>`, or `<topic>:<its item in a box>`.
-        "hey" => id.splitn(2, ':').all(digits),
-        // Gmail's thread ID; `<message>:<part>` is an attachment.
-        "gmail" => word(id),
-        // `t` and base64url; `a…` is an attachment.
-        "icloud" => id.strip_prefix('t').is_some_and(word),
-        _ => !id.is_empty() && !id.contains('/'),
-    }
-}
-
-/// The same for a draft's, after `draft:`.
-fn draft_shape(provider: &str, id: &str) -> bool {
-    match provider {
-        "hey" => digits(id),
-        "gmail" | "icloud" => word(id),
-        _ => !id.is_empty(),
-    }
 }
 
 /// No spaces and nothing unprintable: an ID is one word. Nor a percent sign, which no ID has: GIO undoes a link's
@@ -136,41 +90,19 @@ impl Link {
 mod tests {
     use super::*;
 
-    const ACCOUNTS: &[(&str, &str)] = &[
-        ("hey", "hey"),
-        ("gmail", "gmail"),
-        ("gmail-2", "gmail"),
-        ("icloud", "icloud"),
-    ];
-    const NONE: &[(&str, &str)] = &[];
-
     #[test]
     fn an_argument_is_told_by_its_shape() {
-        let thread = |id: &str| Some(Target::Thread(id.into()));
-        let draft = |id: &str| Some(Target::Draft(id.into()));
-        let parse = |arg: &str| Target::parse(arg, ACCOUNTS);
-        // Every shape a thread's ID has: the worker's, HEY's in a box and outside one, Gmail's, iCloud Mail's.
-        assert_eq!(parse("t_4f0c2a9be1d34c7a8b10"), thread("t_4f0c2a9be1d34c7a8b10"));
-        assert_eq!(parse("hey:1234567:89012"), thread("hey:1234567:89012"));
-        assert_eq!(parse("hey:1234567"), thread("hey:1234567"));
-        assert_eq!(parse("gmail:18c2f0a9b7d1e345"), thread("gmail:18c2f0a9b7d1e345"));
-        assert_eq!(parse("gmail-2:18c2f0a9b7d1e345"), thread("gmail-2:18c2f0a9b7d1e345"));
         assert_eq!(
-            parse("icloud:teyJtIjoiSU5CT1gifQ-_"),
-            thread("icloud:teyJtIjoiSU5CT1gifQ-_")
+            Target::parse("t_4f0c2a9be1d34c7a8b10"),
+            Some(Target::Thread("t_4f0c2a9be1d34c7a8b10".into()))
         );
-        // And a draft's.
-        assert_eq!(parse("d_4f0c2a9be1d34c7a8b10"), draft("d_4f0c2a9be1d34c7a8b10"));
         assert_eq!(
-            parse("gmail:draft:r-8412345678901234567"),
-            draft("gmail:draft:r-8412345678901234567")
+            Target::parse("d_4f0c2a9be1d34c7a8b10"),
+            Some(Target::Draft("d_4f0c2a9be1d34c7a8b10".into()))
         );
-        assert_eq!(parse("hey:draft:4101"), draft("hey:draft:4101"));
-        assert_eq!(parse("icloud:draft:77"), draft("icloud:draft:77"));
-        // The links it took before.
         let link = "mailto:sam@example.com?subject=Lake%20photos";
-        assert_eq!(parse(link), Some(Target::Mailto(link.into())));
-        assert_eq!(parse("cloudmail:screener"), Some(Target::Screener));
+        assert_eq!(Target::parse(link), Some(Target::Mailto(link.into())));
+        assert_eq!(Target::parse("cloudmail:screener"), Some(Target::Screener));
     }
 
     #[test]
@@ -183,6 +115,7 @@ mod tests {
             "d_",
             "t_1/2",
             "t_a b",
+            "t_$(id)",
             "m_4f0c2a9be1d34c7a8b10",
             "a_4f0c2a9be1d34c7a8b10",
             "cloudmail:inbox",
@@ -192,66 +125,25 @@ mod tests {
             "file:///etc/passwd",
             "/etc/passwd",
             "work:18c2f0a9b7d1e345",
-            "gmail:",
-            "gmail:draft",
-            "gmail:draft:",
-            "gmail:18c2f0a9b7d1e345/18c2f0a9b7d1e346",
-            "hey:1234567/89",
-            "gmail:a b",
-            "gmail:18c2%2F",
             ":x",
-            // A linked account's IDs that are neither a thread's nor a draft's: an attachment's, a message's, and
-            // what no command prints.
-            "gmail:18c2f0a9b7d1e345:1",
-            "gmail-2:18c2f0a9b7d1e345:0.1",
-            "icloud:aeyJmIjoiSU5CT1gifQ",
-            "icloud:meyJmIjoiSU5CT1gifQ",
-            "icloud:t",
-            "hey:1:2:3",
-            "hey:abc",
-            "hey:$(id)",
-            "hey:draft:abc",
-            "hey:draft:1:2",
-            "gmail:draft:r-1:0",
-            "icloud:draft:77:1",
         ] {
-            assert_eq!(Target::parse(other, ACCOUNTS), None, "{other:?}");
+            assert_eq!(Target::parse(other), None, "{other:?}");
         }
-        // An account's ID is one only where that account is linked.
-        assert_eq!(Target::parse("gmail:18c2f0a9b7d1e345", NONE), None);
-        assert!(Target::parse("t_4f0c2a9be1d34c7a8b10", NONE).is_some());
-        // And it is read as that account's provider writes it, whatever the account is named.
-        assert!(Target::parse("work:18c2f0a9b7d1e345", &[("work", "gmail")]).is_some());
-        assert_eq!(Target::parse("work:1234567:89012", &[("work", "gmail")]), None);
-        assert!(Target::parse("work:1234567:89012", &[("work", "hey")]).is_some());
     }
 
     #[test]
     fn an_item_reaches_the_app_as_a_link_it_reads_back() {
-        for id in ["t_4f0c", "hey:1234567:89012", "gmail-2:18c2", "icloud:teyJtIjoi-_"] {
-            let link = Target::Thread(id.into()).link();
-            assert!(
-                link.starts_with("cloudmail:thread/") && !link["cloudmail:".len()..].contains(':'),
-                "{link}"
-            );
-            assert_eq!(Link::parse(&link), Some(Link::Thread(id.into())), "{link}");
-        }
-        for id in ["d_4f0c", "gmail:draft:r-84", "hey:draft:4101", "icloud:draft:77"] {
-            assert_eq!(
-                Link::parse(&Target::Draft(id.into()).link()),
-                Some(Link::Draft(id.into()))
-            );
-        }
+        let link = Target::Thread("t_4f0c".into()).link();
+        assert_eq!(link, "cloudmail:thread/t_4f0c");
+        assert_eq!(Link::parse(&link), Some(Link::Thread("t_4f0c".into())));
+        assert_eq!(
+            Link::parse(&Target::Draft("d_4f0c".into()).link()),
+            Some(Link::Draft("d_4f0c".into()))
+        );
         assert_eq!(Target::Screener.link(), "cloudmail:screener");
-        // As GIO hands them on: slashes after the colon, the escapes undone or not.
-        assert_eq!(
-            Link::parse("cloudmail:///thread/hey:1:2"),
-            Some(Link::Thread("hey:1:2".into()))
-        );
-        assert_eq!(
-            Link::parse("cloudmail:///draft/gmail%3Adraft%3Ar-1"),
-            Some(Link::Draft("gmail:draft:r-1".into()))
-        );
+        // As GIO hands them on: slashes after the colon.
+        assert_eq!(Link::parse("cloudmail:///thread/t_1"), Some(Link::Thread("t_1".into())));
+        assert_eq!(Link::parse("cloudmail:///draft/d_1"), Some(Link::Draft("d_1".into())));
         assert_eq!(Link::parse("cloudmail:screener"), Some(Link::Screener));
         assert_eq!(Link::parse("cloudmail:///screener"), Some(Link::Screener));
         assert_eq!(Link::parse("cloudmail:screener/"), Some(Link::Screener));

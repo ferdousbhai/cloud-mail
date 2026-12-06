@@ -2,27 +2,24 @@
 # runs for them: groups, `nothing`, or `everything`. Every line of the rules needs a path here that it matches.
 
 # Three crates, built as one and driven by the app's QA.
-crates/cloudmail-api/src/unified.rs                     => rust qa
+crates/cloudmail-api/src/client.rs                      => rust qa
 crates/cloudmail-api/Cargo.toml                         => rust qa
 crates/cloudmail/src/mail.rs                            => rust qa
 crates/cloudmail/Cargo.toml                             => rust qa
 crates/cloudmail/tests/cli.rs                           => rust qa
 crates/cloudmail/tests/support/mod.rs                   => rust qa
-crates/cloudmail/tests/fake-hey                         => rust qa
 crates/cloudmail-gtk/Cargo.toml                         => rust qa
 crates/cloudmail-gtk/src/ui/compose.rs                  => rust qa
 crates/cloudmail-gtk/src/style.css                      => rust qa
 crates/cloudmail-gtk/src/i18n/en.json                   => rust qa
 crates/cloudmail-gtk/data/cloudmail.desktop             => rust qa
 crates/cloudmail-gtk/data/cloudmail-gtk                 => rust qa
-# The Google the app's QA signs in to is the command line's tests' own.
-crates/cloudmail/tests/fake-gws                         => rust qa
 
 # The app's QA's own.
 crates/cloudmail-gtk/dev/qa.sh                          => qa
 crates/cloudmail-gtk/dev/qa/mail.jsonl                  => qa
 crates/cloudmail-gtk/dev/qa/da.json                     => qa
-crates/cloudmail-gtk/dev/qa/gmail-choose.google         => qa
+crates/cloudmail-gtk/dev/qa/open.args                   => qa
 crates/cloudmail-gtk/dev/qa/drafts.state-after          => qa
 crates/cloudmail-gtk/dev/qa/drafts.state/cloudmail/drafts/001795000000-000000000-1-0.json => qa
 crates/cloudmail-gtk/dev/fake-worker                    => qa
@@ -67,6 +64,7 @@ bin/test-check-changed                                  => everything
 AGENTS.md                                               => nothing
 CLAUDE.md                                               => nothing
 CONTRIBUTING.md                                         => nothing
+CHANGELOG.md                                            => nothing
 SHARED_SUPPORT.md                                       => nothing
 THIRD_PARTY_NOTICES.md                                  => nothing
 LICENSE                                                 => nothing

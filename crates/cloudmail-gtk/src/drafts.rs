@@ -5,7 +5,7 @@
 //! they are still where they were attached from.
 //!
 //! This is the net under a compose window, not where drafts live: a message saved on purpose ("Save draft") goes to
-//! Drafts, in the worker or the linked account it would be sent from (`Mail::create_draft`). A draft opened from
+//! Drafts, in the worker (`Client::create_draft`). A draft opened from
 //! there and changed is kept here with that draft's ID (`remote`) until the change is saved, sent or discarded,
 //! together with what its window first held (`opened`) and the draft's files still on it (`files`): the window
 //! saves only what differs, and opened again it must differ from the same thing.

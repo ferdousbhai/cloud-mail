@@ -34,7 +34,7 @@ BarWidget {
   // More than this from the command is not read at all.
   readonly property int answerLimit: 2000000
 
-  // checking: no answer yet. missing: no cloudmail command. setup: no account is connected or linked.
+  // checking: no answer yet. missing: no cloudmail command. setup: Cloudmail is not set up.
   // ok: the last look worked. trouble: it did not, and `trouble` says how (signin, offline, failed); what the look
   // before it found stays on show.
   property string stand: "checking"
@@ -44,7 +44,7 @@ BarWidget {
   property int unread: 0
   // Senders waiting in the Screener.
   property int waiting: 0
-  // A linked account, or the Screener, could not be read; the rest is shown.
+  // The Screener could not be read; the rest is shown.
   property bool partial: false
   property real checkedAt: 0
 
@@ -67,16 +67,13 @@ BarWidget {
     return letters.length > lineLength ? letters.slice(0, lineLength - 1).join("") + "…" : flat
   }
 
-  // One of check.sh's two answers: { ok, data, warned } when the command worked, else { ok: false, code, kind }
+  // One of check.sh's two answers: { ok, data } when the command worked, else { ok: false, code, kind }
   // from the error it printed. A part that is missing or is no JSON is a failure of no particular kind.
   function answer(out, status, err) {
     if (String(status).trim() === "0") {
       try {
         const envelope = JSON.parse(out)
-        if (envelope && envelope.ok === true && Array.isArray(envelope.data)) {
-          const warnings = envelope.meta && envelope.meta.warnings
-          return { ok: true, data: envelope.data, warned: Array.isArray(warnings) && warnings.length > 0 }
-        }
+        if (envelope && envelope.ok === true && Array.isArray(envelope.data)) return { ok: true, data: envelope.data }
       } catch (e) {}
       return { ok: false, code: "", kind: "" }
     }
@@ -123,7 +120,7 @@ BarWidget {
     threads = found
     unread = count
     waiting = screener.ok ? Math.min(screener.data.length, asked) : 0
-    partial = inbox.warned || !screener.ok || screener.warned
+    partial = !screener.ok
     trouble = ""
     stand = "ok"
   }

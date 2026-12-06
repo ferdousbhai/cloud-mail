@@ -1,11 +1,8 @@
-//! What a search asks for: words, and refinements each provider answers in its own terms (the worker's
-//! `/api/threads` parameters, `hey search`'s flags, Gmail's operators, iCloud Mail's `thread/search`).
+//! What a search asks for: words, and refinements, which are the worker's `/api/threads` parameters.
 
 use chrono::{Local, TimeZone};
 
-use crate::types::ThreadSummary;
-
-/// A kind of attached file, by HEY's names (`hey search --attachment`), which the worker takes too.
+/// A kind of attached file, by the names the worker takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttachmentKind {
     Any,
@@ -33,39 +30,11 @@ impl AttachmentKind {
             Self::ZipFiles => "zip_files",
         }
     }
-
-    /// The file extensions of the kind (none for `Any`): what Gmail's `filename:` is asked for, and what an
-    /// iCloud Mail part's name is held to. The worker's `ATTACHMENT_KINDS` (`worker/src/api.ts`) lists the same.
-    pub fn extensions(self) -> &'static [&'static str] {
-        match self {
-            Self::Any => &[],
-            Self::Images => &["jpg", "jpeg", "png", "gif", "webp", "heic", "svg", "bmp", "tiff"],
-            Self::Pdfs => &["pdf"],
-            Self::CalendarInvites => &["ics"],
-            Self::Documents => &["doc", "docx", "odt", "rtf", "txt", "md", "pages"],
-            Self::Spreadsheets => &["xls", "xlsx", "ods", "csv", "numbers"],
-            Self::Presentations => &["ppt", "pptx", "odp", "key"],
-            Self::Media => &[
-                "mp3", "m4a", "wav", "ogg", "flac", "mp4", "mov", "m4v", "mkv", "webm", "avi",
-            ],
-            Self::ZipFiles => &["zip", "gz", "tgz", "tar", "7z", "rar"],
-        }
-    }
-
-    /// Whether a file of this name is of the kind.
-    pub fn matches(self, filename: &str) -> bool {
-        let name = filename.to_ascii_lowercase();
-        self == Self::Any
-            || self
-                .extensions()
-                .iter()
-                .any(|e| name.strip_suffix(e).is_some_and(|rest| rest.ends_with('.')))
-    }
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct SearchQuery {
-    /// Words that must all appear; a linked account reads them in its own syntax (Gmail's operators).
+    /// Words that must all appear.
     pub words: String,
     /// Sender name or address.
     pub from: Option<String>,
@@ -79,7 +48,7 @@ pub struct SearchQuery {
     pub any: Option<String>,
     /// Words that must not appear.
     pub none: Option<String>,
-    /// The named range `since` and `before` came from (`last_7_days`, …, or a year), which HEY takes as it is.
+    /// The named range `since` and `before` came from (`last_7_days`, …, or a year).
     pub date: Option<String>,
     /// Only mail after this time (Unix ms).
     pub since: Option<i64>,
@@ -89,14 +58,6 @@ pub struct SearchQuery {
     pub folder: Option<String>,
     pub attachment: Option<AttachmentKind>,
     pub limit: u32,
-}
-
-/// The words of a refinement, without the quotes and brackets that are syntax to a provider.
-pub(crate) fn plain_words(s: &str) -> Vec<String> {
-    s.split_whitespace()
-        .map(|w| w.replace(['"', '(', ')', '{', '}'], ""))
-        .filter(|w| !w.is_empty())
-        .collect()
 }
 
 impl SearchQuery {
@@ -136,11 +97,6 @@ impl SearchQuery {
     pub fn is_refined(&self) -> bool {
         !self.worker_params().is_empty()
     }
-
-    /// Whether a message of this time is within `since` and `before`.
-    pub fn in_time(&self, ms: i64) -> bool {
-        self.since.is_none_or(|s| ms > s) && self.before.is_none_or(|b| ms < b)
-    }
 }
 
 /// A named date range as `(since, before)` in Unix ms: `last_7_days`, `last_30_days`, `last_90_days`, or a
@@ -170,31 +126,8 @@ pub fn date_range(value: &str, now_ms: i64) -> Option<(Option<i64>, Option<i64>)
     Some((Some(start(year)? - 1), Some(start(year + 1)?)))
 }
 
-/// The smallest of HEY's ranges that holds everything after `since`, when one does.
-pub(crate) fn covering_range(since: i64, now_ms: i64) -> Option<&'static str> {
-    ["last_7_days", "last_30_days", "last_90_days"]
-        .into_iter()
-        .find(|r| date_range(r, now_ms).is_some_and(|(start, _)| start.is_some_and(|start| start <= since)))
-}
-
 pub fn now_ms() -> i64 {
     Local::now().timestamp_millis()
-}
-
-/// What one provider found, and what it could not do as asked (said in the command's summary).
-#[derive(Debug, Clone, Default)]
-pub struct Found {
-    pub threads: Vec<ThreadSummary>,
-    pub notes: Vec<String>,
-}
-
-impl From<Vec<ThreadSummary>> for Found {
-    fn from(threads: Vec<ThreadSummary>) -> Self {
-        Self {
-            threads,
-            notes: Vec::new(),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -220,15 +153,6 @@ mod tests {
     }
 
     #[test]
-    fn hey_range_that_covers_a_time() {
-        let now = 1_800_000_000_000;
-        let day = 86_400_000;
-        assert_eq!(covering_range(now - 3 * day, now), Some("last_7_days"));
-        assert_eq!(covering_range(now - 20 * day, now), Some("last_30_days"));
-        assert_eq!(covering_range(now - 200 * day, now), None);
-    }
-
-    #[test]
     fn refinements_are_the_workers_parameters() {
         let q = SearchQuery {
             from: Some("jane".into()),
@@ -248,15 +172,5 @@ mod tests {
             ]
         );
         assert!(!SearchQuery::words("invoice", 25).is_refined());
-        assert!(q.in_time(6) && !q.in_time(5));
-    }
-
-    #[test]
-    fn attachment_kinds_by_file_name() {
-        assert!(AttachmentKind::Pdfs.matches("Invoice.PDF"));
-        assert!(!AttachmentKind::Pdfs.matches("notpdf"));
-        assert!(AttachmentKind::Images.matches("a.b.jpeg"));
-        assert!(AttachmentKind::Any.matches("anything"));
-        assert!(!AttachmentKind::ZipFiles.matches("zip"));
     }
 }

@@ -54,7 +54,7 @@ fi
 
 echo "Installed to $BIN: cloudmail$([[ "${CLOUDMAIL_NO_GTK:-}" != 1 ]] && echo " (the app: cloudmail open, or Cloudmail in the launcher)")"
 case ":$PATH:" in *":$BIN:"*) ;; *) echo "Note: $BIN is not on your PATH." ;; esac
-# At a terminal, get started right away (invite link, your own domains, Gmail, iCloud Mail, HEY);
+# At a terminal, get started right away (an invite link, or your own domains);
 # CLOUDMAIL_NO_INIT=1 skips it, and an agent runs `cloudmail init --json` itself.
 if [[ -z "${CLOUDMAIL_NO_INIT:-}" && -t 0 && -t 1 ]]; then
   "$BIN/cloudmail" init || true

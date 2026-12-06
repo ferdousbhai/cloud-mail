@@ -242,7 +242,7 @@ ln -s "$work/cloudmail" "$work/bin/cloudmail"
 fails inbox not_configured auth
 look
 shows 5 'setup dim | 󱏤 | Cloudmail: No account set up'
-reads 5 'Cloudmail | NO ACCOUNT SET UP | Open Cloudmail to connect or link an account. | Open Cloudmail'
+reads 5 'Cloudmail | NO ACCOUNT SET UP | Open Cloudmail to set it up. | Open Cloudmail'
 ask 'click Open Cloudmail'
 ran 5 "$open_app"
 
@@ -310,10 +310,7 @@ ask "click '; touch $work/pwned; '"
 ran 5 "$open_app"
 plain
 
-# A linked account that could not be read is said, and the rest shown; so is a Screener that could not be.
-inbox "[$(thread 'Dana Lee' dana@example.com 'Lunch on Thursday?' 1000)]" '{"warnings":[{"account":"gmail","code":"unauthorized","message":"NEVER SHOWN"}]}'
-look
-reads 5 "Cloudmail | 1 UNREAD | Dana Lee | Lunch on Thursday? | Some of your mail couldn't be checked."
+# A Screener that could not be read is said, and the rest shown.
 inbox "[$(thread 'Dana Lee' dana@example.com 'Lunch on Thursday?' 1000)]"
 look
 reads 5 'Cloudmail | 1 UNREAD | Dana Lee | Lunch on Thursday?'
@@ -355,7 +352,7 @@ shows 5 'ok lit timed | 󰇮 1 | Cloudmail: 1 unread'
 fails inbox not_configured auth
 look
 shows 5 'setup dim | 󱏤 | Cloudmail: No account set up'
-reads 5 'Cloudmail | NO ACCOUNT SET UP | Open Cloudmail to connect or link an account. | Open Cloudmail'
+reads 5 'Cloudmail | NO ACCOUNT SET UP | Open Cloudmail to set it up. | Open Cloudmail'
 plain
 [ ! -e "$work/pwned" ] || { echo "check-plugin: a sender's or a subject's words were run" >&2; exit 1; }
 
@@ -398,7 +395,7 @@ if [ -d "$real/Ui" ] && [ -d "$real/Commons" ]; then
   looks=1
   look
   shows 8 'setup dim | 󱏤 | Cloudmail: No account set up'
-  reads 8 'Cloudmail | NO ACCOUNT SET UP | Open Cloudmail to connect or link an account. | Open Cloudmail'
+  reads 8 'Cloudmail | NO ACCOUNT SET UP | Open Cloudmail to set it up. | Open Cloudmail'
   plain
   if grep -E 'Failed to load|is not installed|unavailable|TypeError|ReferenceError|is not a type|Unable to assign|non-existent property' "$work/log"; then
     echo "check-plugin: the widget did not load cleanly on the Omarchy shell at $real" >&2

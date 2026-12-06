@@ -425,7 +425,6 @@ fn token_refused(url: &str, token: &str) -> bool {
         api_url: url.into(),
         api_token: token.into(),
         poll_seconds: config::DEFAULT_POLL_SECONDS,
-        accounts: Default::default(),
     });
     client
         .counts()
@@ -1368,8 +1367,6 @@ fn run_with_config(args: &SetupArgs, interactive: bool, existing_cfg: Option<con
             api_url: Some(url.clone()),
             api_token: None,
             poll_seconds: Some(config::DEFAULT_POLL_SECONDS),
-            // Linked accounts survive a new token.
-            accounts: existing_cfg.as_ref().map(|c| c.accounts.clone()).unwrap_or_default(),
         };
         w.perform(
             "keep the API token in the keyring",
@@ -1392,7 +1389,6 @@ fn run_with_config(args: &SetupArgs, interactive: bool, existing_cfg: Option<con
         api_url: url.clone(),
         api_token: token,
         poll_seconds: config::DEFAULT_POLL_SECONDS,
-        accounts: Default::default(),
     });
     w.perform("wait for the worker", None, Some(url.clone()), |_| {
         wait_until_live(&client)
@@ -1710,16 +1706,16 @@ mod tests {
             vec![("Me's Account".into(), "0123456789abcdef0123456789abcdef".into())]
         );
         assert!(parse_accounts(&json!({"authenticated": true, "accounts": []})).is_empty());
-        let dests = r#"[{"id": "b51d", "email": "Me@Hey.com", "verified": "2025-12-26T05:50:19Z", "status": "verified"},
-                        {"id": "87be", "email": "new@gmail.com", "verified": null, "status": "pending"}]"#;
+        let dests = r#"[{"id": "b51d", "email": "Me@Example.com", "verified": "2025-12-26T05:50:19Z", "status": "verified"},
+                        {"id": "87be", "email": "new@example.org", "verified": null, "status": "pending"}]"#;
         assert_eq!(
             parse_destinations(dests),
-            vec![("me@hey.com".into(), true), ("new@gmail.com".into(), false)]
+            vec![("me@example.com".into(), true), ("new@example.org".into(), false)]
         );
-        let mx = json!({"Answer": [{"type": 15, "data": "20 route2.mx.cloudflare.net."}, {"type": 5, "data": "x."}, {"type": 15, "data": "10 ASPMX.L.Google.com."}]});
+        let mx = json!({"Answer": [{"type": 15, "data": "20 route2.mx.cloudflare.net."}, {"type": 5, "data": "x."}, {"type": 15, "data": "10 MX1.Example.NET."}]});
         assert_eq!(
             parse_mx_answer(&mx),
-            vec!["aspmx.l.google.com", "route2.mx.cloudflare.net"]
+            vec!["mx1.example.net", "route2.mx.cloudflare.net"]
         );
         assert!(parse_mx_answer(&json!({"Status": 3})).is_empty());
     }

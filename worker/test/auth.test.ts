@@ -3,11 +3,11 @@ import { authVerdict, isVerified } from "../src/ingest";
 
 const real = {
   key: "authentication-results",
-  value: "mx.cloudflare.net;\n\tdkim=pass header.d=hey.com header.s=heymail header.b=msNEcI5e;\n\tdmarc=pass header.from=hey.com policy.dmarc=quarantine;\n\tspf=pass (mx.cloudflare.net: domain of postmaster@01a.relay.hey.com designates 204.62.114.224 as permitted sender) smtp.helo=01a.relay.hey.com;",
+  value: "mx.cloudflare.net;\n\tdkim=pass header.d=example.com header.s=mail header.b=msNEcI5e;\n\tdmarc=pass header.from=example.com policy.dmarc=quarantine;\n\tspf=pass (mx.cloudflare.net: domain of postmaster@relay.example.com designates 192.0.2.24 as permitted sender) smtp.helo=relay.example.com;",
 };
 
 test("reads Cloudflare's verdicts, clause by clause", () => {
-  expect(authVerdict([real])).toMatchObject({ dmarc: "pass", spf: "pass", dkim: "pass", spam_score: null, dkim_domains: ["hey.com"] });
+  expect(authVerdict([real])).toMatchObject({ dmarc: "pass", spf: "pass", dkim: "pass", spam_score: null, dkim_domains: ["example.com"] });
   expect(authVerdict([real, { key: "x-cf-spamh-score", value: "0" }])?.spam_score).toBe(0);
 });
 
@@ -18,7 +18,7 @@ test("ignores a sender-supplied header below Cloudflare's", () => {
 });
 
 test("ignores other receivers' results", () => {
-  expect(authVerdict([{ key: "authentication-results", value: "mx.google.com; dmarc=pass" }])).toBeNull();
+  expect(authVerdict([{ key: "authentication-results", value: "mx.example.net; dmarc=pass" }])).toBeNull();
 });
 
 test("a DKIM header.b chosen by the sender can't pose as the DMARC result", () => {

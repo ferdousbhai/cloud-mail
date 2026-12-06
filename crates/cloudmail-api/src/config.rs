@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, ErrorKind, Result};
@@ -8,53 +7,10 @@ pub const DEFAULT_POLL_SECONDS: u32 = 60;
 
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// The worker; both empty when Cloudmail only shows linked accounts (see `has_worker`).
+    /// The worker.
     pub api_url: String,
     pub api_token: String,
     pub poll_seconds: u32,
-    /// Linked accounts (HEY, …) by name; the name prefixes their IDs (`hey:…`).
-    pub accounts: BTreeMap<String, AccountConfig>,
-}
-
-/// A linked mail account, `[accounts.<name>]` in the config file. Opt-in: without one,
-/// cloudmail only talks to your worker.
-#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
-pub struct AccountConfig {
-    /// Which provider serves it ("hey"); defaults to the account's name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider: Option<String>,
-    /// The provider's command-line tool, when it isn't on PATH under its usual name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub command: Option<String>,
-    /// The provider's own account selector (e.g. a HEY linked-account ID); default: all.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub account: Option<String>,
-    /// Gmail: a Google OAuth client to sign in with instead of the one built into cloudmail.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub client_id: Option<String>,
-    /// The secret of `client_id`. Kept in the keyring (`client_secret_name`), never written here;
-    /// read from the file only to move an older version's into the keyring.
-    #[serde(default, skip_serializing)]
-    pub client_secret: Option<String>,
-}
-
-impl Config {
-    /// Whether there's a Cloudmail worker (deployed with `setup`, or joined with `connect`). Without
-    /// one, Cloudmail shows linked accounts only (their Screener still works; it lives in them): no mailboxes.
-    pub fn has_worker(&self) -> bool {
-        !self.api_url.is_empty()
-    }
-}
-
-/// The keyring name of a linked account's own OAuth client secret.
-pub fn client_secret_name(account: &str) -> String {
-    format!("client_secret:{account}")
-}
-
-impl AccountConfig {
-    pub fn provider<'a>(&'a self, name: &'a str) -> &'a str {
-        self.provider.as_deref().filter(|p| !p.is_empty()).unwrap_or(name)
-    }
 }
 
 /// The on-disk config file, all keys optional.
@@ -68,8 +24,6 @@ pub struct FileConfig {
     pub api_token: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub poll_seconds: Option<u32>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub accounts: BTreeMap<String, AccountConfig>,
 }
 
 fn config_dir() -> PathBuf {
@@ -175,36 +129,24 @@ pub fn env_overrides() -> Vec<&'static str> {
         .collect()
 }
 
-/// Moves secrets an older version wrote into config.toml (the API token, a Gmail OAuth client's
-/// secret) into the keyring, then rewrites the file without them. Once, on the first load that
-/// finds any; fails, leaving the file as it is, when the keyring can't take them.
+/// Moves the API token an older version wrote into config.toml into the keyring, then rewrites the
+/// file without it. Once, on the first load that finds one; fails, leaving the file as it is, when
+/// the keyring can't take it.
 pub fn migrate_secrets(file: &mut FileConfig) -> Result<bool> {
-    let tokens = file.api_token.is_some() || file.accounts.values().any(|a| a.client_secret.is_some());
-    if !tokens {
+    let Some(token) = file.api_token.take() else {
         return Ok(false);
-    }
-    let moving = |e: Error| {
-        Error::new(
-            e.kind,
-            format!(
-                "{} still holds secrets that belong in the keyring: {}",
-                path().display(),
-                e.message
-            ),
-        )
     };
-    if let Some(token) = file.api_token.take().filter(|t| !t.trim().is_empty()) {
-        crate::keyring::set(crate::keyring::API_TOKEN, "Cloudmail API token", token.trim()).map_err(moving)?;
-    }
-    for (name, account) in &mut file.accounts {
-        if let Some(secret) = account.client_secret.take().filter(|s| !s.trim().is_empty()) {
-            crate::keyring::set(
-                &client_secret_name(name),
-                &format!("Cloudmail {name} OAuth client secret"),
-                secret.trim(),
+    if !token.trim().is_empty() {
+        crate::keyring::set(crate::keyring::API_TOKEN, "Cloudmail API token", token.trim()).map_err(|e| {
+            Error::new(
+                e.kind,
+                format!(
+                    "{} still holds secrets that belong in the keyring: {}",
+                    path().display(),
+                    e.message
+                ),
             )
-            .map_err(moving)?;
-        }
+        })?;
     }
     save(file)?;
     Ok(true)
@@ -227,8 +169,7 @@ pub fn keyring_token() -> Result<Option<String>> {
 }
 
 /// Loads config: the URL from env (CLOUDMAIL_API_URL, legacy CLOUD_MAIL_*) over the file, the token
-/// from env (CLOUDMAIL_API_TOKEN) over the keyring. Linked accounts alone are a config too, without
-/// a worker.
+/// from env (CLOUDMAIL_API_TOKEN) over the keyring.
 pub fn load() -> Result<Config> {
     migrate_legacy();
     let mut file = match read_file(&path())? {
@@ -244,20 +185,13 @@ pub fn load() -> Result<Config> {
         None => None,
     }
     .filter(|v| !v.trim().is_empty());
-    for (name, account) in &mut file.accounts {
-        if account.client_id.is_some() {
-            account.client_secret = crate::keyring::get(&client_secret_name(name))?;
-        }
-    }
 
     let (api_url, api_token) = match (api_url, api_token) {
         (Some(url), Some(token)) => Ok((url, token)),
-        // Linked accounts alone, without a worker.
-        (None, _) if !file.accounts.is_empty() => Ok((String::new(), String::new())),
         (url, _) => Err(Error::new(
             ErrorKind::Config,
             format!(
-                "cloudmail isn't configured: {} (or set CLOUDMAIL_API_URL / CLOUDMAIL_API_TOKEN); `cloudmail connect <invite link>` or `cloudmail setup` sets both, or link Gmail, iCloud Mail or HEY with `cloudmail account add`",
+                "cloudmail isn't configured: {} (or set CLOUDMAIL_API_URL / CLOUDMAIL_API_TOKEN); `cloudmail connect <invite link>` or `cloudmail setup` sets both",
                 if url.is_none() {
                     format!("api_url is missing from {}", path().display())
                 } else {
@@ -270,7 +204,6 @@ pub fn load() -> Result<Config> {
         api_url,
         api_token,
         poll_seconds: file.poll_seconds.unwrap_or(DEFAULT_POLL_SECONDS).max(10),
-        accounts: file.accounts,
     })
 }
 
@@ -279,40 +212,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn secrets_are_read_but_never_written() {
-        let old: FileConfig = toml::from_str(
-            "api_url = \"https://x\"\napi_token = \"t\"\n[accounts.gmail]\nclient_id = \"i\"\nclient_secret = \"s\"\n",
-        )
-        .unwrap();
+    fn the_token_is_read_but_never_written() {
+        let old: FileConfig = toml::from_str("api_url = \"https://x\"\napi_token = \"t\"\n").unwrap();
         assert_eq!(
-            (old.api_token.as_deref(), old.accounts["gmail"].client_secret.as_deref()),
-            (Some("t"), Some("s")),
-            "an older file's secrets can be moved"
+            old.api_token.as_deref(),
+            Some("t"),
+            "an older file's token can be moved"
         );
         let text = toml::to_string(&old).unwrap();
-        assert!(!text.contains("api_token") && !text.contains("client_secret"), "{text}");
-    }
-
-    #[test]
-    fn accounts_are_optional_and_round_trip() {
-        let old: FileConfig = toml::from_str("api_url = \"https://x\"\n").unwrap();
-        assert!(old.accounts.is_empty());
-        assert!(
-            !toml::to_string(&old).unwrap().contains("accounts"),
-            "a config without accounts is written as before"
-        );
-        let mut with = old.clone();
-        with.accounts.insert(
-            "hey".into(),
-            AccountConfig {
-                command: Some("/opt/hey".into()),
-                ..Default::default()
-            },
-        );
-        let text = toml::to_string(&with).unwrap();
-        assert!(text.contains("[accounts.hey]"), "{text}");
-        let back: FileConfig = toml::from_str(&text).unwrap();
-        assert_eq!(back.accounts["hey"].command.as_deref(), Some("/opt/hey"));
-        assert_eq!(back.accounts["hey"].provider("hey"), "hey");
+        assert!(!text.contains("api_token"), "{text}");
     }
 }

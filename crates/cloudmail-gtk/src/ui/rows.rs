@@ -8,16 +8,6 @@ use crate::api::{PendingSender, ThreadSummary};
 use crate::format::short_time;
 use crate::util::subject_or_placeholder;
 
-/// A small tag naming the linked account a row came from ("HEY", "Gmail"); nothing for your worker's mail.
-fn account_badge(account: Option<&str>) -> Option<gtk::Label> {
-    let text = crate::api::provider::account_label(account?);
-    let l = gtk::Label::new(Some(&text));
-    l.add_css_class("account-badge");
-    l.set_tooltip_text(Some(&omui::tr!("In your linked {} account", text)));
-    l.set_valign(gtk::Align::Center);
-    Some(l)
-}
-
 fn label(text: &str, class: &str) -> gtk::Label {
     let l = gtk::Label::builder()
         .label(text)
@@ -49,9 +39,6 @@ pub fn thread_row(t: &ThreadSummary, sent_view: bool, default_email: Option<&str
         clip.add_css_class("time");
         top.append(&clip);
     }
-    if let Some(badge) = account_badge(t.account.as_deref()) {
-        top.append(&badge);
-    }
     if t.last_at > 0 {
         top.append(&label(&short_time(t.last_at), "time"));
     }
@@ -70,7 +57,6 @@ pub fn thread_row(t: &ThreadSummary, sent_view: bool, default_email: Option<&str
     if let (Some(to), Some(default)) = (t.to_address.as_deref(), default_email)
         && !sent_view
         && !to.eq_ignore_ascii_case(default)
-        && t.account.is_none()
     {
         // Not ellipsized: the snippet gives way so the address stays readable.
         let to_label = gtk::Label::new(Some(to));
@@ -114,9 +100,6 @@ pub fn sender_row(s: &PendingSender) -> SenderRow {
     let name = label(&s.display(), "sender");
     name.set_hexpand(true);
     top.append(&name);
-    if let Some(badge) = account_badge(s.account.as_deref()) {
-        top.append(&badge);
-    }
     if s.last_at > 0 {
         top.append(&label(&short_time(s.last_at), "time"));
     }

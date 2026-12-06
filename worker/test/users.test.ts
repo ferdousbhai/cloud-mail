@@ -226,16 +226,16 @@ test("sending is from your own mailboxes, and replies only to your own messages"
 
 test("forwarding is per user", async () => {
   const sara = await inviteSara();
-  await api(sara, "PATCH", "/api/settings", { forward_to: "sara@gmail.example" });
+  await api(sara, "PATCH", "/api/settings", { forward_to: "sara@old.example" });
   await deliver(SARA, { From: "a@example.net", To: SARA, Subject: "s" });
   await deliver(ME, { From: "a@example.net", To: ME, Subject: "s" });
-  expect(forwarded).toEqual([{ to: "sara@gmail.example", envelope: SARA }]);
-  expect((await api<{ settings: { forward_to: string } }>(OWNER_TOKEN, "GET", "/api/settings?user=sara")).body.settings.forward_to).toBe("sara@gmail.example");
+  expect(forwarded).toEqual([{ to: "sara@old.example", envelope: SARA }]);
+  expect((await api<{ settings: { forward_to: string } }>(OWNER_TOKEN, "GET", "/api/settings?user=sara")).body.settings.forward_to).toBe("sara@old.example");
   expect((await api(sara, "GET", "/api/settings?user=owner")).status).toBe(403);
   const listed = (await api<{ users: { name: string; forward_to: string }[] }>(OWNER_TOKEN, "GET", "/api/users")).body.users;
   expect(listed.map(({ name, forward_to }) => ({ name, forward_to }))).toEqual([
     { name: "owner", forward_to: "" },
-    { name: "sara", forward_to: "sara@gmail.example" },
+    { name: "sara", forward_to: "sara@old.example" },
   ]);
 });
 

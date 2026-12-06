@@ -37,18 +37,14 @@ pub fn orientation() -> Response {
     let configured = cfg.is_ok();
     let path = config::path();
     let status_line = match &cfg {
-        Ok(c) if c.has_worker() => format!("Configured: {} (config {})", c.api_url, path.display()),
-        Ok(_) => format!(
-            "Linked accounts only, no Cloudmail worker (config {}); `cloudmail connect <invite link>` or `cloudmail setup` adds one",
-            path.display()
-        ),
+        Ok(c) => format!("Configured: {} (config {})", c.api_url, path.display()),
         Err(_) => format!(
-            "Not configured yet: run `cloudmail init` to get started (an invite link, your own domains, Gmail, iCloud Mail, HEY), or straight to `cloudmail connect <invite link>` or `cloudmail setup` (config: {})",
+            "Not configured yet: run `cloudmail init` to get started (an invite link or your own domains), or straight to `cloudmail connect <invite link>` or `cloudmail setup` (config: {})",
             path.display()
         ),
     };
     let mut human = format!(
-        "{} {}\nEmail on your own domains, with Gmail, iCloud Mail and HEY alongside: read, screen and send mail from the terminal.\n\n{status_line}\n\n{}\n",
+        "{} {}\nEmail on your own domains: read, screen and send mail from the terminal.\n\n{status_line}\n\n{}\n",
         bold("cloudmail"),
         env!("CARGO_PKG_VERSION"),
         bold("Common commands:")
@@ -67,12 +63,12 @@ pub fn orientation() -> Response {
             "version": env!("CARGO_PKG_VERSION"),
             "configured": configured,
             "config_path": path,
-            "api_url": cfg.as_ref().ok().filter(|c| c.has_worker()).map(|c| c.api_url.clone()),
+            "api_url": cfg.as_ref().ok().map(|c| c.api_url.clone()),
         }),
         if configured {
             "cloudmail is configured"
         } else {
-            "cloudmail is not configured; run `cloudmail init --json` (what's ready, what to run next), `cloudmail connect <invite link>` (invited), `cloudmail setup` (your own), or `cloudmail account add gmail|icloud|hey` (linked accounts only)"
+            "cloudmail is not configured; run `cloudmail init --json` (what's ready, what to run next), `cloudmail connect <invite link>` (invited) or `cloudmail setup` (your own)"
         },
     )
     .human(human.trim_end())
@@ -80,33 +76,7 @@ pub fn orientation() -> Response {
 }
 
 pub fn status(ctx: &Ctx) -> CliResult {
-    let mail = ctx.mail()?;
-    let Some(client) = &mail.client else {
-        // Linked accounts only: they are the whole status.
-        let (statuses, human) = account_statuses(mail);
-        let data = json!({
-            "api_url": null,
-            "config_path": config::path(),
-            "healthy": true,
-            "user": null,
-            "accounts": statuses,
-        });
-        let human = format!(
-            "Worker:      none (linked accounts only)\nConfig:      {}{human}",
-            config::path().display()
-        );
-        return Ok(Response::new(data, "Linked accounts only, no Cloudmail worker")
-            .human(human)
-            .crumbs(vec![
-                crumb("inbox", "cloudmail inbox", "List the Inbox"),
-                crumb("connect", "cloudmail connect <invite link>", "Join someone's Cloudmail"),
-                crumb(
-                    "setup",
-                    "cloudmail setup you@yourdomain.com",
-                    "Mail on your own domains",
-                ),
-            ]));
-    };
+    let client = ctx.client()?;
     let counts = client.counts()?;
     let mailboxes = client.mailboxes(false)?;
     let settings = client.settings(None)?;
@@ -137,7 +107,7 @@ pub fn status(ctx: &Ctx) -> CliResult {
     if counts.screener > 0 {
         crumbs.insert(0, crumb("screener", "cloudmail screener", "Decide on waiting senders"));
     }
-    let mut data = json!({
+    let data = json!({
         "api_url": client.base_url(),
         "config_path": config::path(),
         "healthy": true,
@@ -146,37 +116,7 @@ pub fn status(ctx: &Ctx) -> CliResult {
         "mailboxes": mailboxes.len(),
         "forward_to": settings.forward_to,
     });
-    let mut human = human;
-    // Linked accounts only appear for people who added one.
-    if mail.has_accounts() {
-        let (statuses, lines) = account_statuses(mail);
-        human.push_str(&lines);
-        data["accounts"] = json!(statuses);
-    }
     Ok(Response::new(data, summary).human(human).crumbs(crumbs))
-}
-
-/// Each linked account's status, and a line each for people.
-fn account_statuses(mail: &cloudmail_api::Mail) -> (Vec<cloudmail_api::AccountStatus>, String) {
-    let statuses: Vec<_> = std::thread::scope(|s| {
-        let handles: Vec<_> = mail.accounts.iter().map(|p| s.spawn(move || p.status())).collect();
-        handles.into_iter().filter_map(|h| h.join().ok()).collect()
-    });
-    let lines = statuses
-        .iter()
-        .map(|st| {
-            format!(
-                "\n{:<13}{}",
-                format!("{}:", st.label),
-                if st.ok {
-                    format!("signed in ({})", st.addresses.join(", "))
-                } else {
-                    st.detail.clone()
-                }
-            )
-        })
-        .collect();
-    (statuses, lines)
 }
 
 pub fn mailbox(ctx: &Ctx, cmd: MailboxCommand) -> CliResult {

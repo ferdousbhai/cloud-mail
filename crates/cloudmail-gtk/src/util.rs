@@ -44,7 +44,7 @@ pub struct Draft {
     pub from: Option<String>,
     /// What `drafts::Store` keeps it under, for a draft opened from there; a new message has none yet.
     pub id: Option<String>,
-    /// The draft it is in Drafts (the worker's, or a linked account's own), which Send and Discard then act on;
+    /// The draft it is in Drafts, which Send and Discard then act on;
     /// none for a message that was never saved there.
     pub remote: Option<String>,
     /// That draft's files, which stay on it unless they are removed.
@@ -160,14 +160,14 @@ mod tests {
             email: email.into(),
         };
         let saved = cloudmail_api::Draft {
-            id: "gmail:draft:r-1".into(),
+            id: "d_r1".into(),
             from: "Robin Vale <billing@example.org>".into(),
             to: vec![who(Some("Mika"), "mika@example.com"), who(None, "sam@example.com")],
             cc: vec![who(None, "ines@example.net")],
             subject: "Lake photos".into(),
             text: "All forty.".into(),
             attachments: vec![cloudmail_api::Attachment {
-                id: "gmail:m1:1".into(),
+                id: "a_1".into(),
                 filename: "lake.jpg".into(),
                 ..Default::default()
             }],
@@ -178,10 +178,10 @@ mod tests {
         assert_eq!(d.cc, "ines@example.net");
         assert_eq!((d.subject.as_str(), d.body.as_str()), ("Lake photos", "All forty."));
         assert_eq!(d.from.as_deref(), Some("billing@example.org"));
-        assert_eq!(d.remote.as_deref(), Some("gmail:draft:r-1"));
+        assert_eq!(d.remote.as_deref(), Some("d_r1"));
         assert_eq!((d.id, d.files.len()), (None, 1));
         let plain = Draft::from_saved(&cloudmail_api::Draft::default());
-        assert_eq!(plain.from, None, "the account's usual address");
+        assert_eq!(plain.from, None, "the usual address");
     }
 
     #[test]

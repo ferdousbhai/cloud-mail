@@ -16,7 +16,7 @@
   "card.more": "and %1 more",
   "card.partial": "Some of your mail couldn't be checked.",
   "card.missing": "Install the cloudmail package to see your mail here.",
-  "card.setup": "Open Cloudmail to connect or link an account.",
+  "card.setup": "Open Cloudmail to set it up.",
   "card.open": "Open Cloudmail",
   "card.screener": "Open Screener"
 }

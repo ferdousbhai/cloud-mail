@@ -2,12 +2,12 @@
 Version=1.0
 Type=Application
 Name=Cloudmail
-Comment=Email on your own domains, plus Gmail, iCloud Mail and HEY
+Comment=Email on your own domains
 Exec=cloudmail open %u
 Icon=cloudmail
 Terminal=false
 Categories=Network;Email;
-Keywords=email;mail;screener;gmail;icloud;hey;
+Keywords=email;mail;screener;
 MimeType=x-scheme-handler/mailto;
 StartupNotify=true
 StartupWMClass=cloudmail
