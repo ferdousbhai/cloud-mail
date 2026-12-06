@@ -113,4 +113,8 @@
 {"do":"wait","role":"label","name":"Compose","visible":false}
 {"do":"wait","role":"button","name":"New message (c)","visible":true}
 {"do":"shot","path":"narrow.png"}
+# Wide again, the sidebar has its words back.
+{"do":"resize","width":1024,"height":768}
+{"do":"wait","size":[1024,768]}
+{"do":"wait","role":"label","name":"Compose","visible":true}
 {"do":"quit"}

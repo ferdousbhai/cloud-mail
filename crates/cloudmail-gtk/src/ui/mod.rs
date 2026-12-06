@@ -693,16 +693,23 @@ impl Ui {
             picker,
         });
         ui.apply_webview_background();
-        // GTK4 has no resize signal on windows; checking per frame is cheap and
-        // catches tiling WM resizes.
-        ui.window.add_tick_callback(clone!(
+        // GTK4 has no resize signal on windows. The window is given its size in its surface's `layout` signal, which
+        // runs only in a frame that lays the window out (a tiling resize among them), so a handler connected after
+        // GTK's reads the new width there. A tick callback did this before, and kept the frame clock running, the
+        // app waking every frame, for as long as the window was open. The window is realized as it is first shown,
+        // after this.
+        ui.window.connect_realize(clone!(
             #[weak]
             ui,
-            #[upgrade_or]
-            glib::ControlFlow::Break,
-            move |w, _| {
-                ui.apply_width(w.width());
-                glib::ControlFlow::Continue
+            move |window| {
+                let Some(surface) = window.surface() else { return };
+                surface.connect_layout(clone!(
+                    #[weak]
+                    ui,
+                    #[weak]
+                    window,
+                    move |_, _, _| ui.apply_width(window.width())
+                ));
             }
         ));
 
