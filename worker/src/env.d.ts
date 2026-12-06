@@ -11,3 +11,9 @@ interface Env {
 interface Env {
   WATCHERS: DurableObjectNamespace<import("./watchers").Watchers>;
 }
+
+// WEB_ACCESS is a Worker secret too, set by the browser's first-run setup (firstrun.ts) instead of the WEB_HOST and
+// ACCESS_* settings that `cloudmail web enable` deploys: JSON {host, teamDomain, aud}. Absent otherwise.
+interface Env {
+  WEB_ACCESS?: string;
+}

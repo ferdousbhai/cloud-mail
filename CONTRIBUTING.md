@@ -38,6 +38,22 @@ names over). `cf` builds the worker through Cloudflare's Vite plugin (`worker/vi
 is not used, as a command, a config file or a dependency.
 Mail that can't be parsed or stored is never bounced: the raw message is kept in R2 under `failed/`.
 
+The Deploy to Cloudflare button ([docs/deploy.md](docs/deploy.md)) deploys `worker/` from a fork with Workers
+Builds, whose deploy command is the `deploy` script in `worker/package.json` (`cf deploy`). There is no install.json
+there, so the config's defaults stand in and `cf deploy` creates the D1 database and R2 bucket they name. Nothing
+runs `cf d1 migrations apply` in that build, so the Worker applies its own migrations on its first request
+(`src/migrate.ts`, bundled with Vite's `import.meta.glob`; it keeps cf's `d1_migrations` record, so the two never
+apply a file twice). The Worker then sets itself up at `/setup` (`src/firstrun.ts`, `src/provision.ts`), signing
+its owner in to Cloudflare with OAuth.
+
+That sign-in uses one OAuth client on the maintainer's Cloudflare account (*Manage Account › OAuth clients*). It is a
+public client: authorization code with PKCE, token authentication `none`, grant type `authorization_code`, response
+type `code`, the one redirect URL `https://ferdousbhai.com/cloudmail-oauth`, and the scopes in `OAUTH.scopes` in
+`src/firstrun.ts`, all required. Its client ID goes in `OAUTH.clientId`, and it needs a logo, a client URL and the
+domain check before it can be made public. The redirect page is `site/cloudmail-oauth.html` with
+`site/cloudmail-oauth.js`. They are published on that site as `/cloudmail-oauth.html` and `/cloudmail-oauth.js`
+(its CSP allows scripts from `'self'`), and change only with it.
+
 Packages install the worker source under `/usr/share/cloudmail/worker`. `cloudmail setup` copies it
 to `~/.local/share/cloudmail/worker` and deploys from there.
 

@@ -97,6 +97,7 @@ README.md crates/cloudmail-gtk/dev/qa/mail.jsonl        => rust qa
 AGENTS.md crates/cloudmail-gtk/dev/qa/mail.jsonl docs/API.md => qa
 crates/cloudmail/src/setup.rs worker/src/api.ts         => rust qa worker
 skills/cloudmail/SKILL.md worker/src/users.ts           => rust worker
+site/cloudmail-oauth.js                                 => worker
 crates/cloudmail-gtk/dev/qa.sh worker/src/store.ts      => qa worker
 AGENTS.md Cargo.lock                                    => everything
 worker/src/api.ts .github/workflows/check.yml           => everything

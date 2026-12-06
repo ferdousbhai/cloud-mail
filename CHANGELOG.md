@@ -18,6 +18,14 @@ What changed since the last release, for its notes: the notes themselves are the
   the endpoints in docs/API.md (`/api/labels`, `/api/threads/:id/star`, `/api/threads/:id/labels`, forwarding
   through `POST /api/drafts`); run `cloudmail setup` to update it. Until then the CLI says the worker is outdated.
 
+- Cloudmail without the command line: a Deploy to Cloudflare button (README, docs/deploy.md) copies the worker into
+  your GitHub and deploys it to your Cloudflare account, and the Worker then sets itself up at `/setup` on its
+  workers.dev address. You sign in to Cloudflare there (Cloudflare's OAuth, with PKCE), and it does what
+  `cloudmail setup` and `cloudmail web enable` do: Email Routing and a rule for your address, sending, and the web
+  client at `mail.<your domain>` behind Cloudflare Access. It also sets the admin key, which it shows you once.
+  The sign-in token is used in that one request and revoked; the Worker keeps only its own secrets, and acts only
+  on the account it runs on. The page is gone once the Worker has an admin. The Worker now applies its own D1
+  migrations when they are missing, keeping the same record as `cf d1 migrations apply`.
 - Cloudmail in the browser: `cloudmail web enable mail.<your domain>` serves a web client from your worker at that
   host, behind a Cloudflare Access application whose policy lets in each user's mailbox addresses (and others given
   with `cloudmail web allow`); `user invite` and `user revoke` keep it in step. The worker verifies Access's token

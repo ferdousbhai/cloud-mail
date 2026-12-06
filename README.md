@@ -6,6 +6,10 @@ native Linux app, and a CLI that AI agents can drive without any special setup.
 
 **Screened email · native Linux app · agent-friendly CLI · no mail server.**
 
+No command line? [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/ferdousbhai/cloud-mail/tree/main/worker)
+gives you your own Cloudmail on your own Cloudflare account, set up from its own page and read in the browser
+([how](docs/deploy.md)).
+
 <sub>Not affiliated with [maillab/cloud-mail](https://github.com/maillab/cloud-mail) ("Cloud Mail")
 or [CloudMailin](https://www.cloudmailin.com). Different projects that happen to have similar names.</sub>
 

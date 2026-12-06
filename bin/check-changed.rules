@@ -35,6 +35,7 @@ packaging/check-links.sh                  rust qa  # run over the binaries those
 # The worker: its source, tests, migrations (test/support.ts applies them) and what cf and tsc are configured by.
 # No check here runs the crates against it: their tests answer with stand-ins written by hand.
 worker/*                                  worker
+site/*                                    worker   # the OAuth redirect page; worker/test/firstrun.test.ts runs its script
 
 # What the build and the check themselves are made of, and the copies shared with the other apps.
 Cargo.toml                                everything

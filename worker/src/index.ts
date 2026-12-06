@@ -1,5 +1,7 @@
 import { handleApi } from "./api";
+import { handleFirstRun } from "./firstrun";
 import { handleEmail } from "./ingest";
+import { migrated } from "./migrate";
 import { error } from "./util";
 import { handleWeb, isWebRequest } from "./web";
 
@@ -9,6 +11,10 @@ export default {
   async fetch(req, env, ctx): Promise<Response> {
     try {
       const full = withWatchers(env, ctx);
+      await migrated(full);
+      // A Worker without an admin yet (deployed by the Deploy to Cloudflare button) sets itself up at /setup.
+      const firstRun = await handleFirstRun(req, full, ctx);
+      if (firstRun) return firstRun;
       // The web client's host answers nothing without a Cloudflare Access sign-in (web.ts).
       if (isWebRequest(req, env)) return await handleWeb(req, full, ctx);
       return await handleApi(req, full, ctx);
@@ -19,7 +25,9 @@ export default {
   },
 
   async email(message, env, ctx): Promise<void> {
-    await handleEmail(message, withWatchers(env, ctx));
+    const full = withWatchers(env, ctx);
+    await migrated(full);
+    await handleEmail(message, full);
   },
 } satisfies ExportedHandler<Env>;
 

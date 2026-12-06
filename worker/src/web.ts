@@ -16,9 +16,24 @@ import indexHtml from "../web/index.html?raw";
 import manifest from "../web/manifest.webmanifest?raw";
 import serviceWorker from "../web/sw.js?raw";
 
+/**
+ * The web client's host and Access application: from cloudflare.config.ts (`cloudmail web enable` writes them to
+ * install.json), or else from the WEB_ACCESS secret the browser's first-run setup sets (firstrun.ts). Null: off.
+ */
+export function webSettings(env: Env): { host: string; teamDomain: string; aud: string } | null {
+  if (env.WEB_HOST) return { host: env.WEB_HOST.toLowerCase(), teamDomain: env.ACCESS_TEAM_DOMAIN, aud: env.ACCESS_AUD };
+  try {
+    const w = env.WEB_ACCESS ? JSON.parse(env.WEB_ACCESS) : null;
+    return typeof w?.host === "string" && w.host ? { host: w.host.toLowerCase(), teamDomain: String(w.teamDomain ?? ""), aud: String(w.aud ?? "") } : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Whether a request is for the web client: it came to the web client's host. */
 export function isWebRequest(req: Request, env: Env): boolean {
-  return !!env.WEB_HOST && new URL(req.url).hostname === env.WEB_HOST.toLowerCase();
+  const web = webSettings(env);
+  return !!web && new URL(req.url).hostname === web.host;
 }
 
 const FILES: Record<string, { body: string; type: string }> = {
@@ -71,8 +86,9 @@ function denied(status: number, message: string): Response {
 const CLI_ONLY = /^\/api\/(connect|machines|users|web\/logins)(\/|$)/;
 
 export async function handleWeb(req: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
-  if (!env.ACCESS_TEAM_DOMAIN || !env.ACCESS_AUD) return denied(503, "The web client isn't set up: the admin runs `cloudmail web enable`.");
-  const identity = await verifyAccess(req, { teamDomain: env.ACCESS_TEAM_DOMAIN, aud: env.ACCESS_AUD });
+  const web = webSettings(env);
+  if (!web?.teamDomain || !web.aud) return denied(503, "The web client isn't set up: the admin runs `cloudmail web enable`.");
+  const identity = await verifyAccess(req, { teamDomain: web.teamDomain, aud: web.aud });
   if (typeof identity === "string") return denied(403, `Sign in through Cloudflare Access first (${identity}).`);
   const caller = await userForLogin(env, identity.email);
   if (!caller) return denied(403, `${identity.email} has no mail here. The admin can let it in with \`cloudmail web allow ${identity.email} --user <name>\`.`);
