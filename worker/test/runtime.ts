@@ -1,4 +1,6 @@
 import { mock } from "bun:test";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 
 // Stand-ins for what workerd gives the worker and Bun lacks, enough for src/watchers.ts: the Durable Object base
 // class, WebSocketPair (two ends; what one end sends, the other has received), the auto-response pair, and a
@@ -11,6 +13,16 @@ class DurableObject<E> {
   ) {}
 }
 mock.module("cloudflare:workers", () => ({ DurableObject }));
+
+// The migrations Vite's import.meta.glob bundles (src/migrations.ts), read from the folder as the build would.
+const migrations = join(import.meta.dir, "..", "migrations");
+mock.module("../src/migrations", () => ({
+  MIGRATIONS: Object.fromEntries(
+    readdirSync(migrations)
+      .filter((f) => f.endsWith(".sql"))
+      .map((f) => [`../migrations/${f}`, readFileSync(join(migrations, f), "utf8")]),
+  ),
+}));
 
 /** One end of a WebSocketPair. */
 export class FakeSocket {

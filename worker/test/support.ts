@@ -23,11 +23,17 @@ export function request(env: Env, token: string, method: string, path: string, b
   );
 }
 
-/** The worker's migrations in order; only those from `from` and before `until` (file names), when given. */
+/**
+ * The worker's migrations in order; only those from `from` and before `until` (file names), when given. Each is
+ * recorded in `d1_migrations` as `cf d1 migrations apply` records it, so the worker's own check (src/migrate.ts)
+ * finds them applied.
+ */
 export function migrate(db: Database, { from, until }: { from?: string; until?: string } = {}) {
+  db.exec("CREATE TABLE IF NOT EXISTS d1_migrations (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL)");
   for (const f of readdirSync(MIGRATIONS).filter((f) => f.endsWith(".sql")).sort()) {
     if ((from && f < from) || (until && f >= until)) continue;
     db.exec(readFileSync(join(MIGRATIONS, f), "utf8"));
+    db.run("INSERT INTO d1_migrations (name) VALUES (?)", [f]);
   }
 }
 
