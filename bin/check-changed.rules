@@ -61,7 +61,6 @@ bin/check-plugin                          nothing
 # (bin/check-shared-support), and agent skills kept for working here (.agents/skills, with Claude Code's links to
 # them in .claude/skills), which nothing builds, ships or tests: the skill the command installs is skills/, above.
 AGENTS.md                                 nothing
-CLAUDE.md                                 nothing
 CONTRIBUTING.md                           nothing
 CHANGELOG.md                              nothing
 SHARED_SUPPORT.md                         nothing

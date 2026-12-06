@@ -62,7 +62,6 @@ bin/test-check-changed                                  => everything
 
 # What always runs covers these, or nothing does.
 AGENTS.md                                               => nothing
-CLAUDE.md                                               => nothing
 CONTRIBUTING.md                                         => nothing
 CHANGELOG.md                                            => nothing
 SHARED_SUPPORT.md                                       => nothing

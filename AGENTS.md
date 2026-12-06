@@ -7,6 +7,8 @@ a GTK app that read it. Only mail on domains the user owns: HEY, Gmail and iClou
 (`hey`, `gws` and iCloud for Omarchy are). User docs: README.md; worker
 HTTP API: docs/API.md; development and releases: CONTRIBUTING.md; unreleased changes: CHANGELOG.md.
 
+The faster-ci skill for this repository's checks is `.agents/skills/faster-ci/SKILL.md`: read it there.
+
 ## Layout
 
 | path | what |
