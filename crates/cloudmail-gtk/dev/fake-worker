@@ -205,6 +205,11 @@ def answer(path, query):
 
 
 class Handler(BaseHTTPRequestHandler):
+    # HTTP/1.1, as the worker speaks it: a connection stays open for the next request. Python's default, HTTP/1.0,
+    # closes it after each answer without saying so (no `Connection: close`), and the app's HTTP client, which keeps
+    # it for the next request, now and then finds it gone: "io: Peer disconnected", in a line over the list.
+    protocol_version = "HTTP/1.1"
+
     def reply(self, body):
         data = json.dumps({"error": "not found"} if body is None else body).encode()
         self.send_response(404 if body is None or body is MISSING else 503 if body is DOWN else 200)

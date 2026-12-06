@@ -215,6 +215,10 @@ pub struct Ui {
     /// The thread an open is in flight for, so a list rebuild keeps that row selected rather
     /// than the one still on screen (which would let e/i/u act on the wrong thread).
     opening: RefCell<Option<String>>,
+    /// The draft whose row is selected in Drafts, where selecting a row opens nothing for `opening` or `current` to
+    /// name. A rebuild of the list (the refresh as the window comes back, a draft saved or deleted) selects that row
+    /// again, so Enter opens the draft that was chosen and not whichever row the rebuild left selected.
+    selected_draft: RefCell<Option<String>>,
     list_gen: Cell<u64>,
     /// A full (non-soft) list load is in flight: its rows aren't there yet, so nothing else should
     /// rebuild the list from stale data meanwhile.
@@ -656,6 +660,7 @@ impl Ui {
             current: RefCell::new(None),
             images_for: RefCell::new(None),
             opening: RefCell::new(None),
+            selected_draft: RefCell::new(None),
             list_gen: Cell::new(0),
             list_loading: Cell::new(false),
             open_gen: Cell::new(0),
@@ -1106,6 +1111,7 @@ impl Ui {
         self.set_title(Some(view.icon()), move || view.title());
         self.subtitle.set_plain("");
         self.clear_reader();
+        self.selected_draft.take();
         self.load_list(false);
     }
 
@@ -1317,7 +1323,12 @@ impl Ui {
             .opening
             .borrow()
             .clone()
-            .or_else(|| self.current.borrow().as_ref().map(|d| d.thread.id.clone()));
+            .or_else(|| self.current.borrow().as_ref().map(|d| d.thread.id.clone()))
+            .or_else(|| {
+                (self.view.get() == View::Drafts)
+                    .then(|| self.selected_draft.borrow().clone())
+                    .flatten()
+            });
         let had_focus = self.list.focus_child().is_some();
         self.empty.label.remove_css_class("error");
         self.suppress.set(true);
@@ -1430,6 +1441,7 @@ impl Ui {
         // A draft is opened to be written on (Enter or a click: `open_draft`), not read here.
         if self.view.get() == View::Drafts {
             self.clear_reader();
+            *self.selected_draft.borrow_mut() = self.threads.borrow().get(idx).map(|t| t.id.clone());
             return;
         }
         let id = if self.view.get() == View::Screener {

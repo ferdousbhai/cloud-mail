@@ -51,6 +51,12 @@
 {"do":"wait","role":"list-item","name":"Lake photos, at last","selected":true}
 {"do":"shot","path":"drafts.png"}
 
+# The list read again (R here; the window coming back does it too) keeps that draft the selected one, so Enter
+# below opens it and not the row a rebuilt list happened to leave selected.
+{"do":"key","keys":"R"}
+{"do":"wait","role":"list-item","name":"Lake photos, at last","selected":true}
+{"do":"wait","role":"list-item","name":"Saturday, then","selected":false}
+
 # Enter opens the draft in a compose window, as it stands: its recipient, its address, its text and its file.
 {"do":"key","keys":"Return"}
 {"do":"wait","role":"window","name":"Draft","visible":true}
