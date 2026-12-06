@@ -24,3 +24,4 @@ ring = "0.17"
 [dev-dependencies]
 base64.workspace = true
 zbus = "5"
+tungstenite.workspace = true

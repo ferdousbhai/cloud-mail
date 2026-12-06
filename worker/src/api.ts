@@ -27,6 +27,7 @@ import {
   parseAddressList,
   textToHtml,
 } from "./util";
+import { disconnectWatchers, notifyWatchers, openWatcher } from "./watchers";
 
 interface ThreadRow {
   id: string;
@@ -546,6 +547,8 @@ export async function deliver(env: Env, u: Caller, msg: Outgoing): Promise<Respo
       newThreadFolder: "archive",
     });
     await env.DB.prepare("UPDATE threads SET unread = 0 WHERE id = ?").bind(threadId).run();
+    // Your own reply moves the thread's activity too, as a watcher reading `since` would see.
+    await notifyWatchers(env, u.id);
 
     // Anyone you write to is screened in.
     for (const r of [...to, ...cc, ...bcc]) {
@@ -596,6 +599,8 @@ export async function handleApi(req: Request, env: Env): Promise<Response> {
   const u = await authenticate(env, auth.startsWith("Bearer ") ? auth.slice(7) : "");
   if (!u) return error("unauthorized", 401);
 
+  // `cloudmail watch`: a WebSocket on which the caller's own object says the moment their mail changes.
+  if (method === "GET" && path === "/api/watch") return openWatcher(env, u.id, u.machine, req);
   if (method === "GET" && path === "/api/me") return json({ user: { name: u.name, role: u.admin ? "admin" : "user" } });
   // Your own machines: each has its own token, so adding one never signs another out.
   if (path === "/api/machines") {
@@ -605,7 +610,9 @@ export async function handleApi(req: Request, env: Env): Promise<Response> {
     return error("not found", 404);
   }
   if (method === "DELETE" && (m = path.match(/^\/api\/machines\/([\w-]+)$/))) {
-    return (await removeMachine(env, u.id, m[1])) ? json({ ok: true }) : error("not found", 404);
+    if (!(await removeMachine(env, u.id, m[1]))) return error("not found", 404);
+    await disconnectWatchers(env, u.id, m[1]);
+    return json({ ok: true });
   }
   if (path === "/api/users" || path.startsWith("/api/users/")) {
     if (!u.admin) return error("only the admin manages users", 403);
@@ -852,5 +859,6 @@ async function users(env: Env, req: Request, url: URL): Promise<Response> {
   if (user.id === OWNER) return error("the admin signs in with the worker's API_TOKEN; rotate it with `cloudmail setup --force`");
   const purge = url.searchParams.get("purge") === "1";
   await revokeUser(env, user, purge);
+  await disconnectWatchers(env, user.id);
   return json({ ok: true, purged: purge });
 }

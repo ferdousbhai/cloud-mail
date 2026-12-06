@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { beforeEach, expect, setSystemTime, test } from "bun:test";
 import { handleApi } from "../src/api";
 import { handleEmail } from "../src/ingest";
-import { d1, migrate, r2, request } from "./support";
+import { d1, migrate, r2, request, watchers } from "./support";
 
 let db: Database;
 let env: Env;
@@ -20,6 +20,7 @@ beforeEach(() => {
   env = {
     DB: d1(db),
     BUCKET: r2(),
+    WATCHERS: watchers(),
     API_TOKEN: OWNER_TOKEN,
     EMAIL: { send: async () => ({ messageId: `sent-${crypto.randomUUID()}@example.org` }) },
   } as unknown as Env;

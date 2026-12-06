@@ -7,6 +7,7 @@ pub mod desktop;
 pub mod error;
 pub mod keyring;
 pub mod open;
+pub mod push;
 pub mod search;
 pub mod text;
 pub mod types;

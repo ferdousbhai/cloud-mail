@@ -108,7 +108,7 @@ senders are blocked everywhere. Replying to / emailing someone approves them.
 | Method | Path | Body / query | Returns |
 |---|---|---|---|
 | GET | `/api/counts` | | `{ "screener": 3, "inbox": 12, "inbox_unread": 2 }` (screener = number of senders in `/api/screener`) |
-| GET | `/api/threads` | `?folder=inbox\|archive\|screener\|sent\|blocked\|all&limit=50&before=<last_at>&since=<last_at>&unread=1&q=<search>` | `{ "threads": [ThreadSummary] }` newest first. `all` = every non-blocked folder. `since` returns only threads with activity after that time (use it to poll for new mail); `unread=1` only unread threads. For `sent`, `last_at`, `before` and `since` use the time you last wrote in the thread. `q` does full-text search across all non-blocked folders (folder ignored). Search refinements, with or without `q`: `from` and `to` (text in the sender's, or a recipient's, name or address), `subject` (words in the subject), `exact` (a phrase), `any` (words, at least one), `none` (words, none of them), `date_since` and `date_before` (Unix ms, exclusive), `in=inbox\|archive\|sent` and `attachment=any\|images\|pdfs\|calendar_invites\|documents\|spreadsheets\|presentations\|media\|zip_files`. A thread is found when one of its messages meets all of them, and the answer then also has `"refinements": [names applied]`: a worker from before them ignores them and names none, which is how the CLI tells (`worker_outdated`). A value that isn't one is a 400. |
+| GET | `/api/threads` | `?folder=inbox\|archive\|screener\|sent\|blocked\|all&limit=50&before=<last_at>&since=<last_at>&unread=1&q=<search>` | `{ "threads": [ThreadSummary] }` newest first. `all` = every non-blocked folder. `since` returns only threads with activity after that time (what a watcher reads when told of new mail); `unread=1` only unread threads. For `sent`, `last_at`, `before` and `since` use the time you last wrote in the thread. `q` does full-text search across all non-blocked folders (folder ignored). Search refinements, with or without `q`: `from` and `to` (text in the sender's, or a recipient's, name or address), `subject` (words in the subject), `exact` (a phrase), `any` (words, at least one), `none` (words, none of them), `date_since` and `date_before` (Unix ms, exclusive), `in=inbox\|archive\|sent` and `attachment=any\|images\|pdfs\|calendar_invites\|documents\|spreadsheets\|presentations\|media\|zip_files`. A thread is found when one of its messages meets all of them, and the answer then also has `"refinements": [names applied]`: a worker from before them ignores them and names none, which is how the CLI tells (`worker_outdated`). A value that isn't one is a 400. |
 | GET | `/api/threads/:id` | | `{ "thread": ThreadSummary, "messages": [Message] }` oldest first. Does not mark read. |
 | POST | `/api/threads/:id/move` | `{ "folder": "inbox"\|"archive" }` | `{ "ok": true }`; only moves a thread already in inbox/archive, otherwise 409 (a Screener or Blocked thread moves when its sender is approved or blocked) |
 | POST | `/api/threads/:id/read` | `{ "unread": false }` | `{ "ok": true }` |
@@ -131,6 +131,7 @@ senders are blocked everywhere. Replying to / emailing someone approves them.
 | DELETE | `/api/mailboxes/:email` | | `{ "ok": true }` (admin) |
 | GET | `/api/settings` | `?user=<name>` (admin) | `{ "settings": { "forward_to": "" } }` |
 | PATCH | `/api/settings` | `{ "forward_to": "me@elsewhere.com" }` (`""` turns forwarding off); `?user=<name>` (admin) | `{ "ok": true, "settings": {…} }` |
+| GET | `/api/watch` | WebSocket upgrade, with the token in `Authorization` as for every call | `101`: a socket on which the worker sends `{"event":"changed"}` the moment the caller's mail changes (a message stored for them, or one they sent); it says nothing of what changed. See "Watching" below. Without an upgrade, 426; a worker from before it answers 404 |
 | GET | `/api/me` | | `{ "user": { "name", "role": "admin"\|"user" } }` |
 | GET | `/api/users` | | admin: `{ "users": [{ "name", "role", "mailboxes": [email], "connected", "invite_expires_at", "revoked", "created_at", "forward_to" }] }` |
 | POST | `/api/users` | `{ "name": "sam", "mailboxes"?: [email] }` | admin: `{ "ok": true, "user": { "name", "role", "mailboxes" }, "invite": Invite }` – creates the user, or for an existing one adds the mailboxes and issues a new invite (replacing any pending one, and letting a revoked user back in) |
@@ -139,6 +140,16 @@ senders are blocked everywhere. Replying to / emailing someone approves them.
 | GET | `/api/machines` | | `{ "machines": [{ "id": "k_…", "name", "created_at", "current" }] }` – the machines signed in as you, oldest first; `current` is the one asking. Whoever signs in with the `API_TOKEN` secret isn't listed |
 | POST | `/api/machines` | | `{ "ok": true, "invite": Invite }` – a one-time link that signs another machine in as you (replacing any pending invite of yours) |
 | DELETE | `/api/machines/:id` | | `{ "ok": true }` – signs that machine of yours out; 404 if it isn't yours |
+
+### Watching
+
+`cloudmail watch` opens `GET /api/watch` and, on every `{"event":"changed"}` and on every (re)connection, reads
+`/api/threads?since=<newest last_at it printed>`. Each user's sockets are held by a Durable Object of their own
+(`Watchers`, one per user, `worker/src/watchers.ts`), through the WebSocket Hibernation API: an idle socket keeps
+nothing running. The email handler and `POST /api/send` tell the user's object once the message is stored, and it
+writes the notice to each of that user's sockets; nobody else's object hears of it. A watcher may send `ping`, which
+is answered `pong` without waking the object. Signing a machine out (`DELETE /api/machines/:id`) closes the sockets
+its token opened, and signing a user out closes all of theirs (close code 4001).
 
 `Invite` is `{ "code": "inv_…", "url": "https://<worker>/invite/inv_…", "expires_at": … }`. Opening the
 `url` in a browser (`GET /invite/:code`, no token) shows how to use it: `cloudmail connect <url>`.

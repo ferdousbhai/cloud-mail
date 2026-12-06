@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { bindings, defineConfig } from "cf/config";
+import { bindings, defineConfig, exports } from "cf/config";
 
 // One Cloudmail install: its worker, D1 database, R2 bucket and Cloudflare account. `cloudmail setup`
 // creates them and writes their names and IDs to install.json (not committed). Without install.json
@@ -38,6 +38,12 @@ export default defineConfig({
 			EMAIL: bindings.sendEmail({}),
 			// Secret: API_TOKEN, set by `cloudmail setup` (cf workers secrets update) after the first
 			// deploy. Not declared here: cf deploy keeps a Worker's existing secrets.
+		},
+		// Each user's open `cloudmail watch` connections (src/watchers.ts), a Durable Object class on SQLite storage (the
+		// only kind the Workers Free plan has). The worker reaches it as ctx.exports.Watchers, so no binding names it. A
+		// deploy (`cloudmail setup`, run again) creates its namespace the first time; nothing else is applied by hand.
+		exports: {
+			Watchers: exports.durableObject({ storage: "sqlite" }),
 		},
 	},
 });

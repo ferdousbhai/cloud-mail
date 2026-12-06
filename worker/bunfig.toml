@@ -1,0 +1,4 @@
+[test]
+# What workerd gives the worker and Bun lacks: the `cloudflare:workers` module, WebSocketPair and a Response that
+# carries a WebSocket (test/runtime.ts).
+preload = ["./test/runtime.ts"]

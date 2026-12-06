@@ -25,6 +25,18 @@ struct Mock {
 }
 
 fn mock(handler: impl Fn(&Req) -> (u16, Vec<u8>, &'static str) + Send + Sync + 'static) -> Mock {
+    mock_push(handler, None)
+}
+
+/// What a stand-in worker with push does with a watcher's WebSocket: given it, and which connection it is (0 first).
+type PushHandler = Arc<dyn Fn(tungstenite::WebSocket<std::net::TcpStream>, usize) + Send + Sync>;
+
+/// A stand-in worker that also takes `GET /api/watch` upgrades (with the test token), handing each socket to `push`.
+fn mock_push(
+    handler: impl Fn(&Req) -> (u16, Vec<u8>, &'static str) + Send + Sync + 'static,
+    push: Option<PushHandler>,
+) -> Mock {
+    let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let log = Arc::new(Mutex::new(Vec::new()));
@@ -33,7 +45,7 @@ fn mock(handler: impl Fn(&Req) -> (u16, Vec<u8>, &'static str) + Send + Sync + '
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
-            let (handler, log) = (handler.clone(), log2.clone());
+            let (handler, log, push, connections) = (handler.clone(), log2.clone(), push.clone(), connections.clone());
             std::thread::spawn(move || {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 loop {
@@ -46,7 +58,7 @@ fn mock(handler: impl Fn(&Req) -> (u16, Vec<u8>, &'static str) + Send + Sync + '
                         parts.next().unwrap_or("").to_string(),
                         parts.next().unwrap_or("").to_string(),
                     );
-                    let (mut len, mut auth) = (0usize, String::new());
+                    let (mut len, mut auth, mut upgrade, mut key) = (0usize, String::new(), false, String::new());
                     loop {
                         let mut h = String::new();
                         reader.read_line(&mut h).unwrap();
@@ -58,6 +70,8 @@ fn mock(handler: impl Fn(&Req) -> (u16, Vec<u8>, &'static str) + Send + Sync + '
                         match k.to_ascii_lowercase().as_str() {
                             "content-length" => len = v.trim().parse().unwrap_or(0),
                             "authorization" => auth = v.trim().to_string(),
+                            "upgrade" => upgrade = v.trim().eq_ignore_ascii_case("websocket"),
+                            "sec-websocket-key" => key = v.trim().to_string(),
                             _ => {}
                         }
                     }
@@ -70,6 +84,21 @@ fn mock(handler: impl Fn(&Req) -> (u16, Vec<u8>, &'static str) + Send + Sync + '
                         auth,
                     };
                     log.lock().unwrap().push(req.clone());
+                    if let Some(push) = push.as_ref().filter(|_| upgrade && req.path == "/api/watch")
+                        && req.auth == "Bearer test-token"
+                    {
+                        let accept = tungstenite::handshake::derive_accept_key(key.as_bytes());
+                        let head = format!(
+                            "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: {accept}\r\n\r\n"
+                        );
+                        stream.write_all(head.as_bytes()).unwrap();
+                        let n = connections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        push(
+                            tungstenite::WebSocket::from_raw_socket(stream, tungstenite::protocol::Role::Server, None),
+                            n,
+                        );
+                        return;
+                    }
                     // Redeeming an invite is the one call without a token.
                     let (status, bytes, ctype) = if req.auth != "Bearer test-token" && req.path != "/api/connect" {
                         (401, br#"{"error":"unauthorized"}"#.to_vec(), "application/json")
@@ -702,6 +731,179 @@ fn watch_pages_back_through_a_burst_larger_than_one_page() {
     assert_eq!(ids.len(), 250);
     assert_eq!(ids.first().map(String::as_str), Some("t_1"));
     assert_eq!(ids.last().map(String::as_str), Some("t_250"));
+}
+
+/// A worker's mail as `/api/threads` serves it: `since`, `before` and `limit` honoured, newest first.
+fn mailbox(threads: Arc<Mutex<Vec<Value>>>) -> impl Fn(&Req) -> (u16, Vec<u8>, &'static str) + Send + Sync + 'static {
+    move |req: &Req| {
+        if !req.path.starts_with("/api/threads?") {
+            return default_handler(req);
+        }
+        let q = |k: &str| {
+            req.path
+                .split(['?', '&'])
+                .find_map(|kv| kv.strip_prefix(&format!("{k}=")))
+                .and_then(|v| v.parse::<i64>().ok())
+        };
+        let (since, before, limit) = (
+            q("since").unwrap_or(0),
+            q("before").unwrap_or(i64::MAX),
+            q("limit").unwrap_or(50),
+        );
+        let mut all = threads.lock().unwrap().clone();
+        all.sort_by_key(|t| -t["last_at"].as_i64().unwrap());
+        let page: Vec<Value> = all
+            .into_iter()
+            .filter(|t| {
+                (since..before).contains(&t["last_at"].as_i64().unwrap()) && t["last_at"].as_i64() != Some(since)
+            })
+            .take(limit as usize)
+            .collect();
+        ok(json!({ "threads": page }))
+    }
+}
+
+/// `cloudmail watch` with these arguments, which must end on its own within `secs` seconds.
+fn watch_within(m: &Mock, args: &[&str], secs: u64) -> Output {
+    let home = temp_home("watch");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cloudmail"))
+        .arg("watch")
+        .args(args)
+        .env("DBUS_SESSION_BUS_ADDRESS", NO_BUS)
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env("HOME", &home)
+        .env("CLOUDMAIL_API_URL", &m.url)
+        .env("CLOUDMAIL_API_TOKEN", "test-token")
+        .current_dir(&home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() > deadline {
+            child.kill().unwrap();
+            let o = child.wait_with_output().unwrap();
+            panic!(
+                "watch still running after {secs}s: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    child.wait_with_output().unwrap()
+}
+
+fn printed_ids(o: &Output) -> Vec<String> {
+    String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|v| v["event"] == "thread")
+        .map(|v| v["thread"]["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+const NOTICE: &str = r#"{"event":"changed"}"#;
+
+/// Keeps a pushed socket open, answering what the watcher sends, until the watcher goes.
+fn hold(mut ws: tungstenite::WebSocket<std::net::TcpStream>) {
+    while ws.read().is_ok() {}
+}
+
+#[test]
+fn watch_prints_new_mail_the_moment_the_worker_says_so() {
+    let threads = Arc::new(Mutex::new(vec![thread_summary("t_old", "inbox", 1000)]));
+    let store = threads.clone();
+    let push: PushHandler = Arc::new(move |mut ws, _| {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        store.lock().unwrap().push(thread_summary("t_new", "screener", 2000));
+        ws.send(tungstenite::Message::text(NOTICE)).unwrap();
+        hold(ws);
+    });
+    let m = mock_push(mailbox(threads), Some(push));
+    // An hour between checks: only the push can bring the new mail in time.
+    let o = watch_within(&m, &["--interval", "3600", "--max-polls", "2"], 20);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(printed_ids(&o), ["t_new"]);
+    assert!(!String::from_utf8_lossy(&o.stderr).contains("checking every"));
+    let paths: Vec<String> = requests(&m).into_iter().map(|r| r.path).collect();
+    assert_eq!(paths.iter().filter(|p| *p == "/api/watch").count(), 1, "{paths:?}");
+    // The socket was opened with the API token.
+    assert!(
+        requests(&m)
+            .iter()
+            .filter(|r| r.path == "/api/watch")
+            .all(|r| r.auth == "Bearer test-token")
+    );
+}
+
+#[test]
+fn watch_reconnects_and_catches_up_on_what_came_while_it_was_away() {
+    let threads = Arc::new(Mutex::new(vec![thread_summary("t_old", "inbox", 1000)]));
+    let store = threads.clone();
+    let push: PushHandler = Arc::new(move |mut ws, n| {
+        if n == 0 {
+            // Mail comes, and the connection drops before anyone is told.
+            store.lock().unwrap().push(thread_summary("t_away", "inbox", 2000));
+            let _ = ws.close(None);
+            let _ = ws.flush();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        store.lock().unwrap().push(thread_summary("t_back", "inbox", 3000));
+        ws.send(tungstenite::Message::text(NOTICE)).unwrap();
+        hold(ws);
+    });
+    let m = mock_push(mailbox(threads), Some(push));
+    // Caught up on each connection, then told once: three reads.
+    let o = watch_within(&m, &["--interval", "3600", "--max-polls", "3"], 20);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(printed_ids(&o), ["t_away", "t_back"]);
+    let opened = requests(&m).into_iter().filter(|r| r.path == "/api/watch").count();
+    assert_eq!(opened, 2);
+}
+
+#[test]
+fn watch_polls_a_worker_without_push_and_says_so_once() {
+    // default_handler answers /api/watch with 404, as a worker deployed before push does.
+    let m = mock(default_handler);
+    let o = watch_within(&m, &["--interval", "0", "--max-polls", "3"], 20);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(printed_ids(&o), ["t_new"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(err.matches("checking every 1s instead").count(), 1, "{err}");
+    let paths: Vec<String> = requests(&m).into_iter().map(|r| r.path).collect();
+    assert_eq!(
+        paths.iter().filter(|p| p.starts_with("/api/threads?")).count(),
+        4,
+        "{paths:?}"
+    );
+}
+
+#[test]
+fn watch_stops_when_the_token_is_refused() {
+    let m = mock_push(default_handler, Some(Arc::new(|ws, _| hold(ws))));
+    let home = temp_home("watch");
+    let o = Command::new(env!("CARGO_BIN_EXE_cloudmail"))
+        .args(["watch", "--since", "0"])
+        .env("DBUS_SESSION_BUS_ADDRESS", NO_BUS)
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env("HOME", &home)
+        .env("CLOUDMAIL_API_URL", &m.url)
+        .env("CLOUDMAIL_API_TOKEN", "wrong-token")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("unauthorized"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
 }
 
 #[test]

@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { beforeEach, expect, test } from "bun:test";
-import { d1, migrate, r2, request } from "./support";
+import { d1, migrate, r2, request, watchers } from "./support";
 
 let db: Database;
 let bucket: ReturnType<typeof r2>;
@@ -19,6 +19,7 @@ beforeEach(() => {
   env = {
     DB: d1(db),
     BUCKET: bucket,
+    WATCHERS: watchers(),
     API_TOKEN: OWNER,
     EMAIL: {
       send: async (m: Record<string, unknown>) => {

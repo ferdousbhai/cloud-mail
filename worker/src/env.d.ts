@@ -5,3 +5,9 @@
 interface Env {
   API_TOKEN: string;
 }
+
+// WATCHERS is the worker's own Durable Object class, which index.ts hands on from ctx.exports (cloudflare.config.ts
+// declares the class; no binding names it).
+interface Env {
+  WATCHERS: DurableObjectNamespace<import("./watchers").Watchers>;
+}

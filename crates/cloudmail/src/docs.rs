@@ -189,7 +189,7 @@ pub const EXAMPLES: &[(&str, &[&str])] = &[
         "watch",
         &[
             "cloudmail watch",
-            "cloudmail watch --folder screener --interval 60",
+            "cloudmail watch --folder screener",
             "cloudmail watch --json | while read -r line; do echo \"$line\" | jq .thread.subject; done",
         ],
     ),
@@ -781,9 +781,11 @@ about 3.5 MiB of attachments (Cloudflare Email Service takes 5 MiB per message o
 `bad_request` naming the limit. `--dry-run` lists the files as `{filename, mime_type, size}`; a send's
 `message.attachments` lists them as stored.
 
-Watch for new mail (JSONL, one object per new or updated thread):
+Watch for new mail (JSONL, one object per new or updated thread), printed the moment the worker stores it. A worker
+from before that is asked every `--interval` seconds (30 by default) instead, which `watch` says once on stderr;
+`cloudmail setup` updates it:
 
-    cloudmail watch --folder all --interval 30
+    cloudmail watch --folder all
     # {"event":"thread","thread":{"id":"t_…","folder":"screener","from":{…},"subject":"…",…}}
 
 ## Search

@@ -2,6 +2,8 @@ import { Database } from "bun:sqlite";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { handleApi } from "../src/api";
+import { Watchers } from "../src/watchers";
+import type { FakeSocket } from "./runtime";
 
 // workerd has crypto.subtle.timingSafeEqual; Bun doesn't.
 const subtle = crypto.subtle as SubtleCrypto & { timingSafeEqual?: (a: Uint8Array, b: Uint8Array) => boolean };
@@ -70,5 +72,31 @@ export function r2() {
     delete: async (keys: string | string[]) => {
       for (const k of Array.isArray(keys) ? keys : [keys]) objects.delete(k);
     },
+  };
+}
+
+/**
+ * The WATCHERS namespace: one Watchers object per name, as `getByName` gives, on a state that keeps its accepted
+ * sockets (with their tags) the way the Hibernation API does. `sockets(name)` lists an object's open ones.
+ */
+export function watchers() {
+  const objects = new Map<string, { object: Watchers; accepted: { ws: FakeSocket; tags: string[] }[] }>();
+  const get = (name: string) => {
+    let entry = objects.get(name);
+    if (!entry) {
+      const accepted: { ws: FakeSocket; tags: string[] }[] = [];
+      const state = {
+        acceptWebSocket: (ws: FakeSocket, tags: string[] = []) => void accepted.push({ ws, tags }),
+        getWebSockets: (tag?: string) => accepted.filter((a) => a.ws.closed === null && (tag === undefined || a.tags.includes(tag))).map((a) => a.ws),
+        setWebSocketAutoResponse: () => {},
+      };
+      entry = { object: new Watchers(state as unknown as DurableObjectState, {} as Env), accepted };
+      objects.set(name, entry);
+    }
+    return entry;
+  };
+  return {
+    getByName: (name: string) => get(name).object,
+    sockets: (name: string) => get(name).accepted.filter((a) => a.ws.closed === null),
   };
 }

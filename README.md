@@ -192,7 +192,8 @@ Open **Cloudmail** from the app launcher.
   Cloudflare emails that address a link to confirm it. Turn it off later with
   `cloudmail settings set forward-to ""`.
 - `--dry-run` shows every step first. Running setup again is safe, and is how you update the
-  worker after an upgrade.
+  worker after an upgrade: it deploys the new worker with everything it declares, such as the Durable Object
+  that tells `cloudmail watch` of new mail.
 - Sending adds SPF/DKIM records and a `p=reject` DMARC record to the domain. If another service
   sends mail as that domain, set it up with SPF/DKIM first.
 
@@ -228,8 +229,14 @@ cloudmail compose --to a@example.com --subject Invoice -m "Attached." --attach i
 cloudmail draft create --to a@example.com --subject Invoice -m "Attached." --attach invoice.pdf   # saved, not sent
 cloudmail draft list          # also: draft show|edit|send|delete <id>
 cloudmail search invoice --from jane@example.com --date last_30_days --attachment pdfs
-cloudmail watch --folder all  # stream new mail (JSON lines when piped)
+cloudmail watch --folder all  # new mail the moment it arrives (JSON lines when piped)
 ```
+
+`cloudmail watch` is told by your worker the moment a message is stored, over a WebSocket the worker keeps for you
+(a Durable Object, which costs nothing while it waits and is in Cloudflare's free plan). It reconnects by itself and
+first prints whatever came while it was away. A worker set up before this is asked every `--interval` seconds (30
+by default) instead, which `watch` says once; run `cloudmail setup` again to update it, and `watch` picks up the
+push within ten minutes, or at once when started again.
 
 `cloudmail search` takes words, refinements, or both: `--from`, `--to`, `--subject`, `--exact`, `--any`, `--none`,
 `--date` (`last_7_days`, `last_30_days`, `last_90_days`, a year; or `--since`/`--before`), `--in inbox|archive|sent`
@@ -404,7 +411,9 @@ What it doesn't do (yet), so you know before you move a domain:
 - **There's no web or mobile client.** To read mail on your phone for now, `--forward-to` a copy
   to an inbox you already use there.
 - **Sending needs Cloudflare's Workers Paid plan** (about $5/month, 3,000 emails/month included,
-  then $0.35 per 1,000). Receiving works on the free plan.
+  then $0.35 per 1,000). Receiving works on the free plan, and so does `cloudmail watch`'s push (its Durable
+  Object keeps its data in SQLite, the kind the free plan has: 100,000 requests a day, which a few people's mail
+  is far from).
 - **Cloudflare's Email Sending is still in beta.** One outgoing message can be at most 5 MiB
   once encoded, which leaves about 3.5 MiB for attachments. Messages to at most 50 recipients.
 - **No import of existing mail.** Cloudmail starts from the mail that arrives after setup.

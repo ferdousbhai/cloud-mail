@@ -540,7 +540,7 @@ pub struct RawArgs {
 
 #[derive(Args, Debug)]
 pub struct WatchArgs {
-    /// Seconds between checks
+    /// Seconds between checks, only for a worker that can't yet tell the watcher of new mail itself
     #[arg(long, default_value_t = 30)]
     pub interval: u64,
     #[arg(long, value_enum, default_value_t = WatchFolder::All)]
@@ -548,7 +548,7 @@ pub struct WatchArgs {
     /// Also emit threads with activity after this time (Unix ms); default: only new activity
     #[arg(long)]
     pub since: Option<i64>,
-    /// Stop after this many checks (default: run until interrupted)
+    /// Stop after reading what changed this many times (default: run until interrupted)
     #[arg(long)]
     pub max_polls: Option<u64>,
 }

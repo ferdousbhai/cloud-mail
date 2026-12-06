@@ -128,7 +128,7 @@ cloudmail reply <tid> -m "…" [--all] [--attach f] --dry-run --json   # sends: 
 cloudmail compose --to a@x.com --subject S -m "…" [--from <your addr>] [--attach f]   # sends
 cloudmail mailbox list --json              # the user's own addresses (valid --from values)
 cloudmail attachment list <tid>; cloudmail attachment save <aid> -o ~/Downloads/
-cloudmail watch --folder all --interval 30 # JSONL stream of new/updated threads
+cloudmail watch --folder all               # JSONL stream of new/updated threads, as they arrive
 ```
 
 IDs: threads `t_…`, messages `m_…`, attachments `a_…`, drafts `d_…`. Times are Unix ms. Long bodies:
@@ -163,5 +163,6 @@ draft in the composer); it reads nothing back.
 - `thread delete` and `draft delete` are for good: nothing is kept in a Trash.
 - Folders are `screener`, `inbox`, `archive` and `blocked` (`sent` and `all` are views). No labels, and no
   other folders.
-- `watch` checks on an interval (30 seconds by default); nothing is pushed.
+- `watch` hears of new mail the moment the worker stores it. A worker not updated since then is checked every
+  `--interval` seconds (30 by default) instead, which `watch` says once on stderr; `cloudmail setup` updates it.
 - `raw` gives a received message's original .eml; a sent message has none.

@@ -3,6 +3,7 @@ import { getDomain } from "tldts";
 import { deleteThread, type Folder, type NewAttachment, type NewMessage, senderStatus, setSenderStatus, storeMessage, type ThreadRef } from "./store";
 import { DEFAULT_SETTINGS, findMailbox, getSettings, type Mailbox, mailboxes } from "./mailboxes";
 import { OWNER } from "./users";
+import { notifyWatchers } from "./watchers";
 import { flattenAddresses, messageIdList, normalizeEmail, normalizeMessageId, toArrayBuffer } from "./util";
 
 export async function handleEmail(message: ForwardableEmailMessage, env: Env): Promise<void> {
@@ -275,4 +276,6 @@ async function ingest(
       .bind(stored.threadId, from.email)
       .run();
   }
+  // Stored, and in the folder it stays in: the user's watchers hear of it now.
+  await notifyWatchers(env, userId);
 }

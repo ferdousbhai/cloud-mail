@@ -74,7 +74,7 @@ impl Client {
         format!("{}{}", self.base, path)
     }
 
-    fn auth(&self) -> String {
+    pub(crate) fn auth(&self) -> String {
         format!("Bearer {}", self.token)
     }
 

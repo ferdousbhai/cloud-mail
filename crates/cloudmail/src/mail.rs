@@ -3,6 +3,7 @@
 use serde_json::json;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use cloudmail_api::text::{
     bare_email, html_to_text, human_size, quote, reply_subject, short_time, split_addresses, unused_path,
@@ -862,47 +863,147 @@ pub fn watch(ctx: &Ctx, a: &WatchArgs) -> CliResult {
         }
     };
     // Start from the newest activity the worker knows about, so clock skew can't drop or repeat mail.
-    let mut since = match a.since {
+    let since = match a.since {
         Some(s) => s,
         None => fetch(None, None, 1)?.first().map(|t| t.last_at).unwrap_or(0),
     };
-    let machine = ctx.mode.is_machine();
-    if !machine {
-        eprintln!("Watching {folder} every {}s (Ctrl+C to stop)…", a.interval);
-    }
-    let mut polls = 0u64;
-    let mut failures = 0u32;
-    loop {
-        match changes_since(since) {
+    let mut w = Watch {
+        machine: ctx.mode.is_machine(),
+        since,
+        checks: 0,
+        max_checks: a.max_polls,
+    };
+    let check = |w: &mut Watch| -> std::result::Result<Checked, CliError> {
+        let result = changes_since(w.since);
+        w.checks += 1;
+        match result {
             Ok(mut threads) => {
-                failures = 0;
                 threads.sort_by_key(|t| t.last_at);
                 for t in &threads {
-                    emit(t, machine);
-                    since = since.max(t.last_at);
+                    emit(t, w.machine);
+                    w.since = w.since.max(t.last_at);
                 }
             }
             Err(e) if matches!(e.kind, ErrorKind::Unauthorized | ErrorKind::Config) => return Err(e.into()),
             Err(e) => {
-                failures += 1;
-                if machine {
-                    println!(
-                        "{}",
-                        output::json_safe(
-                            &json!({ "event": "error", "code": e.kind.code(), "message": e.message }).to_string()
-                        )
-                    );
-                } else {
-                    eprintln!("{}", output::terminal_safe(&format!("warning: {e} (retrying)")));
-                }
+                w.warn(&e);
+                return Ok(if w.done() { Checked::Done } else { Checked::Failed });
             }
         }
-        polls += 1;
-        if a.max_polls.is_some_and(|m| polls >= m) {
-            return Ok(Response::silent());
+        Ok(if w.done() { Checked::Done } else { Checked::Ok })
+    };
+
+    // The worker tells this watcher the moment mail changes, over a WebSocket; each time it does, and on every
+    // (re)connection, the watcher reads what changed since the last thread it printed. A worker without that
+    // (deployed before it) is asked every `--interval` seconds instead, and asked again for the socket now and then.
+    const RETRY_PUSH: Duration = Duration::from_secs(10 * 60);
+    let mut said = false;
+    let mut failures = 0u32;
+    loop {
+        match client.watch_socket() {
+            Ok(Some(mut push)) => {
+                if !said && !w.machine {
+                    eprintln!("Watching {folder} as mail arrives (Ctrl+C to stop)…");
+                }
+                said = true;
+                let opened = Instant::now();
+                match check(&mut w)? {
+                    Checked::Done => return Ok(Response::silent()),
+                    Checked::Failed => {}
+                    Checked::Ok => loop {
+                        if let Err(e) = push.wait() {
+                            w.warn(&e);
+                            break;
+                        }
+                        match check(&mut w)? {
+                            Checked::Done => return Ok(Response::silent()),
+                            Checked::Ok => {}
+                            // Read again on the next connection, which catches up.
+                            Checked::Failed => break,
+                        }
+                    },
+                }
+                drop(push);
+                // A connection that held for a while reconnects at once (a deploy, a network change); one that keeps
+                // ending soon after it opens backs off, to a minute.
+                failures = if opened.elapsed() >= Duration::from_secs(60) {
+                    1
+                } else {
+                    failures + 1
+                };
+                std::thread::sleep(backoff(failures));
+            }
+            Ok(None) => {
+                if !said {
+                    eprintln!(
+                        "This worker doesn't push new mail yet (run `cloudmail setup` again to update it); checking every {}s instead.",
+                        a.interval.max(1)
+                    );
+                }
+                said = true;
+                let until = Instant::now() + RETRY_PUSH;
+                loop {
+                    match check(&mut w)? {
+                        Checked::Done => return Ok(Response::silent()),
+                        Checked::Ok => failures = 0,
+                        Checked::Failed => failures += 1,
+                    }
+                    if Instant::now() >= until {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_secs(a.interval.max(1) * u64::from(failures.clamp(1, 6))));
+                }
+            }
+            Err(e) if matches!(e.kind, ErrorKind::Unauthorized | ErrorKind::Config) => return Err(e.into()),
+            Err(e) => {
+                w.warn(&e);
+                failures += 1;
+                std::thread::sleep(backoff(failures));
+            }
         }
-        let backoff = a.interval.max(1) * u64::from(failures.clamp(1, 6));
-        std::thread::sleep(std::time::Duration::from_secs(backoff));
+    }
+}
+
+/// How long a watcher waits before connecting again after `failures` connections in a row ended early: not at all
+/// after the first, then 1, 2, 4… seconds, a minute at most.
+fn backoff(failures: u32) -> Duration {
+    Duration::from_secs(match failures {
+        0 | 1 => 0,
+        n => (1u64 << (n - 2).min(6)).min(60),
+    })
+}
+
+/// Where a `cloudmail watch` is: the newest activity printed, and how many times it has read what changed.
+struct Watch {
+    machine: bool,
+    since: i64,
+    checks: u64,
+    max_checks: Option<u64>,
+}
+
+enum Checked {
+    Ok,
+    Failed,
+    /// `--max-polls` reached.
+    Done,
+}
+
+impl Watch {
+    fn done(&self) -> bool {
+        self.max_checks.is_some_and(|m| self.checks >= m)
+    }
+
+    fn warn(&self, e: &cloudmail_api::Error) {
+        if self.machine {
+            println!(
+                "{}",
+                output::json_safe(
+                    &json!({ "event": "error", "code": e.kind.code(), "message": e.message }).to_string()
+                )
+            );
+        } else {
+            eprintln!("{}", output::terminal_safe(&format!("warning: {e} (retrying)")));
+        }
     }
 }
 
