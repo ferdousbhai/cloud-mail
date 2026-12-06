@@ -174,6 +174,7 @@ export async function revokeUser(env: Env, user: UserRow, purge: boolean): Promi
     env.DB.prepare("DELETE FROM senders WHERE user_id = ?").bind(user.id),
     env.DB.prepare("DELETE FROM settings WHERE user_id = ?").bind(user.id),
     env.DB.prepare("DELETE FROM mailboxes WHERE user_id = ?").bind(user.id),
+    env.DB.prepare("DELETE FROM web_logins WHERE user_id = ?").bind(user.id),
     env.DB.prepare("DELETE FROM users WHERE id = ?").bind(user.id),
   ]);
 }

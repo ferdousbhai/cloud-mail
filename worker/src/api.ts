@@ -1,4 +1,5 @@
 import { drafts } from "./drafts";
+import { extras } from "./extras";
 import { deleteMailbox, findMailbox, getSettings, isForwardTarget, mailboxes, updateSettings, upsertMailbox } from "./mailboxes";
 import { deleteThread, senderStatus, setSenderStatus, storeMessage } from "./store";
 import {
@@ -29,7 +30,7 @@ import {
 } from "./util";
 import { disconnectWatchers, notifyWatchers, openWatcher } from "./watchers";
 
-interface ThreadRow {
+export interface ThreadRow {
   id: string;
   subject: string;
   folder: string;
@@ -76,10 +77,10 @@ interface AttachmentRow {
   r2_key: string;
 }
 
-const THREAD_COLUMNS = `id, subject, folder, snippet, from_name, from_email, to_address, message_count, unread,
+export const THREAD_COLUMNS = `id, subject, folder, snippet, from_name, from_email, to_address, message_count, unread,
   has_attachments, last_at, last_sent_at`;
 
-function threadSummary(t: ThreadRow) {
+export function threadSummary(t: ThreadRow) {
   return {
     id: t.id,
     subject: t.subject,
@@ -136,7 +137,7 @@ async function messageView(env: Env, m: MessageRow, atts: AttachmentRow[]) {
   };
 }
 
-async function loadMessages(env: Env, where: string, bind: unknown[]) {
+export async function loadMessages(env: Env, where: string, bind: unknown[]) {
   const messages = await env.DB.prepare(`SELECT * FROM messages WHERE ${where} ORDER BY date ASC`)
     .bind(...bind)
     .all<MessageRow>();
@@ -569,7 +570,11 @@ export async function deliver(env: Env, u: Caller, msg: Outgoing): Promise<Respo
   }
 }
 
-export async function handleApi(req: Request, env: Env): Promise<Response> {
+/**
+ * The API. `signedIn` is a caller someone else has already identified (the web client's Access sign-in); without it
+ * the request needs a bearer token.
+ */
+export async function handleApi(req: Request, env: Env, ctx?: ExecutionContext, signedIn?: Caller): Promise<Response> {
   const url = new URL(req.url);
   const path = url.pathname;
 
@@ -596,8 +601,10 @@ export async function handleApi(req: Request, env: Env): Promise<Response> {
   }
 
   const auth = req.headers.get("authorization") ?? "";
-  const u = await authenticate(env, auth.startsWith("Bearer ") ? auth.slice(7) : "");
+  const u = signedIn ?? (await authenticate(env, auth.startsWith("Bearer ") ? auth.slice(7) : ""));
   if (!u) return error("unauthorized", 401);
+  const more = await extras(env, u, req, url, ctx);
+  if (more) return more;
 
   // `cloudmail watch`: a WebSocket on which the caller's own object says the moment their mail changes.
   if (method === "GET" && path === "/api/watch") return openWatcher(env, u.id, u.machine, req);

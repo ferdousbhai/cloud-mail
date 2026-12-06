@@ -5,7 +5,7 @@
   "scripts": {
     "deploy": "cf deploy",
     "types": "cf workers types",
-    "typecheck": "cf workers types && tsc --noEmit"
+    "typecheck": "cf workers types && tsc --noEmit && tsc --noEmit -p web"
   },
   "dependencies": {
     "postal-mime": "^4.0.0",

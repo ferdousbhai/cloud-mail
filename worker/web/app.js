@@ -1,0 +1,1639 @@
+// Cloudmail in the browser. One file, no dependencies, served by the Worker under a nonce'd CSP: the page builds
+// itself from the JSON API (docs/API.md), and a message's HTML is only ever shown in a sandboxed frame the Worker
+// serves with its own policy (no scripts, no remote loads until asked).
+// @ts-check
+
+/** Seconds a sent message waits, so it can be taken back. */
+const UNDO_S = 10;
+/** Without live notices, how often the window looks for new mail. */
+const POLL_MS = 60_000;
+/** Where the Worker says the moment mail changes: a WebSocket to the user's own Watchers object (`{"event":"changed"}`). */
+const WATCH_PATH = "/api/watch";
+/** A word on a quiet socket now and then, so nothing between here and Cloudflare closes it for idling. */
+const PING_MS = 30_000;
+
+// ---------- small things ----------
+
+/**
+ * An element: `h("div", {class: "x", onclick: f, title: "t"}, child, "text", [more])`.
+ * @param {string} tag
+ * @param {Record<string, any> | null} [props]
+ * @param {...any} kids
+ * @returns {any}
+ */
+function h(tag, props, ...kids) {
+  const el = /** @type {any} */ (document.createElement(tag));
+  for (const [k, v] of Object.entries(props ?? {})) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else if (k === "class") el.className = v;
+    else if (k === "value") el.value = v;
+    else el.setAttribute(k, v === true ? "" : String(v));
+  }
+  append(el, kids);
+  return el;
+}
+/** @param {Element} el @param {any[]} kids */
+function append(el, kids) {
+  for (const k of kids.flat(Infinity)) {
+    if (k === null || k === undefined || k === false) continue;
+    el.append(k instanceof Node ? k : document.createTextNode(String(k)));
+  }
+}
+/** @param {Element} el @param {...any} kids */
+function fill(el, ...kids) {
+  el.replaceChildren();
+  append(el, kids);
+  return el;
+}
+
+const PATHS = {
+  logo: "M3 5h18v14H3z M3 6l9 7 9-7",
+  imbox: "M3 13h5l2 3h4l2-3h5 M5 5h14l2 8v6H3v-6z",
+  feed: "M4 11a9 9 0 0 1 9 9 M4 4a16 16 0 0 1 16 16 M5 19h.01",
+  paper: "M6 3h12v18l-3-2-3 2-3-2-3 2z M9 8h6 M9 12h6",
+  screener: "M3 4h18l-7 8v6l-4 2v-8z",
+  later: "M9 14 4 9l5-5 M4 9h11a5 5 0 0 1 0 10h-3",
+  aside: "M6 3h12v18l-6-4-6 4z",
+  snooze: "M10 2h4 M12 2v3 M12 21a8 8 0 1 0 0-16 8 8 0 0 0 0 16z M12 10v3l2 2",
+  drafts: "M4 20h4L20 8l-4-4L4 16z M14 6l4 4",
+  sent: "M22 2 11 13 M22 2l-7 20-4-9-9-4z",
+  archive: "M3 4h18v4H3z M5 8v12h14V8 M10 12h4",
+  search: "M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14z M21 21l-5-5",
+  compose: "M12 20h9 M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z",
+  back: "M15 18l-6-6 6-6",
+  reply: "M9 14 4 9l5-5 M4 9h11a5 5 0 0 1 5 5v4",
+  replyAll: "M7 14 2 9l5-5 M12 14 7 9l5-5 M7 9h9a5 5 0 0 1 5 5v4",
+  trash: "M3 6h18 M8 6V4h8v2 M6 6l1 14h10l1-14",
+  unread: "M3 5h18v14H3z M3 6l9 7 9-7",
+  image: "M3 5h18v14H3z M3 16l5-5 4 4 3-3 6 6 M15 9h.01",
+  clip: "M21 11l-9 9a5 5 0 0 1-7-7l9-9a3.5 3.5 0 0 1 5 5l-9 9a2 2 0 0 1-3-3l8-8",
+  menu: "M4 6h16 M4 12h16 M4 18h16",
+  x: "M6 6l12 12 M18 6 6 18",
+  place: "M3 12V3h9l9 9-9 9z M8 8h.01",
+  download: "M12 3v12 M7 10l5 5 5-5 M5 21h14",
+  eye: "M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z",
+  keys: "M3 6h18v12H3z M7 10h.01 M11 10h.01 M15 10h.01 M8 14h8",
+};
+/** @param {keyof typeof PATHS} name */
+function icon(name) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("class", "icon");
+  svg.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  path.setAttribute("d", PATHS[name]);
+  svg.append(path);
+  return svg;
+}
+
+const timeFmt = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
+const dayFmt = new Intl.DateTimeFormat(undefined, { weekday: "short" });
+const dateFmt = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
+const yearFmt = new Intl.DateTimeFormat(undefined, { year: "numeric", month: "short", day: "numeric" });
+const fullFmt = new Intl.DateTimeFormat(undefined, { weekday: "short", year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+/** @param {number} ms */
+function when(ms) {
+  const d = new Date(ms);
+  const now = new Date();
+  if (d.toDateString() === now.toDateString()) return timeFmt.format(d);
+  if (now.getTime() - ms < 6 * 864e5 && ms < now.getTime()) return dayFmt.format(d);
+  return d.getFullYear() === now.getFullYear() ? dateFmt.format(d) : yearFmt.format(d);
+}
+/** @param {number} n */
+function size(n) {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${Math.round(n / 1024)} KB`;
+  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
+/** @param {{name?: string, email: string}} a */
+function addr(a) {
+  if (!a.name) return a.email;
+  return /[",;<>@]/.test(a.name) ? `"${a.name.replace(/"/g, "")}" <${a.email}>` : `${a.name} <${a.email}>`;
+}
+/** @param {{name?: string, email: string}} a */
+const who = (a) => a.name || a.email;
+
+// ---------- the API ----------
+
+class ApiError extends Error {
+  /** @param {string} message @param {number} status */
+  constructor(message, status) {
+    super(message);
+    this.status = status;
+  }
+}
+
+/**
+ * @param {string} path
+ * @param {{method?: string, body?: any}} [opts]
+ * @returns {Promise<any>}
+ */
+async function api(path, { method = "GET", body } = {}) {
+  /** @type {Response} */
+  let res;
+  try {
+    res = await fetch(path, {
+      method,
+      credentials: "same-origin",
+      // Access sends an expired sign-in to its login page: that is a redirect we must not follow here.
+      redirect: "manual",
+      headers: { "x-cloudmail": "web", ...(body === undefined ? {} : { "content-type": "application/json" }) },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  } catch {
+    throw new ApiError("Cloudmail can't be reached. Are you online?", 0);
+  }
+  if (res.type === "opaqueredirect" || res.status === 401) {
+    signedOut();
+    throw new ApiError("Your sign-in has expired.", 401);
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new ApiError(data.error || `${res.status} ${res.statusText}`, res.status);
+  return data;
+}
+
+// ---------- state ----------
+
+/** @typedef {{id: string, subject: string, folder: string, snippet: string, from: {name: string, email: string}, to_address: string, message_count: number, unread: boolean, has_attachments: boolean, last_at: number, category?: string, reply_later?: boolean, set_aside?: boolean, snoozed_until?: number|null, sort_at?: number}} Thread */
+
+const VIEWS = {
+  imbox: { title: "Imbox", icon: "imbox", path: "/" },
+  feed: { title: "The Feed", icon: "feed", path: "/feed" },
+  paper_trail: { title: "Paper Trail", icon: "paper", path: "/paper-trail" },
+  screener: { title: "The Screener", icon: "screener", path: "/screener" },
+  reply_later: { title: "Reply Later", icon: "later", path: "/reply-later" },
+  set_aside: { title: "Set Aside", icon: "aside", path: "/set-aside" },
+  snoozed: { title: "Snoozed", icon: "snooze", path: "/snoozed" },
+  drafts: { title: "Drafts", icon: "drafts", path: "/drafts" },
+  sent: { title: "Sent", icon: "sent", path: "/sent" },
+  archive: { title: "Archive", icon: "archive", path: "/archive" },
+  search: { title: "Search", icon: "search", path: "/search" },
+};
+/** @typedef {keyof typeof VIEWS} ViewName */
+const PILES = ["imbox", "feed", "paper_trail", "reply_later", "set_aside", "snoozed"];
+
+const S = {
+  /** @type {ViewName} */ view: "imbox",
+  query: "",
+  /** @type {Thread[]} */ threads: [],
+  /** @type {any[]} */ screener: [],
+  /** @type {any[]} */ drafts: [],
+  hasMore: false,
+  /** The thread or sender or draft picked in the list. @type {string|null} */ selected: null,
+  /** @type {{thread: Thread, messages: any[], state?: any}|null} */ open: null,
+  /** Threads whose remote images were asked for. */ images: new Set(),
+  /** Messages unfolded by hand. */ unfolded: new Set(),
+  /** @type {Record<string, number>} */ counts: {},
+  /** @type {{name: string, email: string}[]} */ identities: [],
+  email: "",
+  /** @type {(() => Promise<void>)|null} */ undo: null,
+  listSeq: 0,
+  threadSeq: 0,
+  live: false,
+};
+
+const phone = () => matchMedia("(max-width: 820px)").matches;
+
+// ---------- layout ----------
+
+const els = /** @type {Record<string, any>} */ ({});
+
+function layout() {
+  els.side = h("nav", { class: "side", "aria-label": "Mailboxes" });
+  els.search = h("input", {
+    type: "search",
+    placeholder: "Search all mail",
+    "aria-label": "Search",
+    autocomplete: "off",
+    oninput: () => searchTyped(),
+    onkeydown: (/** @type {KeyboardEvent} */ e) => {
+      if (e.key === "Escape") {
+        els.search.value = "";
+        els.search.blur();
+        if (S.view === "search") go("imbox");
+      } else if (e.key === "Enter") {
+        searchTyped(true);
+        els.search.blur();
+      }
+    },
+  });
+  els.head = h("div", { class: "list-head" });
+  els.rows = h("div", { class: "rows", role: "list" });
+  els.list = h(
+    "section",
+    { class: "list" },
+    h(
+      "div",
+      { class: "list-top" },
+      h("button", { class: "tool menu-btn", title: "Mailboxes", onclick: () => document.body.classList.toggle("drawer") }, icon("menu")),
+      h("label", { class: "search" }, icon("search"), els.search, h("kbd", null, "/")),
+    ),
+    els.head,
+    els.rows,
+  );
+  els.read = h("main", { class: "read" });
+  els.toasts = h("div", { class: "toasts", role: "status", "aria-live": "polite" });
+  document.body.append(
+    h("div", { class: "app" }, els.side, els.list, els.read),
+    h("div", { class: "drawer-scrim", onclick: () => document.body.classList.remove("drawer") }),
+    h("button", { class: "fab", title: "Compose (c)", onclick: () => openCompose({}) }, icon("compose")),
+    els.toasts,
+  );
+}
+
+function renderSide() {
+  const c = S.counts;
+  /** @param {ViewName} v @param {number} [n] @param {boolean} [badge] */
+  const nav = (v, n, badge) =>
+    h(
+      "button",
+      { class: `nav${S.view === v ? " on" : ""}`, onclick: () => go(v), "aria-current": S.view === v ? "page" : undefined },
+      icon(/** @type {any} */ (VIEWS[v].icon)),
+      VIEWS[v].title,
+      n ? h("span", { class: `n${badge ? " badge" : ""}` }, n) : null,
+    );
+  fill(
+    els.side,
+    h("div", { class: "brand" }, icon("logo"), "cloudmail"),
+    h("button", { class: "compose-btn", onclick: () => openCompose({}), title: "Compose (c)" }, icon("compose"), "Compose"),
+    nav("imbox", c.imbox_unread, true),
+    nav("feed", c.feed_unread),
+    nav("paper_trail", c.paper_trail_unread),
+    h("div", { class: "sep" }),
+    nav("screener", c.screener, true),
+    nav("reply_later", c.reply_later),
+    nav("set_aside", c.set_aside),
+    nav("snoozed", c.snoozed),
+    h("div", { class: "sep" }),
+    nav("drafts", c.drafts),
+    nav("sent"),
+    nav("archive"),
+    h(
+      "div",
+      { class: "who" },
+      S.email,
+      h("br"),
+      h("button", { class: "tool", onclick: showKeys, title: "Keyboard shortcuts (?)" }, icon("keys"), h("span", { class: "label" }, "Shortcuts")),
+    ),
+  );
+  const unread = c.imbox_unread || 0;
+  document.title = `${unread ? `(${unread}) ` : ""}${VIEWS[S.view].title} · Cloudmail`;
+}
+
+// ---------- navigation ----------
+
+/** @param {ViewName} view @param {{q?: string, thread?: string|null, replace?: boolean}} [opts] */
+function go(view, opts = {}) {
+  const changed = view !== S.view || (view === "search" && opts.q !== S.query);
+  S.view = view;
+  if (view === "search") S.query = opts.q ?? S.query;
+  else if (document.activeElement !== els.search) els.search.value = "";
+  document.body.classList.remove("drawer");
+  const url = new URL(VIEWS[view].path, location.origin);
+  if (view === "search") url.searchParams.set("q", S.query);
+  if (opts.thread) url.searchParams.set("t", opts.thread);
+  const next = url.pathname + url.search;
+  if (next !== location.pathname + location.search) history[opts.replace ? "replaceState" : "pushState"](null, "", next);
+  if (changed) {
+    S.threads = [];
+    S.selected = opts.thread ?? null;
+    if (!opts.thread) closeThread(false);
+    renderList();
+    renderSide();
+    loadList();
+  }
+  if (opts.thread) openThread(opts.thread);
+}
+
+function fromLocation() {
+  const path = location.pathname.replace(/\/+$/, "") || "/";
+  const view = /** @type {ViewName} */ (Object.keys(VIEWS).find((v) => VIEWS[/** @type {ViewName} */ (v)].path === path) ?? "imbox");
+  const params = new URLSearchParams(location.search);
+  if (view === "search") els.search.value = params.get("q") ?? "";
+  S.view = /** @type {any} */ (null);
+  go(view, { q: params.get("q") ?? "", thread: params.get("t"), replace: true });
+}
+
+// ---------- lists ----------
+
+/** @param {Thread} t */
+const sortKey = (t) => t.sort_at ?? t.last_at;
+
+async function loadCounts() {
+  try {
+    const [views, counts] = await Promise.all([api("/api/views"), api("/api/counts")]);
+    S.counts = { ...views.counts, screener: counts.screener };
+    renderSide();
+  } catch (e) {
+    if (e.status !== 401) console.warn(e);
+  }
+}
+
+/** @param {boolean} [more] */
+async function loadList(more = false) {
+  const seq = ++S.listSeq;
+  const view = S.view;
+  const limit = 50;
+  const before = more && S.threads.length ? `&before=${sortKey(S.threads[S.threads.length - 1])}` : "";
+  try {
+    if (view === "screener") {
+      S.screener = (await api("/api/screener")).senders;
+    } else if (view === "drafts") {
+      S.drafts = (await api("/api/drafts")).drafts;
+    } else {
+      let path;
+      if (PILES.includes(view)) path = `/api/views/${view}?limit=${limit}${before}`;
+      else if (view === "search") {
+        const params = parseSearch(S.query).params;
+        if (![...params.keys()].length) {
+          S.threads = [];
+          renderList();
+          return;
+        }
+        path = `/api/threads?${params}&limit=${limit}${before}`;
+      } else path = `/api/threads?folder=${view}&limit=${limit}${before}`;
+      const got = /** @type {Thread[]} */ ((await api(path)).threads);
+      if (seq !== S.listSeq) return;
+      S.threads = more ? [...S.threads, ...got] : got;
+      S.hasMore = got.length === limit;
+    }
+    if (seq !== S.listSeq) return;
+    renderList();
+  } catch (e) {
+    if (seq === S.listSeq) fill(els.rows, h("div", { class: "empty" }, h("strong", null, "Couldn't load this."), e.message));
+  }
+}
+
+/** @param {Thread} t */
+function threadRow(t) {
+  const now = Date.now();
+  const woke = t.snoozed_until && t.snoozed_until <= now && t.snoozed_until > t.last_at;
+  const tags = [
+    t.reply_later && S.view !== "reply_later" ? h("span", { class: "tag" }, "Reply later") : null,
+    t.set_aside && S.view !== "set_aside" ? h("span", { class: "tag" }, "Set aside") : null,
+    S.view === "snoozed" && t.snoozed_until ? h("span", { class: "tag" }, `until ${when(t.snoozed_until)}`) : null,
+    woke ? h("span", { class: "tag warn" }, "back from snooze") : null,
+    (S.view === "search" || S.view === "archive") && t.folder === "screener" ? h("span", { class: "tag warn" }, "in the Screener") : null,
+  ].filter(Boolean);
+  return h(
+    "div",
+    {
+      class: `row${t.unread ? " unread" : ""}${S.selected === t.id ? " sel" : ""}`,
+      role: "listitem",
+      "data-id": t.id,
+      onclick: () => {
+        S.selected = t.id;
+        openThread(t.id);
+      },
+    },
+    h("div", { class: "from" }, who(t.from), t.message_count > 1 ? ` (${t.message_count})` : ""),
+    h("div", { class: "when" }, t.has_attachments ? icon("clip") : null, when(S.view === "snoozed" && t.snoozed_until ? t.snoozed_until : sortKey(t))),
+    h("div", { class: "subj" }, t.subject),
+    h("div", { class: "snip" }, t.snippet),
+    tags.length ? h("div", { class: "tags" }, tags) : null,
+  );
+}
+
+function renderList() {
+  const v = VIEWS[S.view];
+  const c = S.counts;
+  let subtitle = "";
+  /** @type {any[]} */
+  let rows = [];
+  if (S.view === "screener") {
+    subtitle = S.screener.length ? `${S.screener.length} new ${S.screener.length === 1 ? "sender" : "senders"} want in. You decide who gets through.` : "";
+    rows = S.screener.map(screenRow);
+    if (!rows.length) rows = [empty("Nobody waiting.", "Mail from someone new waits here until you let them in.")];
+  } else if (S.view === "drafts") {
+    rows = S.drafts.map((d) =>
+      h(
+        "div",
+        { class: "row", role: "listitem", onclick: () => openDraft(d.id) },
+        h("div", { class: "from" }, d.to.length ? d.to.map(who).join(", ") : "(no recipient)"),
+        h("div", { class: "when" }, d.attachments.length ? icon("clip") : null, when(d.updated_at)),
+        h("div", { class: "subj" }, d.subject || "(no subject)"),
+        h("div", { class: "snip" }, d.text.slice(0, 160)),
+      ),
+    );
+    if (!rows.length) rows = [empty("No drafts.", "What you write and don't send waits here.")];
+  } else {
+    const threads = S.threads;
+    if (S.view === "imbox") {
+      const fresh = threads.filter((t) => t.unread);
+      const seen = threads.filter((t) => !t.unread);
+      subtitle = `${fresh.length} new · ${seen.length}${S.hasMore ? "+" : ""} seen`;
+      if (fresh.length) rows.push(h("div", { class: "section" }, "New for you"), fresh.map(threadRow));
+      if (seen.length) rows.push(h("div", { class: "section" }, "Previously seen"), seen.map(threadRow));
+      if (!threads.length) rows.push(empty("All caught up.", "New mail from people you've let in lands here."));
+      const piles = [
+        c.reply_later ? h("button", { class: "pile", onclick: () => go("reply_later") }, icon("later"), `Reply Later · ${c.reply_later}`) : null,
+        c.set_aside ? h("button", { class: "pile", onclick: () => go("set_aside") }, icon("aside"), `Set Aside · ${c.set_aside}`) : null,
+      ].filter(Boolean);
+      if (piles.length) rows.push(h("div", { class: "piles" }, piles));
+    } else {
+      rows = threads.map(threadRow);
+      if (S.view === "search") {
+        const parsed = parseSearch(S.query);
+        subtitle = parsed.summary.length ? parsed.summary.join(" · ") : "Type to search: from: to: subject: has:attachment before: after: is:unread in:";
+      }
+      if (!threads.length && (S.view !== "search" || S.query.trim())) rows.push(empty(...EMPTY[S.view]));
+    }
+    if (S.hasMore && S.view !== "imbox") rows.push(h("button", { class: "more", onclick: () => loadList(true) }, "Show more"));
+    if (S.hasMore && S.view === "imbox") rows.push(h("button", { class: "more", onclick: () => loadList(true) }, "Show older"));
+  }
+  fill(els.head, h("h1", null, icon(/** @type {any} */ (v.icon)), v.title), subtitle ? h("p", null, subtitle) : null);
+  fill(els.rows, rows);
+}
+
+/** @type {Record<string, [string, string]>} */
+const EMPTY = {
+  feed: ["Nothing in The Feed.", "Send a sender's newsletters here and read them when you like."],
+  paper_trail: ["No paper trail yet.", "Receipts and notifications you keep but needn't read go here."],
+  reply_later: ["Nothing to reply to.", "Mark a thread Reply Later (l) to answer it when you're ready."],
+  set_aside: ["Nothing set aside.", "Set something aside (s) to keep it at hand."],
+  snoozed: ["Nothing snoozed.", "Snooze a thread (b) and it comes back when you said."],
+  sent: ["Nothing sent yet.", ""],
+  archive: ["The archive is empty.", ""],
+  search: ["Nothing found.", "Try fewer words, or from:, to:, has:attachment, before:, after:."],
+};
+/** @param {string} title @param {string} text */
+const empty = (title, text) => h("div", { class: "empty" }, h("strong", null, title), text);
+
+/** @param {any} s */
+function screenRow(s) {
+  return h(
+    "div",
+    { class: `screen-row${S.selected === s.email ? " sel" : ""}`, "data-id": s.email, onclick: () => selectSender(s.email) },
+    h("div", { class: "who-line" }, h("strong", null, s.name || s.email), h("span", { class: "addr" }, s.name ? s.email : ""), h("span", { class: "addr" }, `· ${when(s.last_at)}`)),
+    h("div", { class: "subj" }, s.last_subject, s.thread_count > 1 ? ` (+${s.thread_count - 1} more)` : ""),
+    decideButtons(s.email),
+  );
+}
+
+/** @param {string} email */
+function decideButtons(email) {
+  /** @param {string} label @param {string} cls @param {() => void} f @param {string} [title] */
+  const b = (label, cls, f, title) =>
+    h(
+      "button",
+      {
+        class: `chip ${cls}`,
+        title,
+        onclick: (/** @type {Event} */ e) => {
+          e.stopPropagation();
+          f();
+        },
+      },
+      label,
+    );
+  return h(
+    "div",
+    { class: "decide" },
+    b("Yes: Imbox", "yes", () => decide(email, "approved", "imbox"), "Let them in (y)"),
+    b("Yes: The Feed", "", () => decide(email, "approved", "feed")),
+    b("Yes: Paper Trail", "", () => decide(email, "approved", "paper_trail")),
+    b("No", "no", () => decide(email, "blocked"), "Block them (n)"),
+  );
+}
+
+// ---------- search ----------
+
+let searchTimer = 0;
+/** @param {boolean} [now] */
+function searchTyped(now = false) {
+  clearTimeout(searchTimer);
+  searchTimer = window.setTimeout(
+    () => {
+      const q = els.search.value.trim();
+      if (!q) {
+        if (S.view === "search") go("imbox", { replace: true });
+        return;
+      }
+      go("search", { q, replace: S.view === "search" });
+    },
+    now ? 0 : 250,
+  );
+}
+
+const ATTACHMENT_KINDS = { attachment: "any", image: "images", images: "images", pdf: "pdfs", document: "documents", spreadsheet: "spreadsheets", presentation: "presentations", calendar: "calendar_invites", invite: "calendar_invites", media: "media", zip: "zip_files" };
+
+/**
+ * Gmail's search words, as the API's refinements: from: to: subject: has: before: after: older_than: newer_than:
+ * is:unread in: "a phrase" -word, and the rest as words to find.
+ * @param {string} q
+ */
+function parseSearch(q) {
+  const params = new URLSearchParams();
+  /** @type {string[]} */ const words = [];
+  /** @type {string[]} */ const none = [];
+  /** @type {string[]} */ const subject = [];
+  /** @type {string[]} */ const summary = [];
+  /** @param {string} s */
+  const day = (s) => {
+    const t = Date.parse(s.replace(/\//g, "-") + "T00:00:00");
+    return Number.isFinite(t) ? t : null;
+  };
+  /** @param {string} s */
+  const ago = (s) => {
+    const m = s.match(/^(\d+)([dmy])$/);
+    if (!m) return null;
+    const n = Number(m[1]) * { d: 864e5, m: 30 * 864e5, y: 365 * 864e5 }[/** @type {"d"|"m"|"y"} */ (m[2])];
+    return Date.now() - n;
+  };
+  for (const m of q.matchAll(/(-?)(?:(\w+):)?("[^"]*"?|\S+)/g)) {
+    const [, neg, op, raw] = m;
+    const value = raw.replace(/^"|"$/g, "");
+    if (!value) continue;
+    const key = op?.toLowerCase();
+    if (key === "from" || key === "to") {
+      params.set(key, value);
+      summary.push(`${key} ${value}`);
+    } else if (key === "subject") {
+      subject.push(value);
+    } else if (key === "has" && value.toLowerCase() in ATTACHMENT_KINDS) {
+      params.set("attachment", ATTACHMENT_KINDS[/** @type {keyof typeof ATTACHMENT_KINDS} */ (value.toLowerCase())]);
+      summary.push(`has ${value}`);
+    } else if ((key === "before" || key === "after") && day(value) !== null) {
+      params.set(key === "before" ? "date_before" : "date_since", String(day(value)));
+      summary.push(`${key} ${value}`);
+    } else if ((key === "older_than" || key === "newer_than") && ago(value) !== null) {
+      params.set(key === "older_than" ? "date_before" : "date_since", String(ago(value)));
+      summary.push(`${key.replace("_", " ")} ${value}`);
+    } else if (key === "is" && value === "unread") {
+      params.set("unread", "1");
+      summary.push("unread");
+    } else if (key === "in" && ["inbox", "imbox", "archive", "sent"].includes(value)) {
+      params.set("in", value === "imbox" ? "inbox" : value);
+      summary.push(`in ${value}`);
+    } else if (!op && raw.startsWith('"')) {
+      params.set("exact", value);
+      summary.push(`"${value}"`);
+    } else if (neg && !op) {
+      none.push(value);
+    } else {
+      words.push(op ? `${op}:${value}` : value);
+    }
+  }
+  if (subject.length) {
+    params.set("subject", subject.join(" "));
+    summary.push(`subject ${subject.join(" ")}`);
+  }
+  if (none.length) {
+    params.set("none", none.join(" "));
+    summary.push(`without ${none.join(", ")}`);
+  }
+  if (words.length) {
+    params.set("q", words.join(" "));
+    summary.unshift(`“${words.join(" ")}”`);
+  }
+  return { params, summary };
+}
+
+// ---------- reading ----------
+
+const REMOTE_RE = /(?:src|background|srcset|poster)\s*=\s*["']?\s*(?:https?:)?\/\/|url\(\s*["']?\s*(?:https?:)?\/\//i;
+const PREVIEWABLE = /^(image\/(png|jpeg|gif|webp|avif|bmp)|application\/pdf|text\/plain|text\/csv)$/;
+
+/** @param {string} id */
+async function openThread(id) {
+  const seq = ++S.threadSeq;
+  S.selected = id;
+  markSelected();
+  if (phone()) document.body.classList.add("reading");
+  if (S.open?.thread.id !== id) fill(els.read, h("div", { class: "placeholder" }, "Loading…"));
+  try {
+    const [data, state] = await Promise.all([api(`/api/threads/${id}`), api(`/api/threads/${id}/state`).catch(() => null)]);
+    if (seq !== S.threadSeq) return;
+    S.open = { ...data, state };
+    const url = new URL(location.href);
+    if (url.searchParams.get("t") !== id) {
+      url.searchParams.set("t", id);
+      history.replaceState(null, "", url.pathname + url.search);
+    }
+    renderThread();
+    if (data.thread.unread) {
+      await api(`/api/threads/${id}/read`, { method: "POST", body: { unread: false } }).catch(() => {});
+      const row = S.threads.find((t) => t.id === id);
+      if (row) row.unread = false;
+      S.open.thread.unread = false;
+      renderList();
+      loadCounts();
+    }
+  } catch (e) {
+    if (seq === S.threadSeq) fill(els.read, h("div", { class: "placeholder" }, e.status === 404 ? "This conversation is gone." : e.message));
+  }
+}
+
+/** @param {boolean} [render] */
+function closeThread(render = true) {
+  S.open = null;
+  S.threadSeq++;
+  document.body.classList.remove("reading");
+  const url = new URL(location.href);
+  if (url.searchParams.has("t")) {
+    url.searchParams.delete("t");
+    history.replaceState(null, "", url.pathname + url.search);
+  }
+  if (render) renderRead();
+}
+
+function markSelected() {
+  for (const el of els.rows.querySelectorAll(".row, .screen-row")) el.classList.toggle("sel", el.dataset.id === S.selected);
+}
+
+function renderRead() {
+  if (S.open) return renderThread();
+  fill(
+    els.read,
+    h(
+      "div",
+      { class: "placeholder" },
+      h("div", null, icon("logo"), h("div", null, "Nothing selected"), h("p", null, h("kbd", null, "j"), h("kbd", null, "k"), " to move, ", h("kbd", null, "?"), " for every key")),
+    ),
+  );
+}
+
+function renderThread() {
+  if (!S.open) return;
+  const { thread, messages, state } = S.open;
+  const t = { ...thread, ...(S.threads.find((x) => x.id === thread.id) ?? {}), ...(state ?? {}) };
+  const mine = new Set(S.identities.map((i) => i.email));
+  const allowed = S.images.has(thread.id);
+  const remote = !allowed && messages.some((m) => m.html && REMOTE_RE.test(m.html));
+  /** @param {keyof typeof PATHS} ic @param {string} label @param {(e?: any) => void} f @param {string} key @param {boolean} [on] @param {boolean} [labelled] */
+  const tool = (ic, label, f, key, on, labelled) =>
+    h(
+      "button",
+      { class: `tool${on ? " on" : ""}`, onclick: f, title: `${label} (${key})`, "aria-label": label, "aria-pressed": on === undefined ? undefined : String(on) },
+      icon(ic),
+      labelled ? h("span", { class: "label" }, label) : null,
+    );
+  const inScreener = thread.folder === "screener";
+  const bar = h(
+    "div",
+    { class: "bar" },
+    h("button", { class: "tool back-btn", onclick: () => closeThread(), title: "Back (Esc)" }, icon("back")),
+    inScreener
+      ? h("div", { class: "grow" }, decideButtons(thread.from.email))
+      : [
+          thread.folder === "archive" ? tool("imbox", "Move to Imbox", () => act("inbox"), "i", undefined, true) : tool("archive", "Done", () => act("archive"), "e", undefined, true),
+          tool("later", "Reply later", () => act("later"), "l", !!t.reply_later),
+          tool("aside", "Set aside", () => act("aside"), "s", !!t.set_aside),
+          tool("snooze", "Snooze", (/** @type {any} */ e) => snoozeMenu(e?.currentTarget), "b", !!(t.snoozed_until && t.snoozed_until > Date.now())),
+          tool("unread", "Unread", () => act("unread"), "u"),
+          tool("trash", "Delete", () => act("delete"), "#"),
+          h("span", { class: "grow" }),
+          mine.has(thread.from.email) ? null : tool("place", `Goes to ${placeName(t.category)}`, (/** @type {any} */ e) => placeMenu(e?.currentTarget, thread.from.email), "p", undefined, true),
+          tool("reply", "Reply", () => reply(false), "r", undefined, true),
+          tool("replyAll", "Reply all", () => reply(true), "a"),
+        ],
+  );
+  const body = h(
+    "div",
+    { class: "thread" },
+    h("h2", null, thread.subject),
+    h(
+      "div",
+      { class: "meta-line" },
+      `${messages.length} ${messages.length === 1 ? "message" : "messages"}`,
+      thread.to_address ? ` · to ${thread.to_address}` : "",
+      inScreener ? h("span", { class: "tag warn" }, "waiting in the Screener") : null,
+      t.snoozed_until && t.snoozed_until > Date.now() ? h("span", { class: "tag" }, `snoozed until ${fullFmt.format(t.snoozed_until)}`) : null,
+    ),
+    remote
+      ? h(
+          "div",
+          { class: "notice" },
+          icon("image"),
+          "Remote images are blocked to stop tracking.",
+          h("button", { onclick: () => loadImages() }, "Load them (L)"),
+        )
+      : null,
+    // Gmail's way: the newest message open, the earlier ones folded to a line until clicked.
+    messages.map((m, i) => messageView(m, i === messages.length - 1 || S.unfolded.has(m.id), allowed)),
+  );
+  fill(els.read, bar, body);
+}
+
+/** @param {any} m @param {boolean} unfolded @param {boolean} images */
+function messageView(m, unfolded, images) {
+  const toLine = [m.to.length ? `to ${m.to.map(who).join(", ")}` : "", m.cc.length ? `cc ${m.cc.map(who).join(", ")}` : ""].filter(Boolean).join(" · ");
+  const warn = m.auth && m.auth.verified === false ? h("div", { class: "warn-line" }, "Careful: this sender's domain didn't vouch for this message (it may be forged).") : null;
+  if (!unfolded) {
+    return h(
+      "article",
+      { class: "msg folded" },
+      h(
+        "div",
+        {
+          class: "msg-head",
+          onclick: () => {
+            S.unfolded.add(m.id);
+            renderThread();
+          },
+        },
+        h("div", { class: "name" }, who(m.from)),
+        h("div", { class: "date" }, when(m.date)),
+        h("div", { class: "snip" }, (m.text ?? "").replace(/\s+/g, " ").slice(0, 200)),
+      ),
+    );
+  }
+  const frame = h("iframe", {
+    class: "body-frame",
+    title: `Message from ${who(m.from)}`,
+    // Same origin so the window can fit the frame to its height; no scripts ever run inside.
+    sandbox: "allow-same-origin allow-popups allow-popups-to-escape-sandbox",
+    referrerpolicy: "no-referrer",
+    src: `/api/messages/${m.id}/body${images ? "?images=1" : ""}`,
+  });
+  frame.addEventListener("load", () => {
+    for (const delay of [0, 150, 600, 1500, 4000]) setTimeout(() => fitFrame(frame), delay);
+  });
+  const files = m.attachments.filter((/** @type {any} */ a) => !a.inline);
+  return h(
+    "article",
+    { class: "msg" },
+    h(
+      "div",
+      { class: "msg-head" },
+      h("div", null, h("span", { class: "name" }, who(m.from)), " ", h("span", { class: "addr" }, m.from.name ? `<${m.from.email}>` : "")),
+      h("div", { class: "date", title: fullFmt.format(m.date) }, fullFmt.format(m.date)),
+      toLine ? h("div", { class: "to" }, toLine) : null,
+      warn,
+    ),
+    frame,
+    files.length ? h("div", { class: "atts" }, files.map(attachmentChip)) : null,
+  );
+}
+
+/** @param {HTMLIFrameElement} frame */
+function fitFrame(frame) {
+  try {
+    const doc = frame.contentDocument;
+    if (!doc?.documentElement) return;
+    // Measured at no height, the page's own height is its content's, not the frame's.
+    frame.style.height = "0px";
+    frame.style.height = `${Math.max(doc.documentElement.scrollHeight, 48)}px`;
+  } catch {
+    // A frame that isn't ours to measure keeps its size.
+  }
+}
+
+/** @param {any} a */
+function attachmentChip(a) {
+  const previewable = PREVIEWABLE.test(a.mime_type);
+  return h(
+    "div",
+    { class: "att" },
+    a.mime_type.startsWith("image/") && previewable ? h("img", { class: "thumb", src: `/api/attachments/${a.id}/preview`, alt: "", loading: "lazy" }) : icon("clip"),
+    h("span", { class: "fname", title: a.filename }, a.filename),
+    h("span", { class: "size" }, size(a.size)),
+    previewable ? h("button", { onclick: () => preview(a), title: "Preview" }, "View") : null,
+    h("a", { href: `/api/attachments/${a.id}`, download: a.filename, title: "Download" }, "Download"),
+  );
+}
+
+/** @param {any} a */
+async function preview(a) {
+  const src = `/api/attachments/${a.id}/preview`;
+  if (a.mime_type === "application/pdf") {
+    window.open(src, "_blank", "noopener");
+    return;
+  }
+  /** @type {any} */
+  let content;
+  if (a.mime_type.startsWith("image/")) content = h("img", { src, alt: a.filename });
+  else {
+    const res = await fetch(src, { credentials: "same-origin", headers: { "x-cloudmail": "web" } });
+    content = h("pre", null, res.ok ? (await res.text()).slice(0, 500_000) : "Couldn't open it.");
+  }
+  const close = () => scrim.remove();
+  const scrim = h(
+    "div",
+    { class: "scrim viewer", onclick: (/** @type {Event} */ e) => e.target === scrim && close() },
+    h(
+      "div",
+      { class: "dialog", role: "dialog", "aria-label": a.filename },
+      h(
+        "div",
+        { class: "viewer-head" },
+        h("strong", { class: "grow" }, a.filename),
+        h("a", { href: `/api/attachments/${a.id}`, download: a.filename }, "Download"),
+        h("button", { class: "tool", onclick: close, title: "Close (Esc)" }, icon("x")),
+      ),
+      content,
+    ),
+  );
+  document.body.append(scrim);
+}
+
+function loadImages() {
+  if (!S.open) return;
+  S.images.add(S.open.thread.id);
+  renderThread();
+}
+
+/** @param {string|undefined} category */
+const placeName = (category) => ({ feed: "The Feed", paper_trail: "Paper Trail" })[category ?? ""] ?? "Imbox";
+
+// ---------- acting on mail ----------
+
+/** @param {string} id */
+function dropFromList(id) {
+  const i = S.threads.findIndex((t) => t.id === id);
+  if (i < 0) return;
+  S.threads.splice(i, 1);
+  const next = S.threads[Math.min(i, S.threads.length - 1)];
+  renderList();
+  if (S.open?.thread.id === id) {
+    if (next && !phone()) openThread(next.id);
+    else closeThread();
+  }
+}
+
+/** @param {string} label @param {() => Promise<void>} undo */
+function undoable(label, undo) {
+  S.undo = undo;
+  toast(label, {
+    action: "Undo",
+    onAction: async () => {
+      S.undo = null;
+      await undo();
+    },
+  });
+}
+
+/** @param {"archive"|"inbox"|"later"|"aside"|"unread"|"delete"} kind */
+async function act(kind) {
+  const open = S.open;
+  if (!open) return;
+  const id = open.thread.id;
+  const t = { ...open.thread, ...(S.threads.find((x) => x.id === id) ?? {}), ...(open.state ?? {}) };
+  try {
+    if (kind === "archive" || kind === "inbox") {
+      if (open.thread.folder === "screener") return toast("Decide on the sender first: y lets them in, n blocks them.");
+      const folder = kind === "archive" ? "archive" : "inbox";
+      await api(`/api/threads/${id}/move`, { method: "POST", body: { folder } });
+      open.thread.folder = folder;
+      if (kind === "archive" && ["imbox", "reply_later", "set_aside"].includes(S.view)) dropFromList(id);
+      else renderThread();
+      if (kind === "archive") {
+        undoable("Marked done.", async () => {
+          await api(`/api/threads/${id}/move`, { method: "POST", body: { folder: "inbox" } });
+          refresh();
+        });
+      } else toast("Back in the Imbox.");
+    } else if (kind === "later" || kind === "aside") {
+      const field = kind === "later" ? "reply_later" : "set_aside";
+      const on = !t[field];
+      await api(`/api/threads/${id}/${kind}`, { method: "POST", body: { on } });
+      open.state = { ...(open.state ?? {}), [field]: on };
+      const row = S.threads.find((x) => x.id === id);
+      if (row) row[field] = on;
+      const leaves = (on && S.view === "imbox") || (!on && S.view === field);
+      if (leaves) dropFromList(id);
+      else renderThread();
+      toast(on ? (kind === "later" ? "Moved to Reply Later." : "Set aside.") : kind === "later" ? "Removed from Reply Later." : "No longer set aside.");
+    } else if (kind === "unread") {
+      const unread = !t.unread;
+      await api(`/api/threads/${id}/read`, { method: "POST", body: { unread } });
+      const row = S.threads.find((x) => x.id === id);
+      if (row) row.unread = unread;
+      open.thread.unread = unread;
+      if (unread) closeThread();
+      renderList();
+    } else if (kind === "delete") {
+      if (!confirm(`Delete “${open.thread.subject}” for good? This can't be undone.`)) return;
+      await api(`/api/threads/${id}`, { method: "DELETE" });
+      dropFromList(id);
+      if (S.open?.thread.id === id) closeThread();
+      toast("Deleted.");
+    }
+    loadCounts();
+  } catch (e) {
+    toast(e.message, { bad: true });
+  }
+}
+
+/**
+ * @param {string} email
+ * @param {"approved"|"blocked"} status
+ * @param {string} [category]
+ */
+async function decide(email, status, category) {
+  try {
+    await api(`/api/senders/${encodeURIComponent(email)}`, { method: "POST", body: { status } });
+    if (status === "approved" && category && category !== "imbox") await api(`/api/senders/${encodeURIComponent(email)}/category`, { method: "POST", body: { category } });
+    const i = S.screener.findIndex((s) => s.email === email);
+    if (i >= 0) S.screener.splice(i, 1);
+    toast(status === "blocked" ? `Blocked ${email}.` : `${email} is in: their mail goes to ${placeName(category)}.`);
+    if (S.view === "screener") {
+      const next = S.screener[Math.min(Math.max(i, 0), S.screener.length - 1)];
+      renderList();
+      if (next && !phone()) selectSender(next.email);
+      else closeThread();
+    } else if (S.open?.thread.from.email === email) openThread(S.open.thread.id);
+    loadCounts();
+  } catch (e) {
+    toast(e.message, { bad: true });
+  }
+}
+
+/** @param {string} email */
+async function selectSender(email) {
+  S.selected = email;
+  markSelected();
+  try {
+    const { threads } = await api(`/api/threads?folder=screener&limit=200`);
+    const theirs = threads.find((/** @type {Thread} */ t) => t.from.email === email);
+    if (theirs) openThread(theirs.id);
+  } catch (e) {
+    toast(e.message, { bad: true });
+  }
+}
+
+/** @param {HTMLElement|null} anchor @param {string} email */
+function placeMenu(anchor, email) {
+  const current = S.open?.state?.category ?? "imbox";
+  menu(
+    anchor,
+    "Their mail goes to",
+    ["imbox", "feed", "paper_trail"].map((c) => ({
+      label: placeName(c),
+      hint: c === current ? "now" : "",
+      run: async () => {
+        try {
+          await api(`/api/senders/${encodeURIComponent(email)}/category`, { method: "POST", body: { category: c } });
+          if (S.open) S.open.state = { ...(S.open.state ?? {}), category: c };
+          toast(`${email}: from now on in ${placeName(c)}.`);
+          refresh();
+        } catch (e) {
+          toast(e.message, { bad: true });
+        }
+      },
+    })),
+  );
+}
+
+/** @param {HTMLElement|null} anchor */
+function snoozeMenu(anchor) {
+  if (!S.open) return;
+  const id = S.open.thread.id;
+  const at = (/** @type {number} */ days, /** @type {number} */ hour) => {
+    const d = new Date();
+    d.setDate(d.getDate() + days);
+    d.setHours(hour, 0, 0, 0);
+    return d.getTime();
+  };
+  const now = new Date();
+  const laterToday = new Date(now.getTime() + 3 * 3600e3);
+  laterToday.setMinutes(0, 0, 0);
+  const toSaturday = (6 - now.getDay() + 7) % 7 || 7;
+  const toMonday = (8 - now.getDay()) % 7 || 7;
+  const choices = [
+    laterToday.getDate() === now.getDate() ? { label: "Later today", at: laterToday.getTime() } : null,
+    { label: "Tomorrow", at: at(1, 8) },
+    now.getDay() >= 1 && now.getDay() <= 4 ? { label: "This weekend", at: at(toSaturday, 9) } : null,
+    { label: "Next week", at: at(toMonday, 8) },
+  ].filter((c) => c !== null);
+  /** @param {number} until */
+  const snooze = async (until) => {
+    try {
+      await api(`/api/threads/${id}/snooze`, { method: "POST", body: { until } });
+      if (S.view !== "snoozed") dropFromList(id);
+      undoable(`Snoozed until ${fullFmt.format(until)}.`, async () => {
+        await api(`/api/threads/${id}/snooze`, { method: "POST", body: { until: null } });
+        refresh();
+      });
+      loadCounts();
+    } catch (e) {
+      toast(e.message, { bad: true });
+    }
+  };
+  const snoozed = S.open.state?.snoozed_until && S.open.state.snoozed_until > Date.now();
+  const picker = h("input", {
+    type: "datetime-local",
+    "aria-label": "Pick a date and time",
+    onchange: (/** @type {any} */ e) => {
+      const t = new Date(e.target.value).getTime();
+      if (t > Date.now()) {
+        closeMenus();
+        snooze(t);
+      }
+    },
+  });
+  menu(
+    anchor,
+    "Snooze until",
+    [
+      ...choices.map((c) => ({ label: c.label, hint: when(c.at) + " " + timeFmt.format(c.at), run: () => snooze(c.at) })),
+      snoozed
+        ? {
+            label: "Unsnooze",
+            hint: "",
+            run: async () => {
+              await api(`/api/threads/${id}/snooze`, { method: "POST", body: { until: null } }).catch((e) => toast(e.message, { bad: true }));
+              refresh();
+              if (S.open) openThread(S.open.thread.id);
+            },
+          }
+        : null,
+    ].filter((x) => x !== null),
+    picker,
+  );
+}
+
+// ---------- menus, dialogs, toasts ----------
+
+function closeMenus() {
+  for (const m of document.querySelectorAll(".menu, .scrim")) m.remove();
+}
+
+/**
+ * @param {HTMLElement|null} anchor
+ * @param {string} title
+ * @param {{label: string, hint: string, run: () => void}[]} items
+ * @param {any} [extra]
+ */
+function menu(anchor, title, items, extra) {
+  closeMenus();
+  const el = h(
+    "div",
+    { class: "menu", role: "menu", "aria-label": title },
+    items.map((it) =>
+      h(
+        "button",
+        {
+          role: "menuitem",
+          onclick: () => {
+            closeMenus();
+            it.run();
+          },
+        },
+        it.label,
+        h("span", { class: "when" }, it.hint),
+      ),
+    ),
+    extra,
+  );
+  document.body.append(el);
+  const r = anchor?.getBoundingClientRect() ?? { left: innerWidth / 2 - 120, bottom: innerHeight / 3, right: 0 };
+  el.style.left = `${Math.max(8, Math.min(r.left, innerWidth - el.offsetWidth - 8))}px`;
+  el.style.top = `${Math.min(r.bottom + 4, innerHeight - el.offsetHeight - 8)}px`;
+  el.querySelector("button")?.focus();
+  setTimeout(() => document.addEventListener("click", (e) => !el.contains(/** @type {Node} */ (e.target)) && el.remove(), { once: true }), 0);
+}
+
+/**
+ * @param {string} text
+ * @param {{action?: string, onAction?: () => void, bad?: boolean, ms?: number}} [opts]
+ */
+function toast(text, opts = {}) {
+  const el = h(
+    "div",
+    { class: `toast${opts.bad ? " bad" : ""}` },
+    h("span", null, text),
+    opts.action
+      ? h(
+          "button",
+          {
+            onclick: () => {
+              el.remove();
+              opts.onAction?.();
+            },
+          },
+          opts.action,
+        )
+      : null,
+  );
+  els.toasts.append(el);
+  while (els.toasts.children.length > 3) els.toasts.firstChild.remove();
+  setTimeout(() => el.remove(), opts.ms ?? (opts.action ? 8000 : 4000));
+  return el;
+}
+
+const KEYS = [
+  ["Reading", [["j / k", "Next / previous"], ["Enter / o", "Open"], ["e", "Done (archive)"], ["i", "Move to Imbox"], ["#", "Delete"], ["u", "Toggle unread"], ["r", "Reply"], ["a", "Reply all"], ["c", "Compose"], ["y / n", "Screener: let in / block"], ["L", "Load remote images"], ["R", "Refresh"]]],
+  ["HEY and Gmail", [["l", "Reply Later"], ["s", "Set Aside"], ["b", "Snooze"], ["p", "Where this sender's mail goes"], ["z", "Undo"]]],
+  ["Boxes and search", [["1 2 3 4 5", "Screener · Imbox · Archive · Sent · Drafts"], ["6 7", "The Feed · Paper Trail"], ["/", "Search"], ["Esc", "Clear search, close"]]],
+  ["Writing", [["Ctrl+Enter", "Send (you have 10 s to undo)"], ["Esc", "Close the draft (it's kept in Drafts)"]]],
+];
+function showKeys() {
+  closeMenus();
+  const scrim = h(
+    "div",
+    { class: "scrim", onclick: (/** @type {Event} */ e) => e.target === scrim && scrim.remove() },
+    h(
+      "div",
+      { class: "dialog", role: "dialog", "aria-label": "Keyboard shortcuts" },
+      h("h3", null, "Keyboard shortcuts"),
+      h(
+        "div",
+        { class: "keys" },
+        KEYS.map(([group, rows]) => [h("h4", null, group), /** @type {string[][]} */ (rows).map(([k, d]) => h("div", null, h("kbd", null, k), d))]),
+      ),
+    ),
+  );
+  document.body.append(scrim);
+}
+
+let signedOutShown = false;
+function signedOut() {
+  if (signedOutShown) return;
+  signedOutShown = true;
+  document.body.append(h("div", { class: "banner" }, "Your sign-in has expired. ", h("button", { onclick: () => location.reload() }, "Sign in again")));
+}
+
+// ---------- writing ----------
+
+/**
+ * The open draft. Everything typed is kept in the Worker as a draft (a second or two later), so closing the window
+ * loses nothing; sending is the draft's.
+ * @type {null | {id: string|null, from: string, to: string, cc: string, bcc: string, subject: string, text: string, reply_to_message_id: string|null, files: any[], pending: any[], dirty: boolean, saving: Promise<void>|null, el: any, status: any, filesEl: any, timer: number, showCc: boolean}}
+ */
+let C = null;
+
+/** @param {any} init */
+function openCompose(init) {
+  if (C) closeCompose();
+  const fallback = S.identities[0] ? addr(S.identities[0]) : "";
+  /** @param {any} v */
+  const list = (v) => (Array.isArray(v) ? v.map((/** @type {any} */ a) => (typeof a === "string" ? a : addr(a))).join(", ") : (v ?? ""));
+  const c = {
+    id: init.id ?? null,
+    from: init.from || fallback,
+    to: list(init.to),
+    cc: list(init.cc),
+    bcc: list(init.bcc),
+    subject: init.subject ?? "",
+    text: init.text ?? "",
+    reply_to_message_id: init.reply_to_message_id ?? null,
+    files: init.attachments ?? [],
+    pending: [],
+    dirty: !init.id && !!(init.to || init.subject || init.text),
+    saving: null,
+    el: null,
+    status: h("span", { class: "status" }, init.id ? "Draft" : ""),
+    filesEl: h("div", { class: "files" }),
+    timer: 0,
+    showCc: !!(list(init.cc) || list(init.bcc)),
+  };
+  C = c;
+  /** @param {"to"|"cc"|"bcc"|"subject"} name @param {string} label */
+  const field = (name, label) =>
+    h(
+      "div",
+      { class: "field" },
+      h("label", { for: `c-${name}` }, label),
+      h("input", {
+        id: `c-${name}`,
+        value: c[name],
+        autocomplete: name === "subject" ? "off" : "email",
+        oninput: (/** @type {any} */ e) => {
+          c[name] = e.target.value;
+          changed();
+        },
+      }),
+      name === "to" ? h("button", { class: "link", onclick: () => ((c.showCc = !c.showCc), (ccRows.hidden = !c.showCc)) }, "Cc Bcc") : null,
+    );
+  const ccRows = h("div", { hidden: !c.showCc }, field("cc", "Cc"), field("bcc", "Bcc"));
+  const fromField = h(
+    "div",
+    { class: "field" },
+    h("label", { for: "c-from" }, "From"),
+    h(
+      "select",
+      {
+        id: "c-from",
+        onchange: (/** @type {any} */ e) => {
+          c.from = e.target.value;
+          changed();
+        },
+      },
+      S.identities.map((i) => h("option", { value: addr(i), selected: addr(i) === c.from || i.email === c.from || c.from.includes(`<${i.email}>`) }, addr(i))),
+    ),
+  );
+  const text = h("textarea", {
+    "aria-label": "Message",
+    placeholder: "Write…",
+    oninput: (/** @type {any} */ e) => {
+      c.text = e.target.value;
+      changed();
+    },
+  });
+  text.value = c.text;
+  const picker = h("input", { type: "file", multiple: true, hidden: true, onchange: (/** @type {any} */ e) => addFiles(e.target.files) });
+  c.el = h(
+    "section",
+    {
+      class: "compose",
+      role: "dialog",
+      "aria-label": "Compose",
+      ondragover: (/** @type {DragEvent} */ e) => {
+        e.preventDefault();
+        c.el.classList.add("drop");
+      },
+      ondragleave: () => c.el.classList.remove("drop"),
+      ondrop: (/** @type {DragEvent} */ e) => {
+        e.preventDefault();
+        c.el.classList.remove("drop");
+        if (e.dataTransfer?.files.length) addFiles(e.dataTransfer.files);
+      },
+      onkeydown: (/** @type {KeyboardEvent} */ e) => {
+        if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+          e.preventDefault();
+          send();
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          closeCompose();
+        }
+      },
+    },
+    h(
+      "div",
+      { class: "compose-head" },
+      c.reply_to_message_id ? "Reply" : "New message",
+      c.status,
+      h("button", { class: "tool", onclick: () => closeCompose(), title: "Close, keeping the draft (Esc)" }, icon("x")),
+    ),
+    S.identities.length > 1 ? fromField : null,
+    field("to", "To"),
+    ccRows,
+    field("subject", "Subject"),
+    text,
+    c.filesEl,
+    h(
+      "div",
+      { class: "compose-foot" },
+      h("button", { class: "send", onclick: () => send(), title: "Send (Ctrl+Enter)" }, icon("sent"), "Send"),
+      h("button", { class: "tool", onclick: () => picker.click(), title: "Attach files" }, icon("clip"), h("span", { class: "label" }, "Attach")),
+      picker,
+      h("button", { class: "tool", onclick: () => discard(), title: "Discard this draft" }, icon("trash"), h("span", { class: "label" }, "Discard")),
+      h("span", { class: "hint" }, "Ctrl+Enter sends"),
+    ),
+  );
+  document.body.append(c.el);
+  renderFiles();
+  (c.reply_to_message_id ? text : c.el.querySelector("#c-to"))?.focus();
+  if (c.reply_to_message_id) text.setSelectionRange(0, 0);
+  if (c.dirty) changed();
+
+  function changed() {
+    c.dirty = true;
+    c.status.textContent = "";
+    clearTimeout(c.timer);
+    c.timer = window.setTimeout(() => save(c).catch(() => {}), 1500);
+  }
+}
+
+function renderFiles() {
+  if (!C) return;
+  const c = C;
+  fill(
+    c.filesEl,
+    [...c.files, ...c.pending].map((f) =>
+      h(
+        "div",
+        { class: "att" },
+        icon("clip"),
+        h("span", { class: "fname" }, f.filename),
+        h("span", { class: "size" }, size(f.size)),
+        h(
+          "button",
+          {
+            title: "Remove",
+            onclick: () => {
+              c.files = c.files.filter((x) => x !== f);
+              c.pending = c.pending.filter((x) => x !== f);
+              c.dirty = true;
+              renderFiles();
+              save(c).catch(() => {});
+            },
+          },
+          icon("x"),
+        ),
+      ),
+    ),
+  );
+}
+
+/** @param {FileList} list */
+async function addFiles(list) {
+  if (!C) return;
+  const c = C;
+  for (const file of [...list]) {
+    const b64 = await new Promise((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(String(r.result).replace(/^data:[^,]*,/, ""));
+      r.onerror = () => reject(r.error);
+      r.readAsDataURL(file);
+    });
+    c.pending.push({ filename: file.name, mime_type: file.type || "application/octet-stream", size: file.size, content: b64 });
+  }
+  const total = [...c.files, ...c.pending].reduce((n, f) => n + f.size, 0);
+  if (total > 3.5 * 1024 * 1024) toast(`Attachments total ${size(total)}: a message can carry about 3.6 MB.`, { bad: true });
+  c.dirty = true;
+  renderFiles();
+  save(c).catch(() => {});
+}
+
+/** @param {any} c */
+async function save(c) {
+  while (c.saving) await c.saving.catch(() => {});
+  if (!c.dirty) return;
+  c.dirty = false;
+  const pending = [...c.pending];
+  const body = {
+    from: c.from,
+    to: c.to.trim() ? [c.to] : [],
+    cc: c.cc.trim() ? [c.cc] : [],
+    bcc: c.bcc.trim() ? [c.bcc] : [],
+    subject: c.subject,
+    text: c.text,
+    ...(pending.length ? { attachments: pending.map(({ filename, mime_type, content }) => ({ filename, mime_type, content })) } : {}),
+  };
+  c.status.textContent = "Saving…";
+  c.saving = (async () => {
+    try {
+      const r = c.id
+        ? await api(`/api/drafts/${c.id}`, { method: "PATCH", body: { ...body, keep_attachments: c.files.map((/** @type {any} */ f) => f.id) } })
+        : await api("/api/drafts", { method: "POST", body: { ...body, reply_to_message_id: c.reply_to_message_id ?? undefined } });
+      c.id = r.draft.id;
+      c.files = r.draft.attachments;
+      c.pending = c.pending.filter((/** @type {any} */ p) => !pending.includes(p));
+      c.status.textContent = "Saved";
+      if (C === c) renderFiles();
+    } catch (e) {
+      c.dirty = true;
+      c.status.textContent = `Not saved: ${e.message}`;
+      throw e;
+    } finally {
+      c.saving = null;
+    }
+  })();
+  return c.saving;
+}
+
+function closeCompose() {
+  if (!C) return;
+  const c = C;
+  C = null;
+  clearTimeout(c.timer);
+  c.el.remove();
+  const something = c.to || c.subject || c.text.trim() || c.files.length || c.pending.length;
+  if (c.dirty && something) {
+    save(c)
+      .then(() => {
+        toast("Kept in Drafts.");
+        loadCounts();
+        if (S.view === "drafts") loadList();
+      })
+      .catch((e) => toast(`The draft couldn't be saved: ${e.message}`, { bad: true }));
+  } else if (c.id && S.view === "drafts") loadList();
+}
+
+async function discard() {
+  if (!C) return;
+  const c = C;
+  C = null;
+  clearTimeout(c.timer);
+  c.el.remove();
+  while (c.saving) await c.saving.catch(() => {});
+  if (c.id) await api(`/api/drafts/${c.id}`, { method: "DELETE" }).catch(() => {});
+  toast("Draft discarded.");
+  loadCounts();
+  if (S.view === "drafts") loadList();
+}
+
+async function send() {
+  if (!C) return;
+  const c = C;
+  if (!c.to.trim() && !c.cc.trim() && !c.bcc.trim()) {
+    c.status.textContent = "Who is it to?";
+    c.el.querySelector("#c-to")?.focus();
+    return;
+  }
+  clearTimeout(c.timer);
+  c.dirty = true;
+  try {
+    await save(c);
+  } catch {
+    return;
+  }
+  const id = /** @type {string} */ (c.id);
+  try {
+    await api(`/api/drafts/${id}/schedule`, { method: "POST", body: { delay: UNDO_S } });
+  } catch (e) {
+    c.status.textContent = e.message;
+    return;
+  }
+  C = null;
+  c.el.remove();
+  toast(`Sending in ${UNDO_S} seconds…`, {
+    action: "Undo",
+    ms: UNDO_S * 1000,
+    onAction: async () => {
+      try {
+        await api(`/api/drafts/${id}/schedule`, { method: "DELETE" });
+        openDraft(id);
+      } catch (e) {
+        toast(e.status === 409 ? "Too late: it's on its way." : e.message, { bad: true });
+      }
+    },
+  });
+  setTimeout(() => watchSend(id), UNDO_S * 1000 + 1200);
+}
+
+/** @param {string} id @param {number} [tries] */
+async function watchSend(id, tries = 0) {
+  try {
+    const r = await api(`/api/drafts/${id}/schedule`);
+    if (r.state === "sent") {
+      toast("Sent.");
+      refresh();
+    } else if (r.state === "failed") toast(`Couldn't send it: ${r.error}. It's in Drafts.`, { bad: true, ms: 10000 });
+    else if ((r.state === "scheduled" || r.state === "sending") && tries < 15) setTimeout(() => watchSend(id, tries + 1), 1500);
+  } catch {
+    if (tries < 15) setTimeout(() => watchSend(id, tries + 1), 3000);
+  }
+}
+
+/** @param {string} id */
+async function openDraft(id) {
+  try {
+    const { draft } = await api(`/api/drafts/${id}`);
+    openCompose(draft);
+  } catch (e) {
+    toast(e.message, { bad: true });
+  }
+}
+
+/** @param {boolean} all */
+function reply(all) {
+  if (!S.open) return;
+  const { thread, messages } = S.open;
+  const mine = new Set(S.identities.map((i) => i.email));
+  const m = [...messages].reverse().find((x) => !x.outgoing) ?? messages[messages.length - 1];
+  /** @type {{name: string, email: string}[]} */
+  const to = m.outgoing ? m.to : m.reply_to.length ? m.reply_to : [m.from];
+  const seen = new Set(to.map((a) => a.email));
+  const cc = all ? [...m.to, ...m.cc].filter((a) => !mine.has(a.email) && !seen.has(a.email) && (seen.add(a.email), true)) : [];
+  // From the address it was sent to.
+  const id =
+    S.identities.find((i) => [...m.to, ...m.cc].some((a) => a.email === i.email)) ?? S.identities.find((i) => i.email === thread.to_address) ?? S.identities[0];
+  const quoted = (m.text ?? "").trimEnd().split("\n").map((/** @type {string} */ l) => `> ${l}`).join("\n");
+  openCompose({
+    from: id ? addr(id) : "",
+    to,
+    cc,
+    subject: /^re:/i.test(m.subject) ? m.subject : `Re: ${m.subject}`,
+    text: `\n\nOn ${fullFmt.format(m.date)}, ${who(m.from)} wrote:\n${quoted}\n`,
+    reply_to_message_id: m.id,
+  });
+}
+
+// ---------- keys ----------
+
+/** @param {number} step */
+function move(step) {
+  if (S.view === "screener") {
+    const i = S.screener.findIndex((s) => s.email === S.selected);
+    const next = S.screener[Math.max(0, Math.min(S.screener.length - 1, i + step))];
+    if (next) selectSender(next.email);
+    return;
+  }
+  if (S.view === "drafts") return;
+  const i = S.threads.findIndex((t) => t.id === S.selected);
+  const next = S.threads[Math.max(0, Math.min(S.threads.length - 1, i < 0 ? 0 : i + step))];
+  if (!next) return;
+  S.selected = next.id;
+  markSelected();
+  els.rows.querySelector(".row.sel")?.scrollIntoView({ block: "nearest" });
+  if (!phone()) openThread(next.id);
+}
+
+/** @param {KeyboardEvent} e */
+function onKey(e) {
+  const target = /** @type {HTMLElement} */ (e.target);
+  if (e.key === "Escape") {
+    if (document.querySelector(".menu, .scrim")) return closeMenus();
+    if (document.body.classList.contains("drawer")) return document.body.classList.remove("drawer");
+    if (S.open && phone()) return closeThread();
+  }
+  if ((target instanceof Element && target.closest("input, textarea, select, [contenteditable]")) || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (document.querySelector(".scrim")) return;
+  const views = { 1: "screener", 2: "imbox", 3: "archive", 4: "sent", 5: "drafts", 6: "feed", 7: "paper_trail" };
+  /** @type {Record<string, () => void>} */
+  const keys = {
+    j: () => move(1),
+    k: () => move(-1),
+    Enter: () => S.selected && S.view !== "screener" && openThread(S.selected),
+    o: () => S.selected && S.view !== "screener" && openThread(S.selected),
+    e: () => act("archive"),
+    i: () => act("inbox"),
+    "#": () => act("delete"),
+    u: () => act("unread"),
+    l: () => act("later"),
+    s: () => act("aside"),
+    b: () => snoozeMenu(null),
+    p: () => S.open && placeMenu(null, S.open.thread.from.email),
+    r: () => reply(false),
+    a: () => reply(true),
+    c: () => openCompose({}),
+    y: () => {
+      const email = S.view === "screener" ? S.selected : S.open?.thread.folder === "screener" ? S.open.thread.from.email : null;
+      if (email) decide(email, "approved", "imbox");
+    },
+    n: () => {
+      const email = S.view === "screener" ? S.selected : S.open?.thread.folder === "screener" ? S.open.thread.from.email : null;
+      if (email) decide(email, "blocked");
+    },
+    L: () => loadImages(),
+    R: () => refresh(),
+    z: () => S.undo?.().then(() => (S.undo = null)),
+    "/": () => els.search.focus(),
+    "?": () => showKeys(),
+  };
+  const run = keys[e.key] ?? (e.key in views ? () => go(/** @type {ViewName} */ (views[/** @type {any} */ (e.key)])) : null);
+  if (!run) return;
+  e.preventDefault();
+  run();
+}
+
+// ---------- staying current ----------
+
+let refreshing = false;
+async function refresh() {
+  if (refreshing) return;
+  refreshing = true;
+  try {
+    const before = S.threads.find((t) => t.id === S.open?.thread.id)?.message_count;
+    await Promise.all([loadCounts(), loadList()]);
+    const after = S.threads.find((t) => t.id === S.open?.thread.id)?.message_count;
+    if (S.open && after !== undefined && after !== before) openThread(S.open.thread.id);
+  } finally {
+    refreshing = false;
+  }
+}
+
+/** Listens for the Worker's new-mail notices; while the socket is down, the window polls, and looks again on focus. */
+function listen() {
+  let delay = 5000;
+  const connect = () => {
+    let opened = false;
+    let socket;
+    try {
+      socket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${WATCH_PATH}`);
+    } catch {
+      return;
+    }
+    let ping = 0;
+    socket.onopen = () => {
+      opened = true;
+      S.live = true;
+      delay = 5000;
+      ping = window.setInterval(() => socket.readyState === WebSocket.OPEN && socket.send("ping"), PING_MS);
+      // Whatever came while the socket was down.
+      refresh();
+    };
+    socket.onmessage = (/** @type {MessageEvent} */ m) => {
+      if (m.data !== "pong") refresh();
+    };
+    socket.onclose = () => {
+      clearInterval(ping);
+      S.live = false;
+      // A Worker without the channel refuses at once: ask again much later.
+      delay = opened ? 5000 : Math.min(delay * 4, 30 * 60_000);
+      setTimeout(connect, delay);
+    };
+  };
+  connect();
+  setInterval(() => !S.live && !document.hidden && refresh(), POLL_MS);
+  addEventListener("focus", () => refresh());
+  document.addEventListener("visibilitychange", () => !document.hidden && refresh());
+}
+
+// ---------- start ----------
+
+async function start() {
+  layout();
+  renderSide();
+  renderRead();
+  document.addEventListener("keydown", onKey);
+  addEventListener("popstate", fromLocation);
+  try {
+    const [session, ids] = await Promise.all([api("/api/web/session"), api("/api/identities")]);
+    S.email = session.email;
+    S.identities = ids.identities;
+  } catch (e) {
+    toast(e.message, { bad: true });
+  }
+  fromLocation();
+  loadCounts();
+  listen();
+  if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
+}
+
+start();
