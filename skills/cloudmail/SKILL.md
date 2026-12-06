@@ -38,7 +38,7 @@ is the one written here):
 
 ```sh
 sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT &&
-  curl -fsSLo "$f" https://github.com/ferdousbhai/cloud-mail/releases/download/v0.10.0/install.sh &&
+  curl -fsSLo "$f" https://github.com/ferdousbhai/cloud-mail/releases/download/v0.10.1/install.sh &&
   echo "9a8a1ce20b906b8534e525d9f71d47bfef9b48bd3e035e516f7de9512413f724  $f" | sha256sum -c && bash "$f"'
 ```
 
