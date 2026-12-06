@@ -24,6 +24,7 @@ const team = await accessTeam();
 // The Durable Object's stand-in (test/runtime.ts, preloaded): notices go nowhere a browser can hear, so the page polls.
 const ns = watchers();
 const env = {
+  WATCHERS: ns,
   DB: d1(db),
   BUCKET: r2(),
   API_TOKEN: "preview-token",

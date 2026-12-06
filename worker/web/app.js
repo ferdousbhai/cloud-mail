@@ -990,7 +990,8 @@ function snoozeMenu(anchor) {
   const laterToday = new Date(now.getTime() + 3 * 3600e3);
   laterToday.setMinutes(0, 0, 0);
   const toSaturday = (6 - now.getDay() + 7) % 7 || 7;
-  const toMonday = (8 - now.getDay()) % 7 || 7;
+  // A week away, not tomorrow: on a Sunday, the Monday after next.
+  const toMonday = ((8 - now.getDay()) % 7 || 7) + (now.getDay() === 0 ? 7 : 0);
   const choices = [
     laterToday.getDate() === now.getDate() ? { label: "Later today", at: laterToday.getTime() } : null,
     { label: "Tomorrow", at: at(1, 8) },
@@ -1027,7 +1028,7 @@ function snoozeMenu(anchor) {
     anchor,
     "Snooze until",
     [
-      ...choices.map((c) => ({ label: c.label, hint: when(c.at) + " " + timeFmt.format(c.at), run: () => snooze(c.at) })),
+      ...choices.map((c) => ({ label: c.label, hint: new Date(c.at).toDateString() === now.toDateString() ? timeFmt.format(c.at) : `${dayFmt.format(c.at)} ${dateFmt.format(c.at)}, ${timeFmt.format(c.at)}`, run: () => snooze(c.at) })),
       snoozed
         ? {
             label: "Unsnooze",
