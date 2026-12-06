@@ -242,7 +242,7 @@ ln -s "$work/cloudmail" "$work/bin/cloudmail"
 fails inbox not_configured auth
 look
 shows 5 'setup dim | 󱏤 | Cloudmail: No account set up'
-reads 5 'Cloudmail | NO ACCOUNT SET UP | Open Cloudmail to set it up. | Open Cloudmail'
+reads 5 'Cloudmail | NO ACCOUNT SET UP | Open Cloudmail | Open Cloudmail to set it up.'
 ask 'click Open Cloudmail'
 ran 5 "$open_app"
 
@@ -352,7 +352,7 @@ shows 5 'ok lit timed | 󰇮 1 | Cloudmail: 1 unread'
 fails inbox not_configured auth
 look
 shows 5 'setup dim | 󱏤 | Cloudmail: No account set up'
-reads 5 'Cloudmail | NO ACCOUNT SET UP | Open Cloudmail to set it up. | Open Cloudmail'
+reads 5 'Cloudmail | NO ACCOUNT SET UP | Open Cloudmail | Open Cloudmail to set it up.'
 plain
 [ ! -e "$work/pwned" ] || { echo "check-plugin: a sender's or a subject's words were run" >&2; exit 1; }
 
@@ -395,7 +395,7 @@ if [ -d "$real/Ui" ] && [ -d "$real/Commons" ]; then
   looks=1
   look
   shows 8 'setup dim | 󱏤 | Cloudmail: No account set up'
-  reads 8 'Cloudmail | NO ACCOUNT SET UP | Open Cloudmail to set it up. | Open Cloudmail'
+  reads 8 'Cloudmail | NO ACCOUNT SET UP | Open Cloudmail | Open Cloudmail to set it up.'
   plain
   if grep -E 'Failed to load|is not installed|unavailable|TypeError|ReferenceError|is not a type|Unable to assign|non-existent property' "$work/log"; then
     echo "check-plugin: the widget did not load cleanly on the Omarchy shell at $real" >&2

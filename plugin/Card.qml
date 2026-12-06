@@ -41,6 +41,8 @@ Column {
     meta: card.widget.summary
     foreground: card.ink
     iconOpacity: card.widget.quiet ? 0.5 : 1
+    // With no thread listed, the app opens from beside the summary: no row of its own to leave empty.
+    trailingControl: card.widget.stand !== "missing" && card.widget.threads.length === 0 ? openButton : null
     iconComponent: Component {
       Plain {
         text: card.widget.glyph
@@ -130,20 +132,22 @@ Column {
     maximumLineCount: 2
   }
 
-  Flow {
-    visible: card.widget.stand !== "missing"
-      && (card.widget.threads.length === 0 || (card.widget.stand === "ok" && card.widget.waiting > 0))
-    width: parent.width
-    spacing: Style.space(6)
-
-    // Only when no thread is listed: a click on any of them opens the app already.
+  // Only when no thread is listed: a click on any of them opens the app already.
+  Component {
+    id: openButton
     Button {
-      visible: card.widget.threads.length === 0
       text: card.words.t("card.open")
       bordered: true
       foreground: card.ink
       onClicked: card.widget.openApp()
     }
+  }
+
+  Flow {
+    visible: card.widget.stand === "ok" && card.widget.waiting > 0
+    width: parent.width
+    spacing: Style.space(6)
+
     Button {
       visible: card.widget.stand === "ok" && card.widget.waiting > 0
       text: card.words.t("card.screener")
