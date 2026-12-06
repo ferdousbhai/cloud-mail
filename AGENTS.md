@@ -4,7 +4,7 @@ Cloudmail: a Cloudflare Worker that its admin deploys to their own account (`clo
 receive and send mail for their domains, and can share with a few invited users (`cloudmail user
 invite` / `cloudmail connect`; each sees only their own mail), the `cloudmail` CLI (alias `cmail`) and
 a GTK app that read it. Only mail on domains the user owns: HEY, Gmail and iCloud Mail are not covered
-(`hey`, `gws` and iCloud for Omarchy are). User docs: README.md; worker
+(`hey`, `gwscli` and iCloud for Omarchy's `icloud` are). User docs: README.md; worker
 HTTP API: docs/API.md; development and releases: CONTRIBUTING.md; unreleased changes: CHANGELOG.md.
 
 The faster-ci skill for this repository's checks is `.agents/skills/faster-ci/SKILL.md`: read it there.

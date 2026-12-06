@@ -746,7 +746,7 @@ people: its admin deployed it with `setup` and invites others, who `connect` wit
 - The Screener lists senders (by email) waiting for a decision. Approving moves their threads to the
   Inbox; blocking hides them. Anyone you send mail to is approved automatically.
 - Only mail on domains you own, through your worker. HEY, Gmail and iCloud Mail are not covered: use
-  `hey` (HEY's own CLI), `gws` (Google's CLI) and iCloud for Omarchy for those.
+  `hey` (HEY's own CLI), `gwscli` (Google's Workspace CLI) and `icloud` (iCloud for Omarchy) for those.
 - Users: each person's token sees only their own mailboxes, threads, Screener and settings.
   `cloudmail status --json` shows `data.user` (`{name, role}`, role `admin` or `user`). Only the admin
   manages users, adds or routes mailboxes, and runs `setup`.

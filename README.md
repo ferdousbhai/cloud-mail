@@ -472,8 +472,8 @@ What it doesn't do (yet), so you know before you move a domain:
 
 - **Only mail on domains you own.** HEY, Gmail and iCloud Mail are not shown or sent from here: use
   [`hey`](https://github.com/basecamp/hey-cli) (HEY's own CLI),
-  [`gws`](https://github.com/googleworkspace/cli) (Google's CLI) and
-  [iCloud for Omarchy](https://github.com/ferdousbhai/icloud-for-omarchy) for those.
+  [`gwscli`](https://developers.google.com/workspace/guides/workspace-cli) (Google's Workspace CLI) and
+  [iCloud for Omarchy](https://github.com/ferdousbhai/icloud-for-omarchy)'s `icloud` for those.
 - **Linux only.** The desktop app (GTK4 + WebKitGTK) is packaged for Arch/Omarchy on x86_64 and
   aarch64; the CLI runs on other Linux systems too. Both keep their token in a Secret Service
   keyring, which macOS and Windows don't have.

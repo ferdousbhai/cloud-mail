@@ -168,8 +168,8 @@ draft in the composer); it reads nothing back.
 ## Limits
 
 - Only mail on domains the user owns, received and sent through their Cloudflare Worker. HEY, Gmail and
-  iCloud Mail are not covered: use `hey` (HEY's own CLI) for HEY, `gws` (Google's CLI) for Gmail, and
-  iCloud for Omarchy for iCloud Mail (being added there).
+  iCloud Mail are not covered: use `hey` (HEY's own CLI) for HEY, `gwscli` (Google's Workspace CLI) for Gmail, and
+  `icloud mail` (iCloud for Omarchy) for iCloud Mail.
 - Sending needs Cloudflare's Workers Paid plan; receiving does not.
 - A message carries at most about 3.5 MiB of attachments. Messages are written as plain text.
 - `thread delete` and `draft delete` are for good: nothing is kept in a Trash.
