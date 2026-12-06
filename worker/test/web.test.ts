@@ -380,6 +380,46 @@ test("a timer the platform stopped is caught up by the next request; a send that
   expect((await webJson(SARA, "POST", `/api/drafts/${draft.id}/schedule`, { delay: 0 })).status).toBe(404);
 });
 
+// ---------- stars, labels and forwarding ----------
+
+test("in the browser a thread is starred, labelled and forwarded, the forward sent after the undo window", async () => {
+  await deliver(ME, "Ann <ann@a.example>", "Trail map", "Route attached.");
+  await webJson(ME, "POST", "/api/senders/ann%40a.example", { status: "approved" });
+  const [t] = (await webJson<Threads>(ME, "GET", "/api/views/imbox")).body.threads;
+
+  expect((await webJson(ME, "POST", `/api/threads/${t.id}/star`, { starred: true })).status).toBe(200);
+  expect((await webJson(ME, "POST", "/api/labels", { name: "Travel", color: "#1d76db" })).status).toBe(200);
+  expect((await webJson(ME, "POST", `/api/threads/${t.id}/labels`, { add: ["Travel"] })).status).toBe(200);
+  // The Imbox shows both; the Starred view and the label's are searches.
+  const [inImbox] = (await webJson<{ threads: { starred: boolean; labels: { name: string }[] }[] }>(ME, "GET", "/api/views/imbox")).body.threads;
+  expect(inImbox.starred).toBe(true);
+  expect(inImbox.labels.map((l) => l.name)).toEqual(["Travel"]);
+  expect((await webJson<Threads>(ME, "GET", "/api/threads?starred=1")).body.threads.map((x) => x.id)).toEqual([t.id]);
+  expect((await webJson<Threads>(ME, "GET", "/api/threads?label=Travel")).body.threads.map((x) => x.id)).toEqual([t.id]);
+  // A page elsewhere can't change them.
+  expect((await web(ME, "POST", `/api/threads/${t.id}/star`, { starred: false }, { "x-cloudmail": "" })).status).toBe(403);
+
+  const { messages } = (await webJson<{ messages: { id: string }[] }>(ME, "GET", `/api/threads/${t.id}`)).body;
+  const made = await webJson<{ draft: { id: string; subject: string; text: string } }>(ME, "POST", "/api/drafts", {
+    forward_message_id: messages[0].id,
+    time_zone: "Europe/Copenhagen",
+  });
+  expect(made.body.draft.subject).toBe("Fwd: Trail map");
+  expect(made.body.draft.text).toContain("---------- Forwarded message ---------\nFrom: Ann <ann@a.example>");
+  await webJson(ME, "PATCH", `/api/drafts/${made.body.draft.id}`, { to: ["bo@b.example"], text: `See below.${made.body.draft.text}` });
+  await webJson(ME, "POST", `/api/drafts/${made.body.draft.id}/schedule`, { delay: 0 });
+  await Promise.all(waits);
+  expect(sent).toHaveLength(1);
+  expect(sent[0]).toMatchObject({ subject: "Fwd: Trail map", to: ["bo@b.example"] });
+  expect(String(sent[0].text)).toStartWith("See below.\n\n---------- Forwarded message");
+});
+
+test("the page sets no style attribute, which its CSP would refuse", async () => {
+  const page = await (await web(ME, "GET", "/app.js")).text();
+  expect(page).not.toMatch(/\bstyle:\s*[`"']/);
+  expect(page).not.toMatch(/setAttribute\(\s*["']style/);
+});
+
 // ---------- live ----------
 
 test("the browser hears of new mail on its user's own socket, opened only from its own page", async () => {

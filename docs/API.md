@@ -68,8 +68,13 @@ senders are blocked everywhere. Replying to / emailing someone approves them.
   "message_count": 3,
   "unread": true,
   "has_attachments": false,
-  "last_at": 1727600000000
+  "last_at": 1727600000000,
+  "starred": false,
+  "labels": [Label]          // the user's labels on it, by name
 }
+
+// Label – one of the user's own. `threads` and `unread` (not blocked) only in GET /api/labels.
+{ "id": "l_…", "name": "Travel", "color": "#1d76db", "threads": 4, "unread": 1 }
 
 // Message
 {
@@ -108,17 +113,24 @@ senders are blocked everywhere. Replying to / emailing someone approves them.
 | Method | Path | Body / query | Returns |
 |---|---|---|---|
 | GET | `/api/counts` | | `{ "screener": 3, "inbox": 12, "inbox_unread": 2 }` (screener = number of senders in `/api/screener`) |
-| GET | `/api/threads` | `?folder=inbox\|archive\|screener\|sent\|blocked\|all&limit=50&before=<last_at>&since=<last_at>&unread=1&q=<search>` | `{ "threads": [ThreadSummary] }` newest first. `all` = every non-blocked folder. `since` returns only threads with activity after that time (what a watcher reads when told of new mail); `unread=1` only unread threads. For `sent`, `last_at`, `before` and `since` use the time you last wrote in the thread. `q` does full-text search across all non-blocked folders (folder ignored). Search refinements, with or without `q`: `from` and `to` (text in the sender's, or a recipient's, name or address), `subject` (words in the subject), `exact` (a phrase), `any` (words, at least one), `none` (words, none of them), `date_since` and `date_before` (Unix ms, exclusive), `in=inbox\|archive\|sent` and `attachment=any\|images\|pdfs\|calendar_invites\|documents\|spreadsheets\|presentations\|media\|zip_files`. A thread is found when one of its messages meets all of them, and the answer then also has `"refinements": [names applied]`: a worker from before them ignores them and names none, which is how the CLI tells (`worker_outdated`). A value that isn't one is a 400. |
+| GET | `/api/threads` | `?folder=inbox\|archive\|screener\|sent\|blocked\|all&limit=50&before=<last_at>&since=<last_at>&unread=1&q=<search>` | `{ "threads": [ThreadSummary] }` newest first. `all` = every non-blocked folder. `since` returns only threads with activity after that time (what a watcher reads when told of new mail); `unread=1` only unread threads. For `sent`, `last_at`, `before` and `since` use the time you last wrote in the thread. `q` does full-text search across all non-blocked folders (folder ignored). Search refinements, with or without `q`: `from` and `to` (text in the sender's, or a recipient's, name or address), `subject` (words in the subject), `exact` (a phrase), `any` (words, at least one), `none` (words, none of them), `date_since` and `date_before` (Unix ms, exclusive), `in=inbox\|archive\|sent`, `attachment=any\|images\|pdfs\|calendar_invites\|documents\|spreadsheets\|presentations\|media\|zip_files`, `starred=1` (starred threads) and `label=<name or id>` (threads with that label; the Starred view and a label's view are these). A thread is found when one of its messages meets all of them, and the answer then also has `"refinements": [names applied]`: a worker from before them ignores them and names none, which is how the CLI tells (`worker_outdated`). A value that isn't one is a 400. |
 | GET | `/api/threads/:id` | | `{ "thread": ThreadSummary, "messages": [Message] }` oldest first. Does not mark read. |
 | POST | `/api/threads/:id/move` | `{ "folder": "inbox"\|"archive" }` | `{ "ok": true }`; only moves a thread already in inbox/archive, otherwise 409 (a Screener or Blocked thread moves when its sender is approved or blocked) |
 | POST | `/api/threads/:id/read` | `{ "unread": false }` | `{ "ok": true }` |
 | DELETE | `/api/threads/:id` | | `{ "ok": true }` – deletes thread, messages, R2 objects |
+| POST | `/api/threads/:id/star` | `{ "starred": bool }` | `{ "ok": true, "starred": bool }` |
+| POST | `/api/threads/:id/labels` | `{ "add"?: [label], "remove"?: [label] }` (each a label's ID or name, any case) | `{ "ok": true, "labels": [Label] }` – the labels it then has; an unknown label is a 404 and nothing changes |
+| GET | `/api/labels` | | `{ "labels": [Label] }` by name, with `threads` and `unread` |
+| POST | `/api/labels` | `{ "name": "Travel", "color"?: "#rrggbb" }` | `{ "ok": true, "label": Label }`; without a colour the next of eight; a name the user has already (any case) is a 409 |
+| GET | `/api/labels/:label` | (ID or name) | `{ "label": Label }`; `no such label` 404 |
+| PATCH | `/api/labels/:label` | `{ "name"?, "color"? }` | `{ "ok": true, "label": Label }` – renames or recolours |
+| DELETE | `/api/labels/:label` | | `{ "ok": true }` – the label leaves its threads, which stay where they were |
 | GET | `/api/screener` | | `{ "senders": [PendingSender] }` |
 | POST | `/api/senders/:email` | `{ "status": "approved"\|"blocked" }` | `{ "ok": true, "moved": 2 }` – approved moves their screener and blocked threads to inbox (mail back from blocked comes back unread); blocked moves their screener threads to blocked |
 | GET | `/api/senders` | `?status=approved\|pending\|blocked` (default `approved`) | `{ "senders": [{ "email", "name", "status", "decided_at" }] }` |
 | POST | `/api/send` | see below | `{ "ok": true, "thread_id": "t_…", "message": Message }`; if the mail was sent but couldn't be saved: `{ "ok": true, "thread_id": <the replied-to thread, or null>, "message": null, "warning": "…" }` (don't retry) |
 | GET | `/api/drafts` | | `{ "drafts": [Draft] }` newest first (at most 200): messages written and not sent |
-| POST | `/api/drafts` | as `POST /api/send`, without `html`; nothing but a valid `from` is required | `{ "ok": true, "draft": Draft }` – saves it and sends nothing. What could never be sent is refused now: a `from` that isn't yours, an address that isn't one, a `reply_to_message_id` that isn't yours (404), attachments past the limit (413) |
+| POST | `/api/drafts` | as `POST /api/send`, without `html`; nothing but a valid `from` is required. To forward: `forward_message_id` or `forward_thread_id`, and `time_zone` (IANA) for the quoted dates | `{ "ok": true, "draft": Draft }` – saves it and sends nothing. What could never be sent is refused now: a `from` that isn't yours, an address that isn't one, a `reply_to_message_id` that isn't yours (404), attachments past the limit (413). A forward's answer also has `"forwarded": { "messages", "attachments" }` (see "Forwarding") |
 | GET | `/api/drafts/:id` | | `{ "draft": Draft }` |
 | PATCH | `/api/drafts/:id` | any of `from`, `to`, `cc`, `bcc`, `subject`, `text`; `keep_attachments`: the IDs of its files that stay (absent: all); `attachments`: files to add | `{ "ok": true, "draft": Draft }` – only the fields given change |
 | POST | `/api/drafts/:id/send` | | as `POST /api/send` answers; the draft is then gone. A draft with no recipient is a 400 and stays. If it was sent but the draft couldn't be removed, `warning` says so (don't send it again) |
@@ -131,7 +143,7 @@ senders are blocked everywhere. Replying to / emailing someone approves them.
 | DELETE | `/api/mailboxes/:email` | | `{ "ok": true }` (admin) |
 | GET | `/api/settings` | `?user=<name>` (admin) | `{ "settings": { "forward_to": "" } }` |
 | PATCH | `/api/settings` | `{ "forward_to": "me@elsewhere.com" }` (`""` turns forwarding off); `?user=<name>` (admin) | `{ "ok": true, "settings": {…} }` |
-| GET | `/api/watch` | WebSocket upgrade, with the token in `Authorization` as for every call | `101`: a socket on which the worker sends `{"event":"changed"}` the moment the caller's mail changes (a message stored for them, or one they sent); it says nothing of what changed. See "Watching" below. Without an upgrade, 426; a worker from before it answers 404 |
+| GET | `/api/watch` | WebSocket upgrade, with the token in `Authorization` as for every call | `101`: a socket on which the worker sends `{"event":"changed"}` the moment the caller's mail changes (a message stored for them, one they sent, a star or a label); it says nothing of what changed. See "Watching" below. Without an upgrade, 426; a worker from before it answers 404 |
 | GET | `/api/me` | | `{ "user": { "name", "role": "admin"\|"user" } }` |
 | GET | `/api/users` | | admin: `{ "users": [{ "name", "role", "mailboxes": [email], "connected", "invite_expires_at", "revoked", "created_at", "forward_to" }] }` |
 | POST | `/api/users` | `{ "name": "sam", "mailboxes"?: [email] }` | admin: `{ "ok": true, "user": { "name", "role", "mailboxes" }, "invite": Invite }` – creates the user, or for an existing one adds the mailboxes and issues a new invite (replacing any pending one, and letting a revoked user back in) |
@@ -200,7 +212,34 @@ A draft is its writer's alone, like their mail. A draft that isn't there is `404
 drafts answers every `/api/drafts` path with a plain `not found`, which is how the CLI tells that the worker needs
 updating (`worker_outdated`: run `cloudmail setup`), so nothing under `/api/drafts` says that. A reply's draft whose
 answered message has since been deleted has `reply_to_message_id` and `thread_id` null, and is sent as a new message.
-Drafts are in D1 (`migrations/0008_drafts.sql`, which setup applies) and their files in R2 under `draft/`.
+Drafts are in D1 (`migrations/0008_drafts.sql`, which setup applies) and their files in R2 under `draft/`. Stars and
+labels are `migrations/0010_labels_stars.sql`.
+
+### Forwarding
+
+A forward is a draft the worker writes: `POST /api/drafts` with `forward_message_id` (one of the user's messages) or
+`forward_thread_id` (every message of one of their threads, oldest first), never both and never with
+`reply_to_message_id`. Its text is what was given in `text`, a blank line, then each message quoted as Gmail does:
+
+```
+---------- Forwarded message ---------
+From: Ann Lee <ann@example.net>
+Date: Mon, Nov 30, 2026 at 4:15 AM
+Subject: Trail map
+To: <me@example.org>
+Cc: Bo <bo@example.net>
+
+<the message's text, or its HTML as text>
+```
+
+Dates are in `time_zone`, or in UTC with " UTC" after them. The subject is `Fwd: ` and the (last) message's, unless
+`subject` is given; the messages' attached files (not those drawn inside their HTML) are copied from R2 into the
+draft, before any `attachments` given. Someone else's message or thread is a 404. Then it is a draft like any other:
+`PATCH` it, `POST /api/drafts/:id/send` it (from the user's mailbox, as a new conversation) or schedule it. A worker
+from before forwarding saves a plain draft and says no `forwarded`, which is how a client tells (`worker_outdated`).
+
+Stars and labels sit beside the folders and HEY's piles and move nothing. Every change to them tells the user's
+watchers (`{"event":"changed"}`), as stored and sent mail does.
 
 Health check (no auth): `GET /health` → `{ "ok": true }`.
 

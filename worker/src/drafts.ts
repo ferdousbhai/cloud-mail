@@ -1,4 +1,5 @@
 import { deliver, type OutgoingAttachment, oversized, parseAttachments, readJson, senderIdentity, tooLarge } from "./api";
+import { forwardContent, type Forwarded, timeZone } from "./forward";
 import type { Caller } from "./users";
 import { type Address, byteLength, error, json, newId, parseAddressList, textToHtml } from "./util";
 
@@ -34,6 +35,9 @@ interface DraftBody {
   reply_to_message_id?: unknown;
   attachments?: unknown;
   keep_attachments?: unknown;
+  forward_message_id?: unknown;
+  forward_thread_id?: unknown;
+  time_zone?: unknown;
 }
 
 // A D1 row holds at most 2 MB; no letter comes near half of that.
@@ -145,8 +149,29 @@ export async function drafts(env: Env, u: Caller, req: Request, path: string): P
     if (!body) return error("invalid JSON");
     const given = await fields(env, u.id, body);
     if (typeof given === "string") return error(given);
-    const attachments = parseAttachments(body.attachments);
+    let attachments = parseAttachments(body.attachments);
     if (typeof attachments === "string") return error(attachments);
+    // A forward: the message or thread quoted under whatever text was given, with its files.
+    let forwarded: Forwarded | null = null;
+    const fwdMessage = body.forward_message_id ?? undefined;
+    const fwdThread = body.forward_thread_id ?? undefined;
+    if (fwdMessage !== undefined || fwdThread !== undefined) {
+      if (fwdMessage !== undefined && fwdThread !== undefined) return error("forward a message or a thread, not both");
+      if ((fwdMessage !== undefined && typeof fwdMessage !== "string") || (fwdThread !== undefined && typeof fwdThread !== "string")) {
+        return error("forward_message_id and forward_thread_id must be strings");
+      }
+      if (body.reply_to_message_id !== undefined && body.reply_to_message_id !== null) return error("a forward is not a reply: leave out reply_to_message_id");
+      const tz = body.time_zone === undefined || body.time_zone === null ? null : timeZone(body.time_zone);
+      if (body.time_zone !== undefined && body.time_zone !== null && !tz) return error("time_zone must be an IANA time zone, like Europe/Copenhagen");
+      forwarded = await forwardContent(env, u.id, { messageId: fwdMessage as string | undefined, threadId: fwdThread as string | undefined }, tz);
+      if (!forwarded) return error(fwdMessage !== undefined ? "forward_message_id not found" : "forward_thread_id not found", 404);
+      const note = (given.text ?? "").trimEnd();
+      given.text = note ? `${note}\n\n${forwarded.text}` : `\n\n${forwarded.text}`;
+      if (!given.subject?.trim()) given.subject = forwarded.subject;
+      attachments = [...forwarded.files, ...attachments];
+      if (attachments.length > 32) return error(`too many attachments to forward (${attachments.length}); at most 32`);
+      if (byteLength(given.text) > MAX_TEXT_BYTES) return error("the forwarded text is too long for a draft (at most 1 MiB)", 413);
+    }
     const text = given.text ?? "";
     const large = tooLarge(text, textToHtml(text), attachments.map((a) => a.bytes.length));
     if (large) return error(large, 413);
@@ -168,7 +193,10 @@ export async function drafts(env: Env, u: Caller, req: Request, path: string): P
       ...inserts,
     ]);
     const made = await find(env, u.id, id);
-    return made ? json({ ok: true, draft: view(made.row, made.files) }) : missing();
+    if (!made) return missing();
+    // Saying what was forwarded is how a client tells this worker from one that ignored the request.
+    const extra = forwarded ? { forwarded: { messages: forwarded.messages, attachments: forwarded.files.length } } : {};
+    return json({ ok: true, draft: view(made.row, made.files), ...extra });
   }
 
   const m = path.match(/^\/api\/drafts\/([\w-]+)(\/send)?$/);

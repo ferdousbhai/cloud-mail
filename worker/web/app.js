@@ -74,12 +74,16 @@ const PATHS = {
   download: "M12 3v12 M7 10l5 5 5-5 M5 21h14",
   eye: "M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z",
   keys: "M3 6h18v12H3z M7 10h.01 M11 10h.01 M15 10h.01 M8 14h8",
+  star: "M12 3l2.8 5.7 6.2.9-4.5 4.4 1.1 6.2L12 17.3 6.4 20.2l1.1-6.2L3 9.6l6.2-.9z",
+  label: "M2 11V4h7l8 8-7 7z M5.5 7.5h.01 M13 4l8 8-7 7",
+  forward: "M15 14l5-5-5-5 M20 9H9a5 5 0 0 0-5 5v4",
+  plus: "M12 5v14 M5 12h14",
 };
 /** @param {keyof typeof PATHS} name */
 function icon(name) {
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   svg.setAttribute("viewBox", "0 0 24 24");
-  svg.setAttribute("class", "icon");
+  svg.setAttribute("class", `icon icon-${name}`);
   svg.setAttribute("aria-hidden", "true");
   const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
   path.setAttribute("d", PATHS[name]);
@@ -155,7 +159,8 @@ async function api(path, { method = "GET", body } = {}) {
 
 // ---------- state ----------
 
-/** @typedef {{id: string, subject: string, folder: string, snippet: string, from: {name: string, email: string}, to_address: string, message_count: number, unread: boolean, has_attachments: boolean, last_at: number, category?: string, reply_later?: boolean, set_aside?: boolean, snoozed_until?: number|null, sort_at?: number}} Thread */
+/** @typedef {{id: string, name: string, color: string, threads?: number, unread?: number}} Label */
+/** @typedef {{id: string, subject: string, folder: string, snippet: string, from: {name: string, email: string}, to_address: string, message_count: number, unread: boolean, has_attachments: boolean, last_at: number, starred?: boolean, labels?: Label[], category?: string, reply_later?: boolean, set_aside?: boolean, snoozed_until?: number|null, sort_at?: number}} Thread */
 
 const VIEWS = {
   imbox: { title: "Imbox", icon: "imbox", path: "/" },
@@ -165,6 +170,8 @@ const VIEWS = {
   reply_later: { title: "Reply Later", icon: "later", path: "/reply-later" },
   set_aside: { title: "Set Aside", icon: "aside", path: "/set-aside" },
   snoozed: { title: "Snoozed", icon: "snooze", path: "/snoozed" },
+  starred: { title: "Starred", icon: "star", path: "/starred" },
+  label: { title: "Label", icon: "label", path: "/label" },
   drafts: { title: "Drafts", icon: "drafts", path: "/drafts" },
   sent: { title: "Sent", icon: "sent", path: "/sent" },
   archive: { title: "Archive", icon: "archive", path: "/archive" },
@@ -186,6 +193,8 @@ const S = {
   /** Messages unfolded by hand. */ unfolded: new Set(),
   /** @type {Record<string, number>} */ counts: {},
   /** @type {{name: string, email: string}[]} */ identities: [],
+  /** The user's labels, with their counts. @type {Label[]} */ labels: [],
+  /** The label whose threads are listed (its ID), in the view `label`. */ label: "",
   email: "",
   /** @type {(() => Promise<void>)|null} */ undo: null,
   listSeq: 0,
@@ -265,10 +274,35 @@ function renderSide() {
     nav("reply_later", c.reply_later),
     nav("set_aside", c.set_aside),
     nav("snoozed", c.snoozed),
+    nav("starred"),
     h("div", { class: "sep" }),
     nav("drafts", c.drafts),
     nav("sent"),
     nav("archive"),
+    h("div", { class: "sep" }),
+    h(
+      "div",
+      { class: "side-head" },
+      "Labels",
+      h("button", { class: "tool", title: "New label", "aria-label": "New label", onclick: () => labelDialog(null) }, icon("plus")),
+    ),
+    S.labels.map((l) =>
+      h(
+        "button",
+        {
+          class: `nav label-nav${S.view === "label" && S.label === l.id ? " on" : ""}`,
+          onclick: () => go("label", { label: l.id }),
+          oncontextmenu: (/** @type {MouseEvent} */ e) => {
+            e.preventDefault();
+            labelDialog(l);
+          },
+          title: `${l.name} (right-click to rename, recolour or delete)`,
+        },
+        dot(l.color),
+        h("span", { class: "label-name" }, l.name),
+        l.unread ? h("span", { class: "n" }, l.unread) : null,
+      ),
+    ),
     h(
       "div",
       { class: "who" },
@@ -278,20 +312,39 @@ function renderSide() {
     ),
   );
   const unread = c.imbox_unread || 0;
-  document.title = `${unread ? `(${unread}) ` : ""}${VIEWS[S.view].title} · Cloudmail`;
+  document.title = `${unread ? `(${unread}) ` : ""}${viewTitle()} · Cloudmail`;
 }
 
 // ---------- navigation ----------
 
-/** @param {ViewName} view @param {{q?: string, thread?: string|null, replace?: boolean}} [opts] */
+/** The open view's title: a label's is its name. */
+function viewTitle() {
+  return S.view === "label" ? (S.labels.find((l) => l.id === S.label)?.name ?? "Label") : VIEWS[S.view].title;
+}
+
+/**
+ * An element's colour, set through the CSSOM: the page's CSP lets no `style` attribute through.
+ * @param {any} el @param {string} color
+ */
+function painted(el, color) {
+  el.style.backgroundColor = /^#[0-9a-f]{6}$/i.test(color) ? color : "#888888";
+  return el;
+}
+
+/** @param {string} color */
+const dot = (color) => painted(h("span", { class: "dot" }), color);
+
+/** @param {ViewName} view @param {{q?: string, thread?: string|null, replace?: boolean, label?: string}} [opts] */
 function go(view, opts = {}) {
-  const changed = view !== S.view || (view === "search" && opts.q !== S.query);
+  const changed = view !== S.view || (view === "search" && opts.q !== S.query) || (view === "label" && opts.label !== undefined && opts.label !== S.label);
   S.view = view;
   if (view === "search") S.query = opts.q ?? S.query;
+  if (view === "label" && opts.label !== undefined) S.label = opts.label;
   else if (document.activeElement !== els.search) els.search.value = "";
   document.body.classList.remove("drawer");
   const url = new URL(VIEWS[view].path, location.origin);
   if (view === "search") url.searchParams.set("q", S.query);
+  if (view === "label") url.searchParams.set("l", S.label);
   if (opts.thread) url.searchParams.set("t", opts.thread);
   const next = url.pathname + url.search;
   if (next !== location.pathname + location.search) history[opts.replace ? "replaceState" : "pushState"](null, "", next);
@@ -312,7 +365,7 @@ function fromLocation() {
   const params = new URLSearchParams(location.search);
   if (view === "search") els.search.value = params.get("q") ?? "";
   S.view = /** @type {any} */ (null);
-  go(view, { q: params.get("q") ?? "", thread: params.get("t"), replace: true });
+  go(view, { q: params.get("q") ?? "", label: params.get("l") ?? "", thread: params.get("t"), replace: true });
 }
 
 // ---------- lists ----------
@@ -322,9 +375,11 @@ const sortKey = (t) => t.sort_at ?? t.last_at;
 
 async function loadCounts() {
   try {
-    const [views, counts] = await Promise.all([api("/api/views"), api("/api/counts")]);
+    const [views, counts, labels] = await Promise.all([api("/api/views"), api("/api/counts"), api("/api/labels").catch(() => ({ labels: [] }))]);
     S.counts = { ...views.counts, screener: counts.screener };
+    S.labels = labels.labels;
     renderSide();
+    if (S.view === "label") renderList();
   } catch (e) {
     if (e.status !== 401) console.warn(e);
   }
@@ -352,7 +407,9 @@ async function loadList(more = false) {
           return;
         }
         path = `/api/threads?${params}&limit=${limit}${before}`;
-      } else path = `/api/threads?folder=${view}&limit=${limit}${before}`;
+      } else if (view === "starred") path = `/api/threads?starred=1&limit=${limit}${before}`;
+      else if (view === "label") path = `/api/threads?label=${encodeURIComponent(S.label)}&limit=${limit}${before}`;
+      else path = `/api/threads?folder=${view}&limit=${limit}${before}`;
       const got = /** @type {Thread[]} */ ((await api(path)).threads);
       if (seq !== S.listSeq) return;
       S.threads = more ? [...S.threads, ...got] : got;
@@ -374,7 +431,8 @@ function threadRow(t) {
     t.set_aside && S.view !== "set_aside" ? h("span", { class: "tag" }, "Set aside") : null,
     S.view === "snoozed" && t.snoozed_until ? h("span", { class: "tag" }, `until ${when(t.snoozed_until)}`) : null,
     woke ? h("span", { class: "tag warn" }, "back from snooze") : null,
-    (S.view === "search" || S.view === "archive") && t.folder === "screener" ? h("span", { class: "tag warn" }, "in the Screener") : null,
+    (S.view === "search" || S.view === "archive" || S.view === "starred" || S.view === "label") && t.folder === "screener" ? h("span", { class: "tag warn" }, "in the Screener") : null,
+    ...(t.labels ?? []).filter((l) => !(S.view === "label" && l.id === S.label)).map(labelChip),
   ].filter(Boolean);
   return h(
     "div",
@@ -388,7 +446,13 @@ function threadRow(t) {
       },
     },
     h("div", { class: "from" }, who(t.from), t.message_count > 1 ? ` (${t.message_count})` : ""),
-    h("div", { class: "when" }, t.has_attachments ? icon("clip") : null, when(S.view === "snoozed" && t.snoozed_until ? t.snoozed_until : sortKey(t))),
+    h(
+      "div",
+      { class: "when" },
+      t.starred ? h("span", { class: "starred", title: "Starred" }, icon("star")) : null,
+      t.has_attachments ? icon("clip") : null,
+      when(S.view === "snoozed" && t.snoozed_until ? t.snoozed_until : sortKey(t)),
+    ),
     h("div", { class: "subj" }, t.subject),
     h("div", { class: "snip" }, t.snippet),
     tags.length ? h("div", { class: "tags" }, tags) : null,
@@ -435,19 +499,35 @@ function renderList() {
       rows = threads.map(threadRow);
       if (S.view === "search") {
         const parsed = parseSearch(S.query);
-        subtitle = parsed.summary.length ? parsed.summary.join(" · ") : "Type to search: from: to: subject: has:attachment before: after: is:unread in:";
+        subtitle = parsed.summary.length ? parsed.summary.join(" · ") : "Type to search: from: to: subject: has:attachment before: after: is:unread is:starred label: in:";
       }
       if (!threads.length && (S.view !== "search" || S.query.trim())) rows.push(empty(...EMPTY[S.view]));
     }
     if (S.hasMore && S.view !== "imbox") rows.push(h("button", { class: "more", onclick: () => loadList(true) }, "Show more"));
     if (S.hasMore && S.view === "imbox") rows.push(h("button", { class: "more", onclick: () => loadList(true) }, "Show older"));
   }
-  fill(els.head, h("h1", null, icon(/** @type {any} */ (v.icon)), v.title), subtitle ? h("p", null, subtitle) : null);
+  const current = S.view === "label" ? S.labels.find((l) => l.id === S.label) : null;
+  fill(
+    els.head,
+    h(
+      "h1",
+      null,
+      current ? dot(current.color) : icon(/** @type {any} */ (v.icon)),
+      viewTitle(),
+      current ? h("button", { class: "tool edit-label", title: "Rename, recolour or delete this label", onclick: () => labelDialog(current) }, "Edit") : null,
+    ),
+    subtitle ? h("p", null, subtitle) : null,
+  );
   fill(els.rows, rows);
 }
 
+/** @param {Label} l */
+const labelChip = (l) => h("span", { class: "tag label-tag" }, dot(l.color), l.name);
+
 /** @type {Record<string, [string, string]>} */
 const EMPTY = {
+  starred: ["Nothing starred.", "Star a thread (*) to keep it here, wherever it is."],
+  label: ["Nothing with this label.", "Put labels on a thread with t."],
   feed: ["Nothing in The Feed.", "Send a sender's newsletters here and read them when you like."],
   paper_trail: ["No paper trail yet.", "Receipts and notifications you keep but needn't read go here."],
   reply_later: ["Nothing to reply to.", "Mark a thread Reply Later (l) to answer it when you're ready."],
@@ -455,7 +535,7 @@ const EMPTY = {
   snoozed: ["Nothing snoozed.", "Snooze a thread (b) and it comes back when you said."],
   sent: ["Nothing sent yet.", ""],
   archive: ["The archive is empty.", ""],
-  search: ["Nothing found.", "Try fewer words, or from:, to:, has:attachment, before:, after:."],
+  search: ["Nothing found.", "Try fewer words, or from:, to:, has:attachment, before:, after:, is:starred, label:."],
 };
 /** @param {string} title @param {string} text */
 const empty = (title, text) => h("div", { class: "empty" }, h("strong", null, title), text);
@@ -520,7 +600,7 @@ const ATTACHMENT_KINDS = { attachment: "any", image: "images", images: "images",
 
 /**
  * Gmail's search words, as the API's refinements: from: to: subject: has: before: after: older_than: newer_than:
- * is:unread in: "a phrase" -word, and the rest as words to find.
+ * is:unread is:starred label: in: "a phrase" -word, and the rest as words to find.
  * @param {string} q
  */
 function parseSearch(q) {
@@ -563,6 +643,12 @@ function parseSearch(q) {
     } else if (key === "is" && value === "unread") {
       params.set("unread", "1");
       summary.push("unread");
+    } else if (key === "is" && value === "starred") {
+      params.set("starred", "1");
+      summary.push("starred");
+    } else if (key === "label") {
+      params.set("label", value);
+      summary.push(`label ${value}`);
     } else if (key === "in" && ["inbox", "imbox", "archive", "sent"].includes(value)) {
       params.set("in", value === "imbox" ? "inbox" : value);
       summary.push(`in ${value}`);
@@ -683,10 +769,13 @@ function renderThread() {
           tool("snooze", "Snooze", (/** @type {any} */ e) => snoozeMenu(e?.currentTarget), "b", !!(t.snoozed_until && t.snoozed_until > Date.now())),
           tool("unread", "Unread", () => act("unread"), "u"),
           tool("trash", "Delete", () => act("delete"), "#"),
+          tool("star", t.starred ? "Unstar" : "Star", () => act("star"), "*", !!t.starred),
+          tool("label", "Labels", (/** @type {any} */ e) => labelMenu(e?.currentTarget), "t"),
           h("span", { class: "grow" }),
           mine.has(thread.from.email) ? null : tool("place", `Goes to ${placeName(t.category)}`, (/** @type {any} */ e) => placeMenu(e?.currentTarget, thread.from.email), "p", undefined, true),
           tool("reply", "Reply", () => reply(false), "r", undefined, true),
           tool("replyAll", "Reply all", () => reply(true), "a"),
+          tool("forward", "Forward", () => forward(false), "f"),
         ],
   );
   const body = h(
@@ -700,6 +789,8 @@ function renderThread() {
       thread.to_address ? ` · to ${thread.to_address}` : "",
       inScreener ? h("span", { class: "tag warn" }, "waiting in the Screener") : null,
       t.snoozed_until && t.snoozed_until > Date.now() ? h("span", { class: "tag" }, `snoozed until ${fullFmt.format(t.snoozed_until)}`) : null,
+      t.starred ? h("span", { class: "tag star-tag" }, icon("star"), "Starred") : null,
+      (thread.labels ?? []).map(labelChip),
     ),
     remote
       ? h(
@@ -864,7 +955,7 @@ function undoable(label, undo) {
   });
 }
 
-/** @param {"archive"|"inbox"|"later"|"aside"|"unread"|"delete"} kind */
+/** @param {"archive"|"inbox"|"later"|"aside"|"unread"|"delete"|"star"} kind */
 async function act(kind) {
   const open = S.open;
   if (!open) return;
@@ -895,6 +986,18 @@ async function act(kind) {
       if (leaves) dropFromList(id);
       else renderThread();
       toast(on ? (kind === "later" ? "Moved to Reply Later." : "Set aside.") : kind === "later" ? "Removed from Reply Later." : "No longer set aside.");
+    } else if (kind === "star") {
+      const starred = !t.starred;
+      await api(`/api/threads/${id}/star`, { method: "POST", body: { starred } });
+      open.thread.starred = starred;
+      const row = S.threads.find((x) => x.id === id);
+      if (row) row.starred = starred;
+      if (!starred && S.view === "starred") dropFromList(id);
+      else {
+        renderList();
+        renderThread();
+      }
+      toast(starred ? "Starred." : "Star taken off.");
     } else if (kind === "unread") {
       const unread = !t.unread;
       await api(`/api/threads/${id}/read`, { method: "POST", body: { unread } });
@@ -1045,6 +1148,146 @@ function snoozeMenu(anchor) {
   );
 }
 
+// ---------- labels ----------
+
+/** The open thread's labels, ticked on and off; a new one is made from what is typed. @param {HTMLElement|null} anchor */
+function labelMenu(anchor) {
+  if (!S.open) return;
+  const id = S.open.thread.id;
+  /** @param {{add?: string[], remove?: string[]}} change */
+  const set = async (change) => {
+    try {
+      const r = await api(`/api/threads/${id}/labels`, { method: "POST", body: { add: change.add ?? [], remove: change.remove ?? [] } });
+      if (S.open?.thread.id === id) S.open.thread.labels = r.labels;
+      const row = S.threads.find((x) => x.id === id);
+      if (row) row.labels = r.labels;
+      if (S.view === "label" && !r.labels.some((/** @type {Label} */ l) => l.id === S.label)) dropFromList(id);
+      else {
+        renderList();
+        renderThread();
+      }
+      loadCounts();
+    } catch (e) {
+      toast(e.message, { bad: true });
+    }
+  };
+  const on = new Set((S.open.thread.labels ?? []).map((/** @type {Label} */ l) => l.id));
+  const input = h("input", {
+    type: "text",
+    placeholder: "New label…",
+    "aria-label": "New label",
+    onkeydown: async (/** @type {KeyboardEvent} */ e) => {
+      if (e.key !== "Enter") return;
+      e.preventDefault();
+      const name = input.value.trim();
+      if (!name) return;
+      closeMenus();
+      try {
+        const made = S.labels.find((l) => l.name.toLowerCase() === name.toLowerCase()) ?? (await api("/api/labels", { method: "POST", body: { name } })).label;
+        await set({ add: [made.id] });
+        toast(`Labelled ${made.name}.`);
+      } catch (err) {
+        toast(err.message, { bad: true });
+      }
+    },
+  });
+  menu(
+    anchor,
+    "Labels",
+    S.labels.map((l) => ({
+      label: `${on.has(l.id) ? "✓ " : "\u2003"}${l.name}`,
+      hint: "",
+      color: l.color,
+      run: () => set(on.has(l.id) ? { remove: [l.id] } : { add: [l.id] }),
+    })),
+    h("div", { class: "menu-new" }, input),
+  );
+  if (!S.labels.length) input.focus();
+}
+
+const SWATCHES = ["#d93f0b", "#0e8a16", "#1d76db", "#b60205", "#5319e7", "#fbca04", "#006b75", "#e99695"];
+
+/** Makes a label, or renames, recolours or deletes one. @param {Label|null} label */
+function labelDialog(label) {
+  closeMenus();
+  let color = label?.color ?? SWATCHES[S.labels.length % SWATCHES.length];
+  const name = h("input", { type: "text", value: label?.name ?? "", "aria-label": "Name", placeholder: "Name" });
+  const swatches = h("div", { class: "swatches" });
+  const paint = () =>
+    fill(
+      swatches,
+      SWATCHES.map((c) =>
+        painted(
+          h("button", {
+            class: `swatch${c === color ? " on" : ""}`,
+            title: c,
+            "aria-label": c,
+            "aria-pressed": String(c === color),
+            onclick: () => ((color = c), paint()),
+          }),
+          c,
+        ),
+      ),
+    );
+  paint();
+  const close = () => scrim.remove();
+  const save = async () => {
+    const n = name.value.trim();
+    if (!n) return name.focus();
+    try {
+      if (label) await api(`/api/labels/${encodeURIComponent(label.id)}`, { method: "PATCH", body: { name: n, color } });
+      else await api("/api/labels", { method: "POST", body: { name: n, color } });
+      close();
+      await loadCounts();
+      refresh();
+    } catch (e) {
+      toast(e.message, { bad: true });
+    }
+  };
+  const remove = async () => {
+    if (!label || !confirm(`Delete the label “${label.name}”? Its threads stay where they are.`)) return;
+    try {
+      await api(`/api/labels/${encodeURIComponent(label.id)}`, { method: "DELETE" });
+      close();
+      if (S.view === "label" && S.label === label.id) go("imbox");
+      await loadCounts();
+      refresh();
+      toast(`Deleted ${label.name}.`);
+    } catch (e) {
+      toast(e.message, { bad: true });
+    }
+  };
+  const scrim = h(
+    "div",
+    { class: "scrim", onclick: (/** @type {Event} */ e) => e.target === scrim && close() },
+    h(
+      "div",
+      {
+        class: "dialog label-dialog",
+        role: "dialog",
+        "aria-label": label ? "Edit label" : "New label",
+        onkeydown: (/** @type {KeyboardEvent} */ e) => {
+          if (e.key === "Enter") save();
+          else if (e.key === "Escape") close();
+        },
+      },
+      h("h3", null, label ? "Edit label" : "New label"),
+      name,
+      swatches,
+      h(
+        "div",
+        { class: "dialog-foot" },
+        label ? h("button", { class: "tool danger", onclick: remove }, icon("trash"), h("span", { class: "label" }, "Delete")) : null,
+        h("span", { class: "grow" }),
+        h("button", { class: "tool", onclick: close }, "Cancel"),
+        h("button", { class: "send", onclick: save }, label ? "Save" : "Create"),
+      ),
+    ),
+  );
+  document.body.append(scrim);
+  name.focus();
+}
+
 // ---------- menus, dialogs, toasts ----------
 
 function closeMenus() {
@@ -1054,7 +1297,7 @@ function closeMenus() {
 /**
  * @param {HTMLElement|null} anchor
  * @param {string} title
- * @param {{label: string, hint: string, run: () => void}[]} items
+ * @param {{label: string, hint: string, run: () => void, color?: string}[]} items
  * @param {any} [extra]
  */
 function menu(anchor, title, items, extra) {
@@ -1067,12 +1310,14 @@ function menu(anchor, title, items, extra) {
         "button",
         {
           role: "menuitem",
+          class: it.color ? "with-dot" : undefined,
           onclick: () => {
             closeMenus();
             it.run();
           },
         },
-        it.label,
+        it.color ? dot(it.color) : null,
+        it.color ? h("span", { class: "grow" }, it.label) : it.label,
         h("span", { class: "when" }, it.hint),
       ),
     ),
@@ -1116,8 +1361,8 @@ function toast(text, opts = {}) {
 
 const KEYS = [
   ["Reading", [["j / k", "Next / previous"], ["Enter / o", "Open"], ["e", "Done (archive)"], ["i", "Move to Imbox"], ["#", "Delete"], ["u", "Toggle unread"], ["r", "Reply"], ["a", "Reply all"], ["c", "Compose"], ["y / n", "Screener: let in / block"], ["L", "Load remote images"], ["R", "Refresh"]]],
-  ["HEY and Gmail", [["l", "Reply Later"], ["s", "Set Aside"], ["b", "Snooze"], ["p", "Where this sender's mail goes"], ["z", "Undo"]]],
-  ["Boxes and search", [["1 2 3 4 5", "Screener · Imbox · Archive · Sent · Drafts"], ["6 7", "The Feed · Paper Trail"], ["/", "Search"], ["Esc", "Clear search, close"]]],
+  ["HEY and Gmail", [["l", "Reply Later"], ["s", "Set Aside"], ["b", "Snooze"], ["p", "Where this sender's mail goes"], ["*", "Star"], ["t", "Labels"], ["f", "Forward"], ["F", "Forward the whole thread"], ["z", "Undo"]]],
+  ["Boxes and search", [["1 2 3 4 5", "Screener · Imbox · Archive · Sent · Drafts"], ["6 7 8", "The Feed · Paper Trail · Starred"], ["/", "Search"], ["Esc", "Clear search, close"]]],
   ["Writing", [["Ctrl+Enter", "Send (you have 10 s to undo)"], ["Esc", "Close the draft (it's kept in Drafts)"]]],
 ];
 function showKeys() {
@@ -1151,7 +1396,8 @@ function signedOut() {
 /**
  * The open draft. Everything typed is kept in the Worker as a draft (a second or two later), so closing the window
  * loses nothing; sending is the draft's.
- * @type {null | {id: string|null, from: string, to: string, cc: string, bcc: string, subject: string, text: string, reply_to_message_id: string|null, files: any[], pending: any[], dirty: boolean, saving: Promise<void>|null, el: any, status: any, filesEl: any, timer: number, showCc: boolean}}
+ * A forward's draft is made by the Worker as it opens; closed untouched, it is taken back.
+ * @type {null | {id: string|null, from: string, to: string, cc: string, bcc: string, subject: string, text: string, reply_to_message_id: string|null, files: any[], pending: any[], dirty: boolean, saving: Promise<void>|null, el: any, status: any, filesEl: any, timer: number, showCc: boolean, forward: boolean, edited: boolean}}
  */
 let C = null;
 
@@ -1179,6 +1425,8 @@ function openCompose(init) {
     filesEl: h("div", { class: "files" }),
     timer: 0,
     showCc: !!(list(init.cc) || list(init.bcc)),
+    forward: !!init.forward,
+    edited: false,
   };
   C = c;
   /** @param {"to"|"cc"|"bcc"|"subject"} name @param {string} label */
@@ -1255,7 +1503,7 @@ function openCompose(init) {
     h(
       "div",
       { class: "compose-head" },
-      c.reply_to_message_id ? "Reply" : "New message",
+      init.forward ? "Forward" : c.reply_to_message_id ? "Reply" : "New message",
       c.status,
       h("button", { class: "tool", onclick: () => closeCompose(), title: "Close, keeping the draft (Esc)" }, icon("x")),
     ),
@@ -1278,7 +1526,7 @@ function openCompose(init) {
   document.body.append(c.el);
   renderFiles();
   (c.reply_to_message_id ? text : c.el.querySelector("#c-to"))?.focus();
-  if (c.reply_to_message_id) text.setSelectionRange(0, 0);
+  if (c.reply_to_message_id || init.forward) text.setSelectionRange(0, 0);
   if (c.dirty) changed();
 
   function changed() {
@@ -1345,6 +1593,7 @@ async function save(c) {
   while (c.saving) await c.saving.catch(() => {});
   if (!c.dirty) return;
   c.dirty = false;
+  c.edited = true;
   const pending = [...c.pending];
   const body = {
     from: c.from,
@@ -1392,6 +1641,14 @@ function closeCompose() {
         if (S.view === "drafts") loadList();
       })
       .catch((e) => toast(`The draft couldn't be saved: ${e.message}`, { bad: true }));
+  } else if (c.forward && !c.edited && c.id) {
+    // Opened and closed without a change: nobody meant to keep it.
+    api(`/api/drafts/${c.id}`, { method: "DELETE" })
+      .catch(() => {})
+      .then(() => {
+        loadCounts();
+        if (S.view === "drafts") loadList();
+      });
   } else if (c.id && S.view === "drafts") loadList();
 }
 
@@ -1495,6 +1752,33 @@ function reply(all) {
   });
 }
 
+/**
+ * Gmail's Forward: the open thread's latest message (or, `all`, every message in it) quoted in a new draft with its
+ * files, which the Worker makes; then it is a draft like any other, sent with the same undo.
+ * @param {boolean} all
+ */
+async function forward(all) {
+  if (!S.open) return;
+  const { thread, messages } = S.open;
+  const last = messages[messages.length - 1];
+  if (!last) return;
+  const id = S.identities.find((i) => i.email === thread.to_address) ?? S.identities[0];
+  try {
+    const { draft } = await api("/api/drafts", {
+      method: "POST",
+      body: {
+        ...(all ? { forward_thread_id: thread.id } : { forward_message_id: last.id }),
+        from: id ? addr(id) : "",
+        time_zone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      },
+    });
+    openCompose({ ...draft, forward: true });
+    loadCounts();
+  } catch (e) {
+    toast(e.message, { bad: true });
+  }
+}
+
 // ---------- keys ----------
 
 /** @param {number} step */
@@ -1525,7 +1809,7 @@ function onKey(e) {
   }
   if ((target instanceof Element && target.closest("input, textarea, select, [contenteditable]")) || e.ctrlKey || e.metaKey || e.altKey) return;
   if (document.querySelector(".scrim")) return;
-  const views = { 1: "screener", 2: "imbox", 3: "archive", 4: "sent", 5: "drafts", 6: "feed", 7: "paper_trail" };
+  const views = { 1: "screener", 2: "imbox", 3: "archive", 4: "sent", 5: "drafts", 6: "feed", 7: "paper_trail", 8: "starred" };
   /** @type {Record<string, () => void>} */
   const keys = {
     j: () => move(1),
@@ -1540,6 +1824,10 @@ function onKey(e) {
     s: () => act("aside"),
     b: () => snoozeMenu(null),
     p: () => S.open && placeMenu(null, S.open.thread.from.email),
+    "*": () => act("star"),
+    t: () => labelMenu(null),
+    f: () => forward(false),
+    F: () => forward(true),
     r: () => reply(false),
     a: () => reply(true),
     c: () => openCompose({}),

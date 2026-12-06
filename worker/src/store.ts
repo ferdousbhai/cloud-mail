@@ -272,7 +272,8 @@ export async function deleteThread(env: Env, userId: string, threadId: string): 
     env.DB.prepare("DELETE FROM messages_fts WHERE rowid IN (SELECT rowid FROM messages WHERE thread_id = ?)").bind(threadId),
     env.DB.prepare("DELETE FROM attachments WHERE message_id IN (SELECT id FROM messages WHERE thread_id = ?)").bind(threadId),
     env.DB.prepare("DELETE FROM messages WHERE thread_id = ?").bind(threadId),
+    env.DB.prepare("DELETE FROM thread_labels WHERE thread_id = ?").bind(threadId),
     env.DB.prepare("DELETE FROM threads WHERE id = ?").bind(threadId),
   ]);
-  return (res[3].meta.changes ?? 0) > 0;
+  return (res[4].meta.changes ?? 0) > 0;
 }

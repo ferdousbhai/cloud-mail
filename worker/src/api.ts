@@ -1,5 +1,6 @@
 import { drafts } from "./drafts";
 import { extras } from "./extras";
+import { LABELLED, labels, withLabels } from "./labels";
 import { deleteMailbox, findMailbox, getSettings, isForwardTarget, mailboxes, updateSettings, upsertMailbox } from "./mailboxes";
 import { deleteThread, senderStatus, setSenderStatus, storeMessage } from "./store";
 import {
@@ -43,6 +44,7 @@ export interface ThreadRow {
   has_attachments: number;
   last_at: number;
   last_sent_at: number | null;
+  starred: number;
 }
 
 interface MessageRow {
@@ -78,7 +80,7 @@ interface AttachmentRow {
 }
 
 export const THREAD_COLUMNS = `id, subject, folder, snippet, from_name, from_email, to_address, message_count, unread,
-  has_attachments, last_at, last_sent_at`;
+  has_attachments, last_at, last_sent_at, starred`;
 
 export function threadSummary(t: ThreadRow) {
   return {
@@ -92,6 +94,9 @@ export function threadSummary(t: ThreadRow) {
     unread: !!t.unread,
     has_attachments: !!t.has_attachments,
     last_at: t.last_at,
+    starred: !!t.starred,
+    // Filled in by withLabels.
+    labels: [] as { id: string; name: string; color: string }[],
   };
 }
 
@@ -156,7 +161,7 @@ function ftsQuery(q: string): string {
 }
 
 /** The search refinements of `GET /api/threads`, each a query parameter. */
-const REFINEMENTS = ["from", "to", "subject", "exact", "any", "none", "date_since", "date_before", "in", "attachment"] as const;
+const REFINEMENTS = ["from", "to", "subject", "exact", "any", "none", "date_since", "date_before", "in", "attachment", "starred", "label"] as const;
 
 /**
  * Kinds of attached file, told apart by MIME type or file extension. The names are the CLI's `AttachmentKind`
@@ -200,7 +205,10 @@ function ftsWords(q: string): string[] {
  * error message for a value that isn't one. Text is found with instr(), not LIKE: D1 takes LIKE patterns
  * of at most 50 bytes.
  */
-function refine(p: URLSearchParams, q: string | undefined): { folder: string; where: string[]; binds: (string | number)[] } | string {
+function refine(
+  p: URLSearchParams,
+  q: string | undefined,
+): { folder: string; thread: string[]; threadBinds: string[]; where: string[]; binds: (string | number)[] } | string {
   const value = (name: (typeof REFINEMENTS)[number]) => p.get(name)?.trim() ?? "";
   const where: string[] = [];
   const binds: (string | number)[] = [];
@@ -238,6 +246,18 @@ function refine(p: URLSearchParams, q: string | undefined): { folder: string; wh
     binds.push(time);
   }
 
+  // What the thread itself must be: starred, or carry a label.
+  const thread: string[] = [];
+  const threadBinds: string[] = [];
+  if (value("starred")) {
+    if (value("starred") !== "1") return "starred must be 1";
+    thread.push("t.starred = 1");
+  }
+  if (value("label")) {
+    thread.push(LABELLED);
+    threadBinds.push(value("label"), value("label"));
+  }
+
   let folder = "folder != 'blocked'";
   switch (value("in")) {
     case "":
@@ -259,7 +279,7 @@ function refine(p: URLSearchParams, q: string | undefined): { folder: string; wh
     const tests = [...kind.mime.map((m) => `a.mime_type LIKE '${m}'`), ...kind.ext.map((e) => `lower(a.filename) LIKE '%.${e}'`)];
     where.push(`EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = m.id AND a.inline = 0${tests.length ? ` AND (${tests.join(" OR ")})` : ""})`);
   }
-  return { folder, where, binds };
+  return { folder, thread, threadBinds, where, binds };
 }
 
 function asRecipient(a: Address) {
@@ -301,14 +321,14 @@ async function listThreads(env: Env, u: Caller, url: URL): Promise<Response> {
     const refined = refine(url.searchParams, q);
     if (typeof refined === "string") return error(refined);
     const found = await env.DB.prepare(
-      `SELECT ${THREAD_COLUMNS} FROM threads WHERE user_id = ? AND ${refined.folder} AND last_at < ? AND last_at > ? ${unread} AND id IN (
+      `SELECT ${THREAD_COLUMNS} FROM threads t WHERE user_id = ? AND ${[refined.folder, ...refined.thread].join(" AND ")} AND last_at < ? AND last_at > ? ${unread} AND id IN (
          SELECT m.thread_id FROM messages m WHERE ${["m.user_id = ?", ...refined.where].join(" AND ")}
        ) ORDER BY last_at DESC LIMIT ?`,
     )
-      .bind(u.id, before, since, u.id, ...refined.binds, limit)
+      .bind(u.id, ...refined.threadBinds, before, since, u.id, ...refined.binds, limit)
       .all<ThreadRow>();
     // Naming those applied is how a client tells this worker from an older one, which ignored them.
-    return json({ threads: found.results.map(threadSummary), refinements });
+    return json({ threads: await withLabels(env, u.id, found.results.map(threadSummary)), refinements });
   }
 
   let rows: D1Result<ThreadRow>;
@@ -329,7 +349,7 @@ async function listThreads(env: Env, u: Caller, url: URL): Promise<Response> {
     )
       .bind(u.id, before, since, limit)
       .all<ThreadRow>();
-    return json({ threads: rows.results.map((t) => ({ ...threadSummary(t), last_at: t.last_sent_at })) });
+    return json({ threads: await withLabels(env, u.id, rows.results.map((t) => ({ ...threadSummary(t), last_at: t.last_sent_at as number }))) });
   } else if (folder === "all" || ["inbox", "archive", "screener", "blocked"].includes(folder)) {
     const [where, binds] = folder === "all" ? ["folder != 'blocked'", []] : ["folder = ?", [folder]];
     rows = await env.DB.prepare(
@@ -341,7 +361,7 @@ async function listThreads(env: Env, u: Caller, url: URL): Promise<Response> {
   } else {
     return error("unknown folder");
   }
-  return json({ threads: rows.results.map(threadSummary) });
+  return json({ threads: await withLabels(env, u.id, rows.results.map(threadSummary)) });
 }
 
 interface SendBody {
@@ -603,7 +623,7 @@ export async function handleApi(req: Request, env: Env, ctx?: ExecutionContext, 
   const auth = req.headers.get("authorization") ?? "";
   const u = signedIn ?? (await authenticate(env, auth.startsWith("Bearer ") ? auth.slice(7) : ""));
   if (!u) return error("unauthorized", 401);
-  const more = await extras(env, u, req, url, ctx);
+  const more = (await extras(env, u, req, url, ctx)) ?? (await labels(env, u, req, url));
   if (more) return more;
 
   // `cloudmail watch`: a WebSocket on which the caller's own object says the moment their mail changes.
@@ -646,7 +666,8 @@ export async function handleApi(req: Request, env: Env, ctx?: ExecutionContext, 
     if (method === "GET") {
       const t = await env.DB.prepare(`SELECT ${THREAD_COLUMNS} FROM threads WHERE id = ? AND user_id = ?`).bind(id, u.id).first<ThreadRow>();
       if (!t) return error("not found", 404);
-      return json({ thread: threadSummary(t), messages: await loadMessages(env, "thread_id = ?", [id]) });
+      const [thread] = await withLabels(env, u.id, [threadSummary(t)]);
+      return json({ thread, messages: await loadMessages(env, "thread_id = ?", [id]) });
     }
     if (method === "DELETE") {
       return (await deleteThread(env, u.id, id)) ? json({ ok: true }) : error("not found", 404);

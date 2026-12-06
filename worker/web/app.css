@@ -192,6 +192,29 @@ kbd { font-family: var(--mono); font-size: 12px; border: 1px solid var(--line); 
 .banner { position: fixed; top: 0; left: 0; right: 0; background: var(--warn); color: #16161e; padding: 8px 16px; text-align: center; z-index: 50; }
 .banner button { background: none; border: 0; text-decoration: underline; font-weight: 700; color: inherit; }
 
+/* ---------- stars and labels ---------- */
+.dot { width: 9px; height: 9px; border-radius: 50%; flex: none; display: inline-block; }
+.side-head { display: flex; align-items: center; justify-content: space-between; padding: 2px 4px 2px 10px; font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--faint); }
+.side-head .tool { padding: 4px; }
+.label-nav .label-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.label-tag { display: inline-flex; align-items: center; gap: 5px; color: var(--dim); }
+.label-tag .dot { width: 7px; height: 7px; }
+.row .starred, .star-tag { color: var(--warn); display: inline-flex; align-items: center; gap: 4px; }
+.row .starred .icon, .star-tag .icon { fill: currentColor; width: 13px; height: 13px; }
+.tool.on .icon-star { fill: currentColor; }
+.list-head h1 .edit-label { margin-left: auto; font-size: 12px; font-weight: 400; padding: 2px 8px; }
+.menu button.with-dot { justify-content: flex-start; align-items: center; gap: 10px; }
+.menu button.with-dot .grow { flex: 1; }
+.menu-new input { margin-top: 6px; }
+.label-dialog { max-width: 380px; }
+.label-dialog input { width: 100%; background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius); padding: 7px 10px; }
+.swatches { display: flex; gap: 8px; margin: 14px 0; flex-wrap: wrap; }
+.swatch { width: 26px; height: 26px; border-radius: 50%; border: 2px solid transparent; }
+.swatch.on { border-color: var(--fg); box-shadow: 0 0 0 2px var(--raised) inset; }
+.dialog-foot { display: flex; gap: 8px; align-items: center; }
+.dialog-foot .grow { flex: 1; }
+.tool.danger { color: var(--bad); }
+
 /* ---------- phones ---------- */
 @media (max-width: 1100px) {
   .app { grid-template-columns: 200px minmax(280px, 360px) 1fr; }

@@ -6,6 +6,7 @@
  */
 import { drafts } from "./drafts";
 import { loadMessages, readJson, THREAD_COLUMNS, type ThreadRow, threadSummary } from "./api";
+import { withLabels } from "./labels";
 import { findUser, type Caller } from "./users";
 import { error, json, normalizeEmail, textToHtml } from "./util";
 
@@ -74,7 +75,7 @@ async function listView(env: Env, u: Caller, view: View, url: URL): Promise<Resp
   )
     .bind(Date.now(), u.id, before, limit)
     .all<PileRow>();
-  return json({ view, threads: rows.results.map(pileSummary) });
+  return json({ view, threads: await withLabels(env, u.id, rows.results.map(pileSummary)) });
 }
 
 async function viewCounts(env: Env, u: Caller): Promise<Response> {

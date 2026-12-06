@@ -168,6 +168,8 @@ export async function revokeUser(env: Env, user: UserRow, purge: boolean): Promi
     env.DB.prepare("DELETE FROM messages_fts WHERE rowid IN (SELECT rowid FROM messages WHERE user_id = ?)").bind(user.id),
     env.DB.prepare(`DELETE FROM attachments WHERE message_id IN (${theirs})`).bind(user.id),
     env.DB.prepare("DELETE FROM messages WHERE user_id = ?").bind(user.id),
+    env.DB.prepare("DELETE FROM thread_labels WHERE label_id IN (SELECT id FROM labels WHERE user_id = ?)").bind(user.id),
+    env.DB.prepare("DELETE FROM labels WHERE user_id = ?").bind(user.id),
     env.DB.prepare("DELETE FROM threads WHERE user_id = ?").bind(user.id),
     env.DB.prepare("DELETE FROM draft_attachments WHERE draft_id IN (SELECT id FROM drafts WHERE user_id = ?)").bind(user.id),
     env.DB.prepare("DELETE FROM drafts WHERE user_id = ?").bind(user.id),

@@ -148,6 +148,18 @@ await mail({ from: "Northern Trains <noreply@trains.example>", subject: "Your e-
 await mail({ from: "Jordan Pike <jordan@pike-design.example>", subject: "Portfolio review", text: "Hi Alex, a friend passed on your address. Would you have 20 minutes next week to look at my portfolio?", hoursAgo: 3 });
 await mail({ from: "Deals Daily <offers@dealsdaily.example>", subject: "48 hours only: 70% off", text: "Don't miss out!", hoursAgo: 9 });
 
+// Labels and stars.
+const threadOf = (subject: string) => (db.query("SELECT id FROM threads WHERE subject = ?").get(subject) as { id: string }).id;
+for (const [name, color] of [["Travel", "#1d76db"], ["Home", "#0e8a16"], ["Friends", "#d93f0b"]]) await owner("POST", "/api/labels", { name, color });
+for (const [subject, labels] of [
+  ["Trail map for Saturday", ["Travel", "Friends"]],
+  ["Your e-ticket: Leeds to York", ["Travel"]],
+  ["Quote for the kitchen", ["Home"]],
+  ["Dinner on Friday?", ["Friends"]],
+] as const)
+  await owner("POST", `/api/threads/${threadOf(subject)}/labels`, { add: labels });
+for (const subject of ["Trail map for Saturday", "Quote for the kitchen"]) await owner("POST", `/api/threads/${threadOf(subject)}/star`, { starred: true });
+
 // A draft.
 await owner("POST", "/api/drafts", { to: ["Sam Okafor <sam@okafor.example>"], subject: "Gear list", text: "Headlamp, two litres of water, the good map…" });
 
