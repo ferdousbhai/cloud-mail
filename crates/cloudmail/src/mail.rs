@@ -37,7 +37,7 @@ pub fn plural(n: usize, noun: &str) -> String {
     format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
 }
 
-fn thread_crumbs() -> Vec<output::Breadcrumb> {
+pub(crate) fn thread_crumbs() -> Vec<output::Breadcrumb> {
     vec![
         crumb("read", "cloudmail thread read <thread-id>", "Read a thread"),
         crumb("archive", "cloudmail thread archive <thread-id>", "Archive a thread"),
@@ -124,6 +124,8 @@ fn search_query(a: &SearchArgs, now_ms: i64) -> CliResult<(SearchQuery, String)>
         before: a.before,
         folder: a.folder.map(|f| f.as_str().to_string()),
         attachment: a.attachment.map(AttachmentKind::kind),
+        starred: a.starred,
+        label: given(&a.label),
         ..SearchQuery::words(a.query.join(" ").trim(), a.limit)
     };
     if let Some(range) = &q.date {
@@ -134,7 +136,7 @@ fn search_query(a: &SearchArgs, now_ms: i64) -> CliResult<(SearchQuery, String)>
     }
     if q.words.is_empty() && !q.is_refined() {
         return Err(CliError::usage("nothing to search for").hint(
-            "give words, or a refinement: --from, --to, --subject, --exact, --any, --none, --date, --in, --attachment",
+            "give words, or a refinement: --from, --to, --subject, --exact, --any, --none, --date, --in, --attachment, --starred, --label",
         ));
     }
     let mut said = Vec::new();
@@ -162,6 +164,10 @@ fn search_query(a: &SearchArgs, now_ms: i64) -> CliResult<(SearchQuery, String)>
     }
     said.extend(q.folder.as_ref().map(|f| format!("in {f}")));
     said.extend(q.attachment.map(|k| format!("attachment {}", k.as_str())));
+    if q.starred {
+        said.push("starred".into());
+    }
+    said.extend(q.label.as_ref().map(|l| format!("label \"{l}\"")));
     Ok((q, said.join(", ")))
 }
 
@@ -278,6 +284,8 @@ pub fn thread(ctx: &Ctx, cmd: ThreadCommand) -> CliResult {
         ThreadCommand::Unarchive { ids } => each(&ids, "moved to the Inbox", |id| client.move_thread(id, "inbox")),
         ThreadCommand::Unread { ids } => each(&ids, "marked unread", |id| client.set_unread(id, true)),
         ThreadCommand::Markread { ids } => each(&ids, "marked read", |id| client.set_unread(id, false)),
+        ThreadCommand::Star { ids } => each(&ids, "starred", |id| client.star_thread(id, true)),
+        ThreadCommand::Unstar { ids } => each(&ids, "unstarred", |id| client.star_thread(id, false)),
         // Threads are deleted for good, so that asks first.
         ThreadCommand::Delete { ids, yes } => {
             confirm(yes, &format!("Permanently delete {}?", plural(ids.len(), "thread")))?;
@@ -287,7 +295,7 @@ pub fn thread(ctx: &Ctx, cmd: ThreadCommand) -> CliResult {
 }
 
 /// Applies an action to several IDs, continuing past failures and reporting each.
-fn each(ids: &[String], verb: &str, f: impl Fn(&str) -> cloudmail_api::Result<()>) -> CliResult {
+pub(crate) fn each(ids: &[String], verb: &str, f: impl Fn(&str) -> cloudmail_api::Result<()>) -> CliResult {
     let mut done = Vec::new();
     let mut failed = Vec::new();
     for id in ids {
@@ -423,7 +431,7 @@ pub fn senders(ctx: &Ctx, a: &SendersArgs) -> CliResult {
 
 // ---------- sending ----------
 
-fn read_stdin() -> CliResult<String> {
+pub(crate) fn read_stdin() -> CliResult<String> {
     let mut s = String::new();
     std::io::stdin().read_to_string(&mut s)?;
     Ok(s)

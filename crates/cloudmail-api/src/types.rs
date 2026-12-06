@@ -43,6 +43,38 @@ pub struct ThreadSummary {
     pub unread: bool,
     pub has_attachments: bool,
     pub last_at: i64,
+    /// Starred (a worker from before stars says nothing, read as not).
+    pub starred: bool,
+    /// The user's labels on it, by name.
+    pub labels: Vec<Label>,
+}
+
+/// One of the user's own labels. `threads` and `unread` are counted when labels are listed, and absent on a thread's.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+#[serde(default)]
+pub struct Label {
+    pub id: String,
+    pub name: String,
+    /// `#rrggbb`.
+    pub color: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threads: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unread: Option<i64>,
+}
+
+/// A new draft that forwards a message, or every message of a thread, quoted under `draft.text`, with its files.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ForwardRequest {
+    #[serde(flatten)]
+    pub draft: SendRequest,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forward_message_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forward_thread_id: Option<String>,
+    /// The IANA zone the quoted dates are written in; the worker writes UTC without one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time_zone: Option<String>,
 }
 
 impl ThreadSummary {
@@ -382,6 +414,7 @@ impl Draft {
             unread: false,
             has_attachments: !self.attachments.is_empty(),
             last_at: self.updated_at,
+            ..Default::default()
         }
     }
 }

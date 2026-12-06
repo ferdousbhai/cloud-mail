@@ -208,6 +208,8 @@ fn refinements(path: &str) -> Vec<String> {
         "date_before",
         "in",
         "attachment",
+        "starred",
+        "label",
     ];
     path.split_once('?')
         .map_or("", |(_, query)| query)
@@ -2126,4 +2128,235 @@ esac
     );
     assert_eq!(log.lines().count(), 1, "{log}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A worker with stars, labels and forwarding: what it was asked is in the mock's log.
+fn labels_worker(req: &Req) -> (u16, Vec<u8>, &'static str) {
+    let p = req.path.as_str();
+    let travel = json!({ "id": "l_1", "name": "Travel", "color": "#1d76db" });
+    match (req.method.as_str(), p) {
+        ("GET", "/api/labels") => {
+            ok(json!({ "labels": [{ "id": "l_1", "name": "Travel", "color": "#1d76db", "threads": 2, "unread": 1 }] }))
+        }
+        ("POST", "/api/labels") => {
+            ok(json!({ "ok": true, "label": { "id": "l_2", "name": req.body["name"], "color": "#0e8a16" } }))
+        }
+        ("PATCH", "/api/labels/Travel") => ok(json!({ "ok": true, "label": {
+            "id": "l_1",
+            "name": req.body.get("name").cloned().unwrap_or(json!("Travel")),
+            "color": req.body.get("color").cloned().unwrap_or(json!("#1d76db")),
+        } })),
+        ("PATCH" | "DELETE", _) if p.starts_with("/api/labels/") && p != "/api/labels/Travel" => {
+            (404, br#"{"error":"no such label"}"#.to_vec(), "application/json")
+        }
+        ("DELETE", "/api/labels/Travel") => ok(json!({ "ok": true })),
+        ("POST", "/api/threads/t_1/star") | ("POST", "/api/threads/t_2/star") => {
+            ok(json!({ "ok": true, "starred": req.body["starred"] }))
+        }
+        ("POST", "/api/threads/t_1/labels") | ("POST", "/api/threads/t_2/labels") => {
+            ok(json!({ "ok": true, "labels": [travel] }))
+        }
+        ("GET", _) if p.starts_with("/api/threads?") && !refinements(p).is_empty() => {
+            let mut t = thread_summary("t_1", "inbox", 1000);
+            t["starred"] = json!(true);
+            t["labels"] = json!([travel]);
+            ok(json!({ "threads": [t], "refinements": refinements(p) }))
+        }
+        ("POST", "/api/drafts") => {
+            let b = &req.body;
+            let mut text = b["text"].as_str().unwrap_or("").to_string();
+            text.push_str("\n\n---------- Forwarded message ---------\nFrom: Joe <joe@x.com>\n\nWhere is it?\n");
+            ok(json!({
+                "ok": true,
+                "draft": {
+                    "id": "d_9", "from": "", "to": b["to"].as_array().unwrap().iter().map(|t| json!({ "name": "", "email": t })).collect::<Vec<_>>(),
+                    "cc": [], "bcc": [], "subject": "Fwd: Order", "text": text, "thread_id": null,
+                    "attachments": [{ "id": "da_1", "filename": "menu card.pdf", "mime_type": "application/pdf", "size": 4, "inline": false }],
+                    "updated_at": 5
+                },
+                "forwarded": { "messages": 1, "attachments": 1 }
+            }))
+        }
+        ("GET", "/api/drafts/d_9") => ok(json!({ "draft": {
+            "id": "d_9", "from": "", "to": [{ "name": "", "email": "ann@example.com" }], "cc": [], "bcc": [],
+            "subject": "Fwd: Order", "text": "x", "thread_id": null, "attachments": [], "updated_at": 5
+        } })),
+        ("POST", "/api/drafts/d_9/send") => ok(json!({ "ok": true, "thread_id": "t_fwd", "message": null })),
+        _ => default_handler(req),
+    }
+}
+
+#[test]
+fn stars_and_labels_reach_the_worker() {
+    let m = mock(labels_worker);
+    let v = json_out(&cloudmail(&m, &["thread", "star", "t_1", "t_2"], None));
+    assert_eq!(v["data"]["done"], json!(["t_1", "t_2"]), "{v}");
+    json_out(&cloudmail(&m, &["thread", "unstar", "t_1"], None));
+    let stars: Vec<Value> = requests(&m)
+        .iter()
+        .filter(|r| r.path.ends_with("/star"))
+        .map(|r| json!([r.path, r.body["starred"]]))
+        .collect();
+    assert_eq!(
+        stars,
+        [
+            json!(["/api/threads/t_1/star", true]),
+            json!(["/api/threads/t_2/star", true]),
+            json!(["/api/threads/t_1/star", false])
+        ]
+    );
+
+    // Starred and labelled threads are refined searches: each says what it asked.
+    let v = json_out(&cloudmail(&m, &["starred"], None));
+    assert_eq!(ids(&v), ["t_1"]);
+    assert_eq!(v["data"][0]["starred"], true);
+    assert_eq!(v["data"][0]["labels"][0]["name"], "Travel");
+    let v = json_out(&cloudmail(&m, &["label", "threads", "Travel"], None));
+    assert_eq!(ids(&v), ["t_1"]);
+    json_out(&cloudmail(&m, &["search", "--starred", "--label", "Tax 2026"], None));
+    let asked: Vec<String> = requests(&m)
+        .iter()
+        .filter(|r| r.path.starts_with("/api/threads?"))
+        .map(|r| r.path.clone())
+        .collect();
+    assert!(asked[0].contains("&starred=1"), "{asked:?}");
+    assert!(asked[1].contains("&label=Travel"), "{asked:?}");
+    assert!(asked[2].contains("&starred=1&label=Tax%202026"), "{asked:?}");
+    // A human list marks the star and names the labels.
+    let o = cloudmail(&m, &["starred", "--styled"], None);
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(text.contains('★') && text.contains("[Travel] Subject t_1"), "{text}");
+
+    let v = json_out(&cloudmail(&m, &["label", "list"], None));
+    assert_eq!(v["data"][0]["threads"], 2);
+    assert_eq!(v["summary"], "1 label");
+    let v = json_out(&cloudmail(
+        &m,
+        &["label", "create", "Tax 2026", "--color", "#0e8a16"],
+        None,
+    ));
+    assert_eq!(v["data"]["name"], "Tax 2026");
+    assert_eq!(
+        requests(&m).last().unwrap().body,
+        json!({ "name": "Tax 2026", "color": "#0e8a16" })
+    );
+    let v = json_out(&cloudmail(&m, &["label", "rename", "Travel", "Trips"], None));
+    assert_eq!(v["data"]["name"], "Trips");
+    json_out(&cloudmail(&m, &["label", "color", "Travel", "#b60205"], None));
+    assert_eq!(requests(&m).last().unwrap().body, json!({ "color": "#b60205" }));
+    json_out(&cloudmail(&m, &["label", "apply", "Travel", "t_1", "t_2"], None));
+    json_out(&cloudmail(&m, &["label", "remove", "Travel", "t_1"], None));
+    let labelled: Vec<Value> = requests(&m)
+        .iter()
+        .filter(|r| r.path.ends_with("/labels") && r.path.starts_with("/api/threads/"))
+        .map(|r| r.body.clone())
+        .collect();
+    assert_eq!(
+        labelled,
+        [
+            json!({ "add": ["Travel"], "remove": [] }),
+            json!({ "add": ["Travel"], "remove": [] }),
+            json!({ "add": [], "remove": ["Travel"] })
+        ]
+    );
+
+    // Deleting asks first; an unknown label is named.
+    assert_fails!(cloudmail(&m, &["label", "delete", "Travel"], None), "usage");
+    json_out(&cloudmail(&m, &["label", "delete", "Travel", "--yes"], None));
+    let o = cloudmail(&m, &["label", "rename", "Nope", "X"], None);
+    assert_fails!(o, "not_found");
+    assert!(
+        json_out(&o)["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("no label Nope")
+    );
+}
+
+#[test]
+fn a_forward_quotes_through_a_draft_and_sends_it() {
+    let m = mock(labels_worker);
+    // A thread's latest message, sent at once.
+    let v = json_out(&cloudmail_env(
+        &m,
+        &["forward", "t_1", "--to", "ann@example.com", "-m", "FYI"],
+        None,
+        &[("TZ", Some("Europe/Copenhagen"))],
+    ));
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(
+        v["summary"],
+        "Forwarded \"Fwd: Order\" to ann@example.com with 1 attachment"
+    );
+    let made = requests(&m)
+        .into_iter()
+        .find(|r| r.method == "POST" && r.path == "/api/drafts")
+        .unwrap();
+    assert_eq!(made.body["forward_message_id"], "m_1");
+    assert_eq!(made.body["text"], "FYI");
+    assert_eq!(made.body["time_zone"], "Europe/Copenhagen");
+    // From the mailbox the thread came to.
+    assert_eq!(made.body["from"], "support@example.org");
+    assert!(made.body.get("forward_thread_id").is_none(), "{}", made.body);
+    assert!(requests(&m).iter().any(|r| r.path == "/api/drafts/d_9/send"));
+
+    // A whole thread, kept as a draft: nothing is sent.
+    let m = mock(labels_worker);
+    let v = json_out(&cloudmail(
+        &m,
+        &["forward", "t_1", "--all", "--to", "ann@example.com", "--draft"],
+        None,
+    ));
+    assert_eq!(v["data"]["id"], "d_9");
+    let made = requests(&m).into_iter().find(|r| r.path == "/api/drafts").unwrap();
+    assert_eq!(made.body["forward_thread_id"], "t_1");
+    assert!(!requests(&m).iter().any(|r| r.path.ends_with("/send")));
+    // One message by its ID.
+    json_out(&cloudmail(&m, &["forward", "m_1", "--to", "ann@example.com"], None));
+    assert_eq!(
+        requests(&m).iter().rfind(|r| r.path == "/api/drafts").unwrap().body["forward_message_id"],
+        "m_1"
+    );
+
+    assert_fails!(cloudmail(&m, &["forward", "t_1"], None), "usage");
+    assert_fails!(
+        cloudmail(&m, &["forward", "m_1", "--all", "--to", "a@x.com"], None),
+        "usage"
+    );
+}
+
+#[test]
+fn a_worker_without_labels_or_forwarding_says_it_needs_updating() {
+    // The default stand-in knows neither: its every unknown path is a plain "not found", and a draft it saves says
+    // nothing of a forward.
+    let older = |req: &Req| {
+        if req.method == "POST" && req.path == "/api/drafts" {
+            return ok(
+                json!({ "ok": true, "draft": { "id": "d_old", "from": "", "to": [], "cc": [], "bcc": [], "subject": "", "text": "", "attachments": [], "updated_at": 1 } }),
+            );
+        }
+        if req.method == "DELETE" && req.path == "/api/drafts/d_old" {
+            return ok(json!({ "ok": true }));
+        }
+        default_handler(req)
+    };
+    let m = mock(older);
+    for args in [
+        &["label", "list"][..],
+        &["thread", "star", "t_1"],
+        &["label", "apply", "Travel", "t_1"],
+        &["forward", "m_1", "--to", "a@x.com"],
+    ] {
+        let o = cloudmail(&m, args, None);
+        assert_fails!(o, "unavailable", "{args:?}");
+        assert_eq!(json_out(&o)["error"]["code"], "worker_outdated", "{args:?}");
+    }
+    // The plain draft it made in the forward's place is taken back.
+    assert!(
+        requests(&m)
+            .iter()
+            .any(|r| r.method == "DELETE" && r.path == "/api/drafts/d_old")
+    );
+    // Before refinements too: a search for starred threads is refused, not answered with everything.
+    assert_fails!(cloudmail(&mock(older_worker), &["starred"], None), "unavailable");
 }

@@ -61,9 +61,16 @@ pub fn threads(list: &[ThreadSummary], show_folder: bool) -> String {
     let subject_w = w.saturating_sub(id_w + from_w + when_w + folder_w + 8).max(20);
     list.iter()
         .map(|t| {
-            let mark = if t.unread { "●" } else { " " };
+            let mark = match (t.unread, t.starred) {
+                (_, true) => "★",
+                (true, false) => "●",
+                (false, false) => " ",
+            };
             let from = clean_line(&t.sender().unwrap_or_default());
             let mut subject = clean_line(&t.subject);
+            for l in t.labels.iter().rev() {
+                subject = format!("[{}] {subject}", clean_line(&l.name));
+            }
             if t.has_attachments {
                 subject.push_str(" 📎");
             }
@@ -166,6 +173,12 @@ pub fn threads_markdown(list: &[ThreadSummary]) -> String {
         }
         if t.message_count > 1 {
             subject.push_str(&format!(" ({})", t.message_count));
+        }
+        if t.starred {
+            subject = format!("★ {subject}");
+        }
+        for l in t.labels.iter().rev() {
+            subject = format!("`{}` {subject}", clean_line(&l.name).replace(['`', '|'], ""));
         }
         out.push_str(&format!(
             "\n| `{}` | {} | {subject} | {} | {} |",

@@ -58,8 +58,13 @@ pub enum Command {
     /// List threads in any folder
     #[command(subcommand)]
     Threads(ThreadsCommand),
-    /// Search every folder except blocked, by words and refinements (--from, --date, --attachment, …)
+    /// Search every folder except blocked, by words and refinements (--from, --date, --attachment, --label, …)
     Search(SearchArgs),
+    /// List starred threads
+    Starred(StarredArgs),
+    /// Your labels: list, create, rename, recolour and delete them; put them on threads and take them off
+    #[command(subcommand)]
+    Label(LabelCommand),
 
     /// Read or change one or more threads
     #[command(subcommand)]
@@ -74,6 +79,8 @@ pub enum Command {
     Compose(ComposeArgs),
     /// Reply to the latest incoming message in a thread
     Reply(ReplyArgs),
+    /// Forward a message, or a whole thread, with its attachments
+    Forward(ForwardArgs),
     /// Write a message without sending it: a draft you read, change and send, here or in the app
     #[command(subcommand)]
     Draft(DraftCommand),
@@ -226,8 +233,82 @@ pub struct SearchArgs {
     /// Only mail with an attached file of this kind
     #[arg(long, value_enum, value_name = "KIND")]
     pub attachment: Option<AttachmentKind>,
+    /// Only starred threads
+    #[arg(long)]
+    pub starred: bool,
+    /// Only threads with this label (its name or ID)
+    #[arg(long, value_name = "LABEL")]
+    pub label: Option<String>,
     #[arg(long, short = 'n', default_value_t = 25)]
     pub limit: u32,
+}
+
+#[derive(Args, Debug)]
+pub struct StarredArgs {
+    /// Maximum number of threads
+    #[arg(long, short = 'n', default_value_t = 25)]
+    pub limit: u32,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum LabelCommand {
+    /// List your labels, with how many threads each is on
+    List,
+    /// Make a label
+    Create {
+        /// Its name
+        name: String,
+        /// Its colour, #rrggbb (default: the next of a few)
+        #[arg(long)]
+        color: Option<String>,
+    },
+    /// Rename a label
+    Rename {
+        /// The label (its name or ID)
+        label: String,
+        /// Its new name
+        name: String,
+    },
+    /// Change a label's colour
+    Color {
+        /// The label (its name or ID)
+        label: String,
+        /// #rrggbb
+        color: String,
+    },
+    /// Delete labels; their threads stay where they are
+    Delete {
+        /// The labels (names or IDs)
+        #[arg(required = true, num_args = 1..)]
+        labels: Vec<String>,
+        /// Confirm without prompting (required when not on a terminal)
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+    /// Put a label on threads
+    Apply {
+        /// The label (its name or ID)
+        label: String,
+        /// Thread IDs (t_…)
+        #[arg(required = true, num_args = 1..)]
+        threads: Vec<String>,
+    },
+    /// Take a label off threads (the label stays)
+    Remove {
+        /// The label (its name or ID)
+        label: String,
+        /// Thread IDs (t_…)
+        #[arg(required = true, num_args = 1..)]
+        threads: Vec<String>,
+    },
+    /// List the threads with a label
+    Threads {
+        /// The label (its name or ID)
+        label: String,
+        /// Maximum number of threads
+        #[arg(long, short = 'n', default_value_t = 25)]
+        limit: u32,
+    },
 }
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
@@ -309,6 +390,16 @@ pub enum ThreadCommand {
     },
     /// Mark threads as read
     Markread {
+        #[arg(required = true, num_args = 1..)]
+        ids: Vec<String>,
+    },
+    /// Star threads
+    Star {
+        #[arg(required = true, num_args = 1..)]
+        ids: Vec<String>,
+    },
+    /// Take the star off threads
+    Unstar {
         #[arg(required = true, num_args = 1..)]
         ids: Vec<String>,
     },
@@ -426,6 +517,40 @@ pub struct ReplyArgs {
     /// Show the request that would be sent, without sending
     #[arg(long)]
     pub dry_run: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct ForwardArgs {
+    /// A thread (t_…: its latest message, or all of them with --all) or one message (m_…, from `thread read`)
+    pub id: String,
+    /// Forward every message of the thread, oldest first
+    #[arg(long, short = 'a')]
+    pub all: bool,
+    /// Recipient(s); repeat or comma-separate. Needed unless --draft
+    #[arg(long, num_args = 1..)]
+    pub to: Vec<String>,
+    #[arg(long, num_args = 1..)]
+    pub cc: Vec<String>,
+    #[arg(long, num_args = 1..)]
+    pub bcc: Vec<String>,
+    /// One of your mailboxes; defaults to your first mailbox
+    #[arg(long)]
+    pub from: Option<String>,
+    /// A note above the forwarded message (- reads it from stdin)
+    #[arg(long, short = 'm')]
+    pub message: Option<String>,
+    /// Read the note from a file (- for stdin)
+    #[arg(long, conflicts_with = "message")]
+    pub message_file: Option<PathBuf>,
+    /// The subject (default: "Fwd: " and the original's)
+    #[arg(long, short = 's')]
+    pub subject: Option<String>,
+    /// Attach another file; repeat for more
+    #[arg(long, value_name = "FILE")]
+    pub attach: Vec<PathBuf>,
+    /// Keep it as a draft instead of sending it
+    #[arg(long)]
+    pub draft: bool,
 }
 
 #[derive(Subcommand, Debug)]

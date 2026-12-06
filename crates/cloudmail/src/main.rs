@@ -5,6 +5,7 @@ mod cli;
 mod docs;
 mod drafts;
 mod init;
+mod labels;
 mod mail;
 mod output;
 mod render;
@@ -149,6 +150,9 @@ fn dispatch(ctx: &Ctx, command: Option<Command>) -> CliResult {
         Command::Blocked(a) => mail::list(ctx, Folder::Blocked, &a),
         Command::Threads(ThreadsCommand::List { folder, list }) => mail::list(ctx, folder, &list),
         Command::Search(a) => mail::search(ctx, &a),
+        Command::Starred(a) => labels::starred(ctx, &a),
+        Command::Label(l) => labels::label(ctx, l),
+        Command::Forward(a) => labels::forward(ctx, &a),
         Command::Thread(t) => mail::thread(ctx, t),
         Command::Screener(a) => mail::screener(ctx, a.command),
         Command::Senders(a) => mail::senders(ctx, &a),

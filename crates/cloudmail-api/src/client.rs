@@ -350,6 +350,103 @@ impl Client {
         Ok(sent)
     }
 
+    /// A new draft forwarding a message or a whole thread: the worker quotes it under `req.draft.text` and attaches
+    /// its files. Nothing is sent.
+    pub fn forward_draft(&self, req: &ForwardRequest) -> Result<Draft> {
+        check_limit(&req.draft.attachments)?;
+        #[derive(serde::Deserialize)]
+        struct Made {
+            draft: Draft,
+            #[serde(default)]
+            forwarded: Option<serde_json::Value>,
+        }
+        let made = drafts_answer(self.post::<Made>("/api/drafts", req))?;
+        if made.forwarded.is_none() {
+            // A worker from before forwarding saved a plain draft: take it back rather than leave it lying there.
+            let _ = self.delete_draft(&made.draft.id);
+            return Err(outdated("forward mail"));
+        }
+        Ok(made.draft)
+    }
+
+    /// Stars or unstars a thread.
+    pub fn star_thread(&self, id: &str, starred: bool) -> Result<()> {
+        self.post::<serde_json::Value>(
+            &format!("/api/threads/{}/star", Self::enc(id)),
+            &serde_json::json!({ "starred": starred }),
+        )
+        .map(drop)
+        .map_err(|e| self.labels_answer(e))
+    }
+
+    /// The user's labels, with how many threads (and unread ones) each is on.
+    pub fn labels(&self) -> Result<Vec<Label>> {
+        #[derive(serde::Deserialize)]
+        struct Labels {
+            labels: Vec<Label>,
+        }
+        self.get::<Labels>("/api/labels")
+            .map(|l| l.labels)
+            .map_err(|e| plain_not_found(e, "keep labels"))
+    }
+
+    /// A new label; the worker picks a colour when none is given.
+    pub fn create_label(&self, name: &str, color: Option<&str>) -> Result<Label> {
+        let mut body = serde_json::json!({ "name": name });
+        if let Some(color) = color {
+            body["color"] = color.into();
+        }
+        self.post::<LabelEnvelope>("/api/labels", &body)
+            .map(|l| l.label)
+            .map_err(|e| plain_not_found(e, "keep labels"))
+    }
+
+    /// Renames or recolours a label (by name or ID).
+    pub fn update_label(&self, label: &str, name: Option<&str>, color: Option<&str>) -> Result<Label> {
+        let mut body = serde_json::json!({});
+        if let Some(name) = name {
+            body["name"] = name.into();
+        }
+        if let Some(color) = color {
+            body["color"] = color.into();
+        }
+        self.patch::<LabelEnvelope>(&format!("/api/labels/{}", Self::enc(label)), &body)
+            .map(|l| l.label)
+            .map_err(|e| self.labels_answer(e))
+    }
+
+    /// Deletes a label (by name or ID); its threads stay where they are.
+    pub fn delete_label(&self, label: &str) -> Result<()> {
+        self.delete(&format!("/api/labels/{}", Self::enc(label)))
+            .map_err(|e| self.labels_answer(e))
+    }
+
+    /// Puts labels on a thread and takes others off (names or IDs); the labels it then has.
+    pub fn label_thread(&self, id: &str, add: &[String], remove: &[String]) -> Result<Vec<Label>> {
+        #[derive(serde::Deserialize)]
+        struct Labels {
+            labels: Vec<Label>,
+        }
+        self.post::<Labels>(
+            &format!("/api/threads/{}/labels", Self::enc(id)),
+            &serde_json::json!({ "add": add, "remove": remove }),
+        )
+        .map(|l| l.labels)
+        .map_err(|e| self.labels_answer(e))
+    }
+
+    /// A plain "not found" from a path that a worker with labels answers otherwise: an old worker, if its
+    /// `/api/labels` is not there either.
+    fn labels_answer(&self, e: Error) -> Error {
+        if e.kind != ErrorKind::NotFound || e.message != "not found" {
+            return e;
+        }
+        match self.get_raw("/api/labels") {
+            Err(old) if old.kind == ErrorKind::NotFound => outdated("keep stars and labels"),
+            _ => e,
+        }
+    }
+
     pub fn delete_draft(&self, id: &str) -> Result<()> {
         drafts_answer(self.delete(&format!("/api/drafts/{}", Self::enc(id))))
     }
@@ -519,6 +616,29 @@ pub fn check_limit(files: &[OutgoingAttachment]) -> Result<()> {
 #[derive(serde::Deserialize)]
 struct DraftEnvelope {
     draft: Draft,
+}
+
+#[derive(serde::Deserialize)]
+struct LabelEnvelope {
+    label: Label,
+}
+
+fn outdated(what: &str) -> Error {
+    Error::new(
+        ErrorKind::WorkerOutdated,
+        format!(
+            "your worker is older than this cloudmail and cannot {what}: update it with `cloudmail setup` (invited? its admin runs that)"
+        ),
+    )
+}
+
+/// A plain 404 "not found" where the worker would name what is missing: one from before that path.
+fn plain_not_found(e: Error, what: &str) -> Error {
+    if e.kind == ErrorKind::NotFound && e.message == "not found" {
+        outdated(what)
+    } else {
+        e
+    }
 }
 
 /// A worker from before drafts answers any `/api/drafts` path with a plain "not found". One that has them never

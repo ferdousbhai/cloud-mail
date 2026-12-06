@@ -44,7 +44,7 @@ fn with_files(n: usize) -> String {
     }
 }
 
-fn draft_crumbs(id: &str) -> Vec<output::Breadcrumb> {
+pub(crate) fn draft_crumbs(id: &str) -> Vec<output::Breadcrumb> {
     let id = output::shell_arg(id);
     vec![
         crumb("show", &format!("cloudmail draft show {id}"), "Read the draft back"),
@@ -203,7 +203,7 @@ fn show(ctx: &Ctx, id: &str) -> CliResult {
         .crumbs(draft_crumbs(&d.id)))
 }
 
-fn show_human(d: &Draft) -> String {
+pub(crate) fn show_human(d: &Draft) -> String {
     let subject = if d.subject.trim().is_empty() {
         "(no subject)"
     } else {
@@ -244,7 +244,7 @@ fn show_human(d: &Draft) -> String {
     out
 }
 
-fn show_markdown(d: &Draft) -> String {
+pub(crate) fn show_markdown(d: &Draft) -> String {
     let mut out = format!("# {}\n\n- Draft: `{}`", md(&d.subject), d.id);
     for (name, value) in [
         ("From", d.from.clone()),

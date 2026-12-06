@@ -57,6 +57,10 @@ pub struct SearchQuery {
     /// `inbox`, `archive` or `sent`; everywhere but blocked when None.
     pub folder: Option<String>,
     pub attachment: Option<AttachmentKind>,
+    /// Only starred threads.
+    pub starred: bool,
+    /// Only threads with this label (its name or ID).
+    pub label: Option<String>,
     pub limit: u32,
 }
 
@@ -88,6 +92,8 @@ impl SearchQuery {
             self.before.map(|t| ("date_before", t.to_string())),
             text("in", &self.folder),
             self.attachment.map(|k| ("attachment", k.as_str().to_string())),
+            self.starred.then(|| ("starred", "1".to_string())),
+            text("label", &self.label),
         ]
         .into_iter()
         .flatten()
@@ -130,6 +136,28 @@ pub fn now_ms() -> i64 {
     Local::now().timestamp_millis()
 }
 
+/// This computer's time zone by its IANA name (`Europe/Copenhagen`), for dates the worker writes: `TZ`, else where
+/// `/etc/localtime` points. None when neither says.
+pub fn local_time_zone() -> Option<String> {
+    let from_tz = std::env::var("TZ")
+        .ok()
+        .map(|tz| tz.trim_start_matches(':').to_string());
+    let from_link = || {
+        std::fs::read_link("/etc/localtime")
+            .ok()
+            .and_then(|p| zone_of_path(&p.to_string_lossy()))
+    };
+    from_tz
+        .filter(|tz| tz.contains('/') && !tz.starts_with('/'))
+        .or_else(from_link)
+}
+
+fn zone_of_path(path: &str) -> Option<String> {
+    let (_, zone) = path.split_once("zoneinfo/")?;
+    let zone = zone.trim_start_matches("posix/").trim_start_matches("right/");
+    (!zone.is_empty()).then(|| zone.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,6 +165,19 @@ mod tests {
 
     fn year_of(ms: i64) -> Option<i32> {
         Local.timestamp_millis_opt(ms).single().map(|t| t.year())
+    }
+
+    #[test]
+    fn a_zone_is_read_from_its_file() {
+        assert_eq!(
+            zone_of_path("/usr/share/zoneinfo/Europe/Copenhagen").as_deref(),
+            Some("Europe/Copenhagen")
+        );
+        assert_eq!(
+            zone_of_path("../usr/share/zoneinfo/posix/America/New_York").as_deref(),
+            Some("America/New_York")
+        );
+        assert_eq!(zone_of_path("/etc/localtime"), None);
     }
 
     #[test]
@@ -160,6 +201,8 @@ mod tests {
             since: Some(5),
             folder: Some("sent".into()),
             attachment: Some(AttachmentKind::CalendarInvites),
+            starred: true,
+            label: Some("Work".into()),
             ..SearchQuery::words("invoice", 25)
         };
         assert_eq!(
@@ -168,7 +211,9 @@ mod tests {
                 ("from", "jane".to_string()),
                 ("date_since", "5".to_string()),
                 ("in", "sent".to_string()),
-                ("attachment", "calendar_invites".to_string())
+                ("attachment", "calendar_invites".to_string()),
+                ("starred", "1".to_string()),
+                ("label", "Work".to_string())
             ]
         );
         assert!(!SearchQuery::words("invoice", 25).is_refined());

@@ -73,6 +73,53 @@ pub const EXAMPLES: &[(&str, &[&str])] = &[
     ),
     ("thread unread", &["cloudmail thread unread t_ad7e6e0b172e481aaa3c"]),
     ("thread markread", &["cloudmail thread markread t_1 t_2"]),
+    ("thread star", &["cloudmail thread star t_ad7e6e0b172e481aaa3c"]),
+    ("thread unstar", &["cloudmail thread unstar t_1 t_2"]),
+    ("starred", &["cloudmail starred", "cloudmail starred --limit 50 --json"]),
+    (
+        "label",
+        &[
+            "cloudmail label create Travel --color \"#1d76db\"",
+            "cloudmail label apply Travel t_ad7e6e0b172e481aaa3c",
+        ],
+    ),
+    ("label list", &["cloudmail label list", "cloudmail label list --json"]),
+    (
+        "label create",
+        &[
+            "cloudmail label create Travel",
+            "cloudmail label create \"Tax 2026\" --color \"#0e8a16\"",
+        ],
+    ),
+    ("label rename", &["cloudmail label rename Travel Trips"]),
+    ("label color", &["cloudmail label color Trips \"#b60205\""]),
+    ("label delete", &["cloudmail label delete Trips --yes"]),
+    (
+        "label apply",
+        &[
+            "cloudmail label apply Travel t_1 t_2",
+            "cloudmail search boarding pass --ids-only | xargs cloudmail label apply Travel",
+        ],
+    ),
+    (
+        "label remove",
+        &["cloudmail label remove Travel t_ad7e6e0b172e481aaa3c"],
+    ),
+    (
+        "label threads",
+        &[
+            "cloudmail label threads Travel",
+            "cloudmail label threads Travel --json",
+        ],
+    ),
+    (
+        "forward",
+        &[
+            "cloudmail forward t_ad7e6e0b172e481aaa3c --to ann@example.com -m \"FYI, see below.\"",
+            "cloudmail forward t_ad7e6e0b172e481aaa3c --all --to ann@example.com",
+            "cloudmail forward m_5f0c2a9e41d84b7f9a2e --to ann@example.com --draft --json",
+        ],
+    ),
     (
         "thread delete",
         &["cloudmail thread delete t_ad7e6e0b172e481aaa3c --yes"],
@@ -343,8 +390,9 @@ pub const GROUPS: &[(&str, &[(&str, &str)])] = &[
             ("open", "Open the desktop app, or a thread or draft in it"),
             ("inbox", "List threads in the Inbox"),
             ("search", "Search mail by words and refinements"),
-            ("thread", "Read, archive, mark and delete threads"),
+            ("thread", "Read, archive, star, mark and delete threads"),
             ("reply", "Reply to a thread"),
+            ("forward", "Forward a message or a thread, with its files"),
             ("compose", "Write and send a new message"),
             ("draft", "Write a message without sending it"),
             ("screener", "Decide who gets to email you"),
@@ -357,6 +405,7 @@ pub const GROUPS: &[(&str, &[(&str, &str)])] = &[
             ("sent", "List threads you have sent mail in"),
             ("blocked", "List threads from blocked senders"),
             ("threads", "List threads in any folder"),
+            ("starred", "List starred threads"),
             ("attachment", "List and save files from a thread"),
             ("raw", "Download a message's original .eml"),
             ("watch", "Stream new and updated threads as they arrive"),
@@ -365,6 +414,7 @@ pub const GROUPS: &[(&str, &[(&str, &str)])] = &[
     (
         "ORGANIZE",
         &[
+            ("label", "Your labels: make them and put them on threads"),
             ("senders", "List everyone screened in or out"),
             ("mailbox", "Manage the addresses you receive and send at"),
             ("settings", "View and change worker settings (forwarding)"),
@@ -765,6 +815,23 @@ Read and reply:
     cloudmail reply <thread-id> -m "Thanks, that works."
     cloudmail thread archive <thread-id>
 
+Star, label and forward (Gmail's ways, beside the Screener, Inbox and Archive, which they leave as they are):
+
+    cloudmail thread star <thread-id>              # cloudmail starred --json lists them; thread unstar takes it off
+    cloudmail label create Travel --color '#1d76db'
+    cloudmail label apply Travel <thread-id>        # several labels a thread; label remove takes one off
+    cloudmail label threads Travel --json           # or: cloudmail search --label Travel --starred
+    cloudmail label list --json                     # data: [{id, name, color, threads, unread}]
+    cloudmail forward <thread-id> --to ann@example.com -m "FYI"   # the latest message; --all: the whole thread
+    cloudmail forward <message-id> --to ann@example.com --draft --json   # keep it as a draft instead
+
+A thread's `starred` and `labels` ([{id, name, color}]) come with it everywhere threads are listed. A label is
+named by its name (any case) or its ID. A forward quotes the message under the note (`-m`) the way Gmail does
+(From, Date, Subject, To, Cc) with its attachments, from the mailbox the thread came to (else your first, or
+`--from`), as a new conversation;
+it goes through a draft, so a send that fails leaves the draft to send with `draft send`. A worker older than
+this cloudmail has none of these: `worker_outdated`, until `cloudmail setup` updates it.
+
 Longer bodies: `--message-file reply.txt`, or pipe them on stdin (`-m -`, or no -m when stdin is piped).
 Replies go out from the mailbox the thread was addressed to, quote the latest incoming message, and
 thread correctly (In-Reply-To/References). `--all` adds the other recipients, never your own addresses.
@@ -808,8 +875,8 @@ from before that is asked every `--interval` seconds (30 by default) instead, wh
 
 Search takes words, refinements, or both: `--from`, `--to`, `--subject`, `--exact "a phrase"`, `--any "one of
 these"`, `--none "none of these"`, `--date last_7_days|last_30_days|last_90_days|<year>` (or `--since`/`--before`
-in Unix ms), `--in inbox|archive|sent` and `--attachment any|images|pdfs|calendar_invites|documents|
-spreadsheets|presentations|media|zip_files`. A worker older than this cloudmail cannot do a refinement:
+in Unix ms), `--in inbox|archive|sent`, `--attachment any|images|pdfs|calendar_invites|documents|
+spreadsheets|presentations|media|zip_files`, `--starred` and `--label <name>`. A worker older than this cloudmail cannot do a refinement:
 `worker_outdated`, until `cloudmail setup` updates it.
 
     cloudmail search --from jane@example.com --date last_30_days --json
@@ -818,7 +885,7 @@ spreadsheets|presentations|media|zip_files`. A worker older than this cloudmail 
 ## Environment
 
 {ENVIRONMENT}
-Destructive commands (`thread delete`, `draft delete`, `mailbox remove`) need `--yes` when not on a terminal.
+Destructive commands (`thread delete`, `draft delete`, `label delete`, `mailbox remove`) need `--yes` when not on a terminal.
 `cloudmail commands --json` lists every command, flag and example; `cloudmail skill install` installs
 a short agent skill for Claude Code, Codex and others.
 "#;
