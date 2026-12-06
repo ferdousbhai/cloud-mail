@@ -208,3 +208,43 @@ Receiving also needs a Cloudflare Email Routing rule per address pointing at the
 cannot create those (they are managed with `cloudmail setup` / `cloudmail mailbox add --route`, which use Cloudflare's `cf` CLI).
 The forward target must be a verified Email Routing destination address (in the admin's Cloudflare
 account, also for another user's forwarding).
+
+## Web client
+
+`cloudmail web enable` serves the web client (`worker/web/`, `worker/src/web.ts`) on the host in the worker's
+`WEB_HOST` setting, behind a Cloudflare Access application (`ACCESS_TEAM_DOMAIN`, `ACCESS_AUD`). On that host:
+
+- Every request needs a `Cf-Access-Jwt-Assertion` the worker verifies itself: RS256 by a key from
+  `<team>/cdn-cgi/access/certs` (by `kid`), `iss` the team domain, `aud` containing the application's tag, not
+  expired (a minute's leeway), an application token with an `email`. Otherwise 403 (503 when the settings are empty).
+- The email is a user's: a sign-in given to them (`/api/web/logins`), else the owner of that mailbox; a revoked
+  user's is nobody's. Never admin. Then `/api/*` answers as for that user's token, except `/api/connect`,
+  `/api/machines`, `/api/users` and `/api/web/logins` (403: the CLI's).
+- Requests other than GET need `x-cloudmail: web` and, when the browser sends it, `Sec-Fetch-Site: same-origin`.
+- `GET /api/watch` takes the upgrade only with `Origin` this host, and hands it to the user's Watchers object tagged
+  `machine:web`; it answers `ping` as for the CLI.
+- Any other path is the page (with a fresh CSP nonce) or one of its files.
+
+These endpoints are open to tokens as well (scoped to the caller like the rest):
+
+| Method | Path | Body / query | Returns |
+|---|---|---|---|
+| GET | `/api/views` | | `{ "imbox_unread", "feed_unread", "paper_trail_unread", "reply_later", "set_aside", "snoozed", "screener", "drafts" }` |
+| GET | `/api/views/:view` | `imbox\|feed\|paper_trail\|reply_later\|set_aside\|snoozed`; `?before=<sort_at>&limit=50` | `{ "threads": [ThreadSummary + "category", "reply_later", "set_aside", "snoozed_until"] }`. Inbox threads by their sender's category (none is the Imbox); a snoozed thread is in `snoozed` until its time, then back where it was |
+| GET | `/api/threads/:id/state` | | `{ "category", "reply_later", "set_aside", "snoozed_until" }` |
+| POST | `/api/threads/:id/later` | `{ "on": bool }` | `{ "ok": true }` – Reply Later |
+| POST | `/api/threads/:id/aside` | `{ "on": bool }` | `{ "ok": true }` – Set Aside |
+| POST | `/api/threads/:id/snooze` | `{ "until": <ms> \| null }` | `{ "ok": true }`; marks it read, and new mail in it brings it back |
+| POST | `/api/senders/:email/category` | `{ "category": "imbox"\|"feed"\|"paper_trail" }` | `{ "ok": true }` – where an approved sender's mail goes |
+| GET | `/api/messages/:id/body` | `?images=1` | the message's HTML, cleaned (no scripts, handlers, forms, frames, `javascript:`), as `text/html` with `Content-Security-Policy: sandbox; default-src 'none'; img-src data:` (`https: http:` too with `images=1`) |
+| GET | `/api/attachments/:id/preview` | | the file inline, for png, jpeg, gif, webp, avif, bmp, pdf, plain text and CSV, under a sandbox CSP; other types 415 |
+| POST | `/api/drafts/:id/schedule` | `{ "delay": 0–30 }` (seconds) | `{ "ok": true, "send_at" }` – sends the draft after the delay (undo send) |
+| GET | `/api/drafts/:id/schedule` | | `{ "state": "scheduled"\|"sending"\|"sent"\|"failed"\|"draft", "send_at", "error" }` (a sent draft is gone, so `sent`) |
+| DELETE | `/api/drafts/:id/schedule` | | `{ "ok": true }` – undo: the draft stays; 409 once it is being sent |
+| GET | `/api/web/logins` | | admin: `{ "logins": [{ "email", "user", "source": "mailbox"\|"login" }] }` – who may sign in, what `web enable` puts in the Access policy |
+| PUT | `/api/web/logins/:email` | `{ "user": "<name>" }` | admin: `{ "ok": true }` |
+| DELETE | `/api/web/logins/:email` | | admin: `{ "ok": true }`; 404 if not given |
+
+A scheduled send is due at `send_at`; the request that scheduled it sends it after the delay (`waitUntil`), and any
+later web request sends what is overdue, so one lost to an evicted isolate still goes. Each is claimed once.
+

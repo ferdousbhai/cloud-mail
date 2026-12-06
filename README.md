@@ -301,6 +301,45 @@ settings and keyring entries are where they were. `cloudmail-gtk` is still insta
 a key binding that names it keeps working; a Hyprland window rule of your own that names `com.ferdousbhai.Cloudmail`
 needs `cloudmail` instead.
 
+## Web client
+
+Your mail in a browser, on a computer or a phone, served by your own worker at a host of yours and closed to everyone
+Cloudflare Access doesn't let through:
+
+```sh
+cloudmail web enable mail.yourdomain.com --dry-run   # what it would do
+cloudmail web enable mail.yourdomain.com             # creates the Access application and policy, deploys the worker
+cloudmail web allow sam@gmail.com --user sam         # optional: another address that signs in as sam
+cloudmail web status                                 # the host, and who may sign in
+```
+
+Access lets in each user's own mailbox addresses (Cloudflare emails a one-time code there; any login method set up
+in your Zero Trust team works too) and the addresses given with `web allow`; `cloudmail user invite` and
+`user revoke` rewrite its policy, and `cloudmail web sync` does it by hand. The worker checks Access's signed token
+itself on every request (signature against your team's keys, the application's AUD tag, expiry) and opens only the
+signed-in person's mail. It needs a Zero Trust team on the account (free; choose its name once under *Zero Trust*
+in the dashboard). Run without a browser login, the token also needs **Account**: Access: Apps and Policies (Edit),
+Access: Organizations, Identity Providers, and Groups (Read); **Zone**: Workers Routes (Edit) for the host's zone.
+
+What it has, from HEY and Gmail:
+
+- **The Screener** decides who reaches you, and where: *Yes* into the **Imbox**, **The Feed** (newsletters, read
+  like a paper) or the **Paper Trail** (receipts), or *No*. A sender's place can be changed from any thread.
+- The Imbox shows *New for you* above *Previously seen*. **Reply Later** and **Set Aside** piles sit under it;
+  **snooze** brings a thread back at a time you pick, or sooner when someone writes.
+- Threads that fold read messages away, search with Gmail's words (`from:`, `to:`, `subject:`, `has:attachment`,
+  `before:`, `after:`, `older_than:7d`, `is:unread`, `in:sent`, `"a phrase"`, `-word`), and the desktop app's keys
+  (`j`/`k`, `e` done, `r` reply, `a` reply all, `c` compose, `/` search, `?` for all of them).
+- **Undo send**: a message waits ten seconds on the worker before it goes, and *Undo* brings it back to the
+  composer. Drafts save as you type; replies come from the address the mail was sent to; attachments by picker or
+  drag and drop, and opened in place (images, PDF, text) or downloaded.
+- Remote images stay blocked until you ask (`L`); mail HTML is cleaned on the worker and shown in a sandboxed frame
+  that runs no scripts. The page loads nothing from anywhere else, has a strict Content Security Policy and no
+  analytics.
+- New mail appears the moment it's stored (the same push as `cloudmail watch`), and on focus otherwise.
+- Installable from the browser (on a phone: *Add to Home Screen*). Its service worker keeps only the page itself
+  offline, never mail.
+
 ## Bar widget
 
 Cloudmail in [Omarchy](https://omarchy.org)'s bar: a letter with the number of unread threads in your
@@ -408,8 +447,9 @@ What it doesn't do (yet), so you know before you move a domain:
 - **Linux only.** The desktop app (GTK4 + WebKitGTK) is packaged for Arch/Omarchy on x86_64 and
   aarch64; the CLI runs on other Linux systems too. Both keep their token in a Secret Service
   keyring, which macOS and Windows don't have.
-- **There's no web or mobile client.** To read mail on your phone for now, `--forward-to` a copy
-  to an inbox you already use there.
+- **No mobile app.** On a phone, use the [web client](#web-client) (it installs to the home screen) or
+  `--forward-to` a copy to an inbox you already use there. The web client needs a host on one of your domains and a
+  Zero Trust team; it has no labels or forwarding.
 - **Sending needs Cloudflare's Workers Paid plan** (about $5/month, 3,000 emails/month included,
   then $0.35 per 1,000). Receiving works on the free plan, and so does `cloudmail watch`'s push (its Durable
   Object keeps its data in SQLite, the kind the free plan has: 100,000 requests a day, which a few people's mail
@@ -447,7 +487,12 @@ What it doesn't do (yet), so you know before you move a domain:
   is the worker's `API_TOKEN` secret. Every other machine's token (the admin's later ones and invited
   people's) and one-time invite codes are stored on the worker only as SHA-256 hashes, and every API call answers for its token's user only.
 - Message HTML is untrusted. The desktop app renders it with JavaScript disabled, remote loads
-  blocked and links opened in your browser.
+  blocked and links opened in your browser. The web client has the worker strip scripts, handlers, forms and
+  frames from it and shows it in a sandboxed frame under its own Content Security Policy, with remote images off
+  until asked.
+- The web client trusts nobody Cloudflare Access hasn't signed in: the worker verifies the Access token on every
+  request, and a sign-in address that is nobody's mailbox or given login sees nothing. Its writes need a same-origin
+  request with a header a form can't send.
 - Screening trusts the `From` address only when its domain authenticated the message: DMARC, or,
   for domains without a DMARC policy, DKIM or SPF aligned with the From domain (the same test DMARC
   applies). Mail from a domain with no working SPF or DKIM therefore waits in the Screener each time.

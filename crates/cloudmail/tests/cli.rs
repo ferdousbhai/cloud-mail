@@ -2035,3 +2035,95 @@ fn a_current_worker_s_not_found_is_not_an_older_worker() {
         );
     }
 }
+
+#[test]
+fn web_enable_puts_access_in_front_and_keeps_its_policy_in_step() {
+    use std::os::unix::fs::PermissionsExt;
+    let m = mock(|r| match (r.method.as_str(), r.path.as_str()) {
+        ("GET", "/api/web/logins") => ok(json!({ "logins": [
+            { "email": "me@example.org", "user": "owner", "source": "mailbox" },
+            { "email": "sara@gmail.com", "user": "sara", "source": "login" },
+        ] })),
+        ("PUT", "/api/web/logins/sara%40gmail.com") => ok(json!({ "ok": true })),
+        _ => default_handler(r),
+    });
+    // A worker directory as setup leaves it, and a stand-in cf that keeps what it is asked and answers as Cloudflare.
+    let dir = std::env::temp_dir().join(format!("cloudmail-web-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("node_modules")).unwrap();
+    std::fs::write(dir.join("node_modules/.package-lock.json"), "{}").unwrap();
+    std::fs::write(dir.join("cloudflare.config.ts"), "").unwrap();
+    std::fs::write(
+        dir.join("install.json"),
+        r#"{"name":"cloudmail","database":{"name":"cloudmail","id":"d1"},"bucket":"cloudmail"}"#,
+    )
+    .unwrap();
+    let cf = dir.join("cf");
+    std::fs::write(
+        &cf,
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> "$(dirname "$0")/cf.log"
+case "$*" in
+  "zero-trust organization get") echo '{"auth_domain":"team.cloudflareaccess.com"}' ;;
+  "zero-trust access policies create"*) echo '{"id":"pol-1"}' ;;
+  "zero-trust access applications create"*) echo '{"id":"app-1","aud":"aud-1"}' ;;
+  *) echo '{}' ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&cf, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (cf, wd) = (cf.to_str().unwrap(), dir.to_str().unwrap());
+
+    let v = json_out(&cloudmail(
+        &m,
+        &["web", "enable", "Mail.Example.org", "--cf", cf, "--worker-dir", wd],
+        None,
+    ));
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["data"]["url"], "https://mail.example.org/");
+    let install: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("install.json")).unwrap()).unwrap();
+    assert_eq!(
+        install["web"],
+        json!({ "host": "mail.example.org", "teamDomain": "https://team.cloudflareaccess.com", "aud": "aud-1", "appId": "app-1", "policyId": "pol-1" })
+    );
+    assert_eq!(install["database"]["id"], "d1", "the rest of the install stays");
+    let log = std::fs::read_to_string(dir.join("cf.log")).unwrap();
+    assert!(log.contains(r#"policies create --body {"name":"Cloudmail web sign-in","decision":"allow","include":[{"email":{"email":"me@example.org"}},{"email":{"email":"sara@gmail.com"}}]"#), "{log}");
+    assert!(
+        log.contains(r#""domain":"mail.example.org""#) && log.contains(r#""policies":[{"id":"pol-1","precedence":1}]"#),
+        "{log}"
+    );
+    assert!(log.lines().last() == Some("deploy"), "{log}");
+
+    // Giving an address updates the same policy, not a new one.
+    std::fs::remove_file(dir.join("cf.log")).unwrap();
+    let v = json_out(&cloudmail(
+        &m,
+        &[
+            "web",
+            "allow",
+            "Sara@Gmail.com",
+            "--user",
+            "sara",
+            "--cf",
+            cf,
+            "--worker-dir",
+            wd,
+        ],
+        None,
+    ));
+    assert_eq!(v["ok"], true, "{v}");
+    assert!(
+        requests(&m)
+            .iter()
+            .any(|r| r.method == "PUT" && r.body == json!({ "user": "sara" }))
+    );
+    let log = std::fs::read_to_string(dir.join("cf.log")).unwrap();
+    assert!(
+        log.starts_with("zero-trust access policies update pol-1 --body"),
+        "{log}"
+    );
+    assert_eq!(log.lines().count(), 1, "{log}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

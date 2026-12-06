@@ -100,6 +100,9 @@ pub enum Command {
     /// Use your mail on another machine of yours: each gets its own token, so none is signed out or copied
     #[command(subcommand)]
     Machine(MachineCommand),
+    /// The web client: your mail in a browser at a host of yours, behind Cloudflare Access (admin)
+    #[command(subcommand)]
+    Web(WebCommand),
     /// View or change worker settings (forwarding)
     #[command(subcommand)]
     Settings(SettingsCommand),
@@ -673,6 +676,56 @@ pub enum UserCommand {
         purge: bool,
         #[arg(long, short = 'y')]
         yes: bool,
+    },
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct CfArgs {
+    /// Show what would happen without changing anything
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Worker directory holding install.json
+    #[arg(long, hide = true)]
+    pub worker_dir: Option<PathBuf>,
+    /// Command used to run the Cloudflare CLI (cf)
+    #[arg(long = "cf", default_value = "npx cf", hide = true)]
+    pub cf: String,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum WebCommand {
+    /// Serve the web client at HOST (e.g. mail.example.com) behind a Cloudflare Access application that lets in
+    /// each user's mailboxes and the sign-in addresses given with `web allow`; deploys the worker
+    Enable {
+        /// The host, on a domain in your Cloudflare account
+        host: String,
+        #[command(flatten)]
+        cf: CfArgs,
+    },
+    /// Show the web client's host, its Access application, and who may sign in
+    Status {
+        #[command(flatten)]
+        cf: CfArgs,
+    },
+    /// Let EMAIL sign in to the web client as USER (an address that isn't one of their mailboxes)
+    Allow {
+        email: String,
+        /// The user it opens the mail of
+        #[arg(long)]
+        user: String,
+        #[command(flatten)]
+        cf: CfArgs,
+    },
+    /// Take away a sign-in address given with `web allow`
+    Remove {
+        email: String,
+        #[command(flatten)]
+        cf: CfArgs,
+    },
+    /// Make the Access policy let in exactly who may sign in now (`user invite` and `revoke` do it themselves)
+    Sync {
+        #[command(flatten)]
+        cf: CfArgs,
     },
 }
 

@@ -288,8 +288,9 @@ pub fn user(ctx: &Ctx, cmd: UserCommand) -> CliResult {
                     "Point the address's Email Routing rule at the worker",
                 ));
             }
+            let web = crate::web::sync_after_users(ctx);
             Ok(Response::new(
-                json!({ "user": name, "invite": invite }),
+                json!({ "user": name, "invite": invite, "web": web }),
                 format!("Invite for {name}: {}", invite.url),
             )
             .human(human)
@@ -312,7 +313,11 @@ pub fn user(ctx: &Ctx, cmd: UserCommand) -> CliResult {
             } else {
                 format!("Signed {name} out; their mail keeps arriving and is kept")
             };
-            Ok(Response::new(json!({ "user": name, "purged": purge }), summary))
+            let web = crate::web::sync_after_users(ctx);
+            Ok(Response::new(
+                json!({ "user": name, "purged": purge, "web": web }),
+                summary,
+            ))
         }
     }
 }

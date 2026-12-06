@@ -54,6 +54,26 @@ pub struct Install {
     pub account_id: Option<String>,
     pub database: Database,
     pub bucket: String,
+    /// The web client (`cloudmail web enable`): its host and the Cloudflare Access application in front of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web: Option<WebInstall>,
+}
+
+/// What `cloudmail web enable` made on Cloudflare: cloudflare.config.ts serves the web client at `host` and takes
+/// tokens of the Access application `aud` signed by `team_domain`; `app_id` and `policy_id` are what `web` changes later.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebInstall {
+    pub host: String,
+    pub team_domain: String,
+    pub aud: String,
+    pub app_id: String,
+    pub policy_id: String,
+}
+
+/// The install recorded in a worker directory's install.json, if there is one.
+pub fn read_install(dir: &Path) -> Option<Install> {
+    serde_json::from_str(&std::fs::read_to_string(dir.join(INSTALL_FILE)).ok()?).ok()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -656,7 +676,7 @@ fn resolve_worker_dir_in(flag: Option<&Path>, local: &Path, packaged: &[&Path], 
 
 /// Whether node_modules was installed after package.json last changed (a package upgrade
 /// refreshes package.json in the copied worker, so its dependencies must follow).
-fn deps_current(dir: &Path) -> bool {
+pub fn deps_current(dir: &Path) -> bool {
     let modified = |p: PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
     match (
         modified(dir.join("node_modules/.package-lock.json")),
@@ -1206,6 +1226,8 @@ fn run_with_config(args: &SetupArgs, interactive: bool, existing_cfg: Option<con
             id: database_id.clone(),
         },
         bucket: bucket_name.clone(),
+        // The web client stays as `cloudmail web` left it.
+        web: read_install(&dir).and_then(|i| i.web),
     };
     let rendered = render_install(&install);
     let write_install = |_: &Cf| Ok(std::fs::write(&install_path, &rendered)?);
@@ -1606,6 +1628,7 @@ mod tests {
                 id: "abc-123".into(),
             },
             bucket: "cloudmail-bucket".into(),
+            web: None,
         };
         let text = render_install(&install);
         assert_eq!(
@@ -1649,6 +1672,7 @@ mod tests {
                 id: "u".into(),
             },
             bucket: "cm-r2".into(),
+            web: None,
         };
         std::fs::write(dir.join(INSTALL_FILE), render_install(&install)).unwrap();
         let r = recorded(&dir);

@@ -477,6 +477,38 @@ impl Client {
         let query = if purge { "?purge=1" } else { "" };
         self.delete(&format!("/api/users/{}{query}", Self::enc(name)))
     }
+
+    /// Every email that signs in to the web client, and whose mail it opens (admin): each user's own mailboxes and
+    /// the sign-in addresses given to them. Cloudflare Access lets exactly these through.
+    pub fn web_logins(&self) -> Result<Vec<WebLogin>> {
+        #[derive(serde::Deserialize)]
+        struct Logins {
+            logins: Vec<WebLogin>,
+        }
+        self.get::<Logins>("/api/web/logins").map(|l| l.logins)
+    }
+
+    /// Lets `email` sign in to the web client as `user` (admin).
+    pub fn allow_web_login(&self, email: &str, user: &str) -> Result<()> {
+        self.put::<serde_json::Value>(
+            &format!("/api/web/logins/{}", Self::enc(email)),
+            &serde_json::json!({ "user": user }),
+        )
+        .map(drop)
+    }
+
+    /// Takes a sign-in address given with `allow_web_login` away (admin); a mailbox's own address stays.
+    pub fn remove_web_login(&self, email: &str) -> Result<()> {
+        self.delete(&format!("/api/web/logins/{}", Self::enc(email)))
+    }
+}
+
+/// An email that signs in to the web client: `source` is `mailbox` (the user's own address) or `login` (given).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct WebLogin {
+    pub email: String,
+    pub user: String,
+    pub source: String,
 }
 
 /// An error when the files are more than one message sent through the worker can carry.

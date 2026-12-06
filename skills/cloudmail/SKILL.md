@@ -61,6 +61,12 @@ at hand runs `cloudmail setup` on the new one (Cloudflare login): it adds a toke
 leaves the others working. Never use `setup --force` for this: it rotates the worker's secret and signs
 the first machine out.
 
+Mail in a browser or on a phone (admin): `cloudmail web enable mail.<their domain> --json` puts a Cloudflare
+Access application in front of the worker at that host and deploys it; each user's mailbox addresses may sign in,
+`cloudmail web allow <email> --user <name>` adds another (e.g. their Gmail for the Access code), and
+`cloudmail web status --json` lists who. Needs a Zero Trust team on the account (free, chosen once in the dashboard)
+and the token permissions in README "Web client". Run it with `--dry-run` first and show the plan.
+
 ## Set up (admin only, once)
 
 Setup drives the Cloudflare CLI as `npx cf`; for other Cloudflare work, find commands with
@@ -166,3 +172,5 @@ draft in the composer); it reads nothing back.
 - `watch` hears of new mail the moment the worker stores it. A worker not updated since then is checked every
   `--interval` seconds (30 by default) instead, which `watch` says once on stderr; `cloudmail setup` updates it.
 - `raw` gives a received message's original .eml; a sent message has none.
+- The web client's Imbox, The Feed, Paper Trail, Reply Later, Set Aside and snooze are kept by the worker but have
+  no CLI commands yet: the CLI shows those threads in `inbox` as before. It does not forward mail or keep labels.

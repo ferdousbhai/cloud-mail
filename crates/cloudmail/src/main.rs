@@ -10,6 +10,7 @@ mod output;
 mod render;
 mod setup;
 mod sources;
+mod web;
 
 use clap::{CommandFactory, FromArgMatches};
 use std::cell::OnceCell;
@@ -163,6 +164,7 @@ fn dispatch(ctx: &Ctx, command: Option<Command>) -> CliResult {
         Command::Connect(a) => admin::connect(&a),
         Command::Open(a) => app::open(&a),
         Command::Machine(m) => admin::machine(ctx, m),
+        Command::Web(w) => web::web(ctx, w),
         Command::Config(c) => admin::config_cmd(c),
         Command::Setup(a) => setup::run(&a, ctx.interactive()),
         Command::Init(a) => init::run(ctx, &a),

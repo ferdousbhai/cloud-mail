@@ -267,6 +267,21 @@ pub const EXAMPLES: &[(&str, &[&str])] = &[
         &["cloudmail machine list", "cloudmail machine list --json"],
     ),
     ("machine remove", &["cloudmail machine remove k_1a2b3c --yes"]),
+    (
+        "web",
+        &["cloudmail web enable mail.example.com", "cloudmail web status"],
+    ),
+    (
+        "web enable",
+        &[
+            "cloudmail web enable mail.example.com",
+            "cloudmail web enable mail.example.com --dry-run --json",
+        ],
+    ),
+    ("web status", &["cloudmail web status", "cloudmail web status --json"]),
+    ("web allow", &["cloudmail web allow sara@gmail.com --user sara"]),
+    ("web remove", &["cloudmail web remove sara@gmail.com"]),
+    ("web sync", &["cloudmail web sync"]),
     ("config", &["cloudmail config show"]),
     (
         "config show",
@@ -363,6 +378,7 @@ pub const GROUPS: &[(&str, &[(&str, &str)])] = &[
             ("connect", "Connect to a worker with an invite link"),
             ("machine", "Use your mail on another machine of yours"),
             ("user", "Invite, list and revoke users (admin)"),
+            ("web", "Your mail in a browser, behind Cloudflare Access (admin)"),
             ("setup", "Deploy or update your own worker on Cloudflare"),
             ("config", "View and change the local config file"),
             ("skill", "Print or install the agent skill"),
