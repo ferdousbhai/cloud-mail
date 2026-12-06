@@ -23,7 +23,7 @@ import { normalizeEmail, toHex } from "./util";
 
 export const OAUTH = {
   /** The OAuth client registered on the maintainer's Cloudflare account (public, PKCE, no secret). Empty: not yet. */
-  clientId: "",
+  clientId: "487c2240b342130f7d9e8537f395fb10",
   /** The static page that hands the code on to the Worker that asked for it (site/cloudmail-oauth.html). */
   redirectUri: "https://ferdousbhai.com/cloudmail-oauth",
   authorize: "https://dash.cloudflare.com/oauth2/auth",
