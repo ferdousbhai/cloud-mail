@@ -5,6 +5,19 @@ What changed since the last release, for its notes: the notes themselves are the
 
 ## Unreleased
 
+- Stars, labels and forwarding, as in Gmail, in the CLI, the desktop app and the web client. A thread has a star or
+  not and any number of your own labels, each with a colour; neither moves it, so the Screener, Inbox and Archive
+  and the web's Imbox, The Feed and Paper Trail stay as they are. A Starred box and a box per label, `is:starred`
+  and `label:` in search (`--starred`, `--label` in the CLI), `cloudmail thread star|unstar`, `cloudmail starred`
+  and `cloudmail label list|create|rename|color|delete|apply|remove|threads`. Forward sends a message, or a whole
+  thread, on with its attached files, quoted as Gmail does under your note, from your address, through a draft: the
+  web's undo send works for it too (`cloudmail forward <id> --to …`, `--all`, `--draft`). Keys: in the app `s` star,
+  `l` labels, `f` forward, `F` the whole thread and `6` the Starred box (Mark unread and Load remote images moved
+  into the reader's ⋮ menu, which also forwards the whole thread); in the browser, where `s` and `l` are HEY's Set Aside and Reply Later, `*` star, `t`
+  labels, `f` forward and `F` the whole thread, and `8` the Starred box. The worker gains a D1 migration (0010) and
+  the endpoints in docs/API.md (`/api/labels`, `/api/threads/:id/star`, `/api/threads/:id/labels`, forwarding
+  through `POST /api/drafts`); run `cloudmail setup` to update it. Until then the CLI says the worker is outdated.
+
 - Cloudmail in the browser: `cloudmail web enable mail.<your domain>` serves a web client from your worker at that
   host, behind a Cloudflare Access application whose policy lets in each user's mailbox addresses (and others given
   with `cloudmail web allow`); `user invite` and `user revoke` keep it in step. The worker verifies Access's token

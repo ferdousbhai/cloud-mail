@@ -2,6 +2,7 @@ pub mod compose;
 #[cfg(debug_assertions)]
 mod devscript;
 mod html;
+mod labels;
 mod people;
 mod rows;
 mod shortcuts;
@@ -15,7 +16,9 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 use webkit6::prelude::*;
 
-use crate::api::{Address, Client, Draft as Saved, Identities, PendingSender, ThreadDetail, ThreadSummary};
+use crate::api::{
+    Address, Client, Draft as Saved, Identities, Label, PendingSender, SearchQuery, ThreadDetail, ThreadSummary,
+};
 use crate::config::{self, Config};
 use crate::util::{self, Draft};
 
@@ -126,16 +129,27 @@ enum View {
     Sent,
     /// Messages written and not sent.
     Drafts,
+    /// Starred conversations, wherever they are.
+    Starred,
+    /// The conversations with one label (`Ui::label`), wherever they are.
+    Label,
     Search,
 }
 
 impl View {
-    const NAV: [View; 5] = [View::Screener, View::Inbox, View::Archive, View::Sent, View::Drafts];
+    const NAV: [View; 6] = [
+        View::Screener,
+        View::Inbox,
+        View::Archive,
+        View::Sent,
+        View::Drafts,
+        View::Starred,
+    ];
 
     fn folder(self) -> &'static str {
         match self {
             View::Screener => "screener",
-            View::Inbox | View::Search => "inbox",
+            View::Inbox | View::Search | View::Starred | View::Label => "inbox",
             View::Archive => "archive",
             View::Sent => "sent",
             View::Drafts => "drafts",
@@ -150,6 +164,8 @@ impl View {
             View::Archive => tr("Archive"),
             View::Sent => tr("Sent"),
             View::Drafts => tr("Drafts"),
+            View::Starred => tr("Starred"),
+            View::Label => tr("Label"),
             View::Search => tr("Search"),
         }
     }
@@ -161,6 +177,8 @@ impl View {
             View::Archive => ARCHIVE,
             View::Sent => Icon::Glyph("\u{f1d8}"),
             View::Drafts => Icon::Glyph("\u{f044}"),
+            View::Starred => STAR,
+            View::Label => Icon::Glyph("\u{f02b}"),
             View::Search => Icon::Om(name::SEARCH),
         }
     }
@@ -209,6 +227,12 @@ pub struct Ui {
     senders: RefCell<Vec<PendingSender>>,
     screener_threads: RefCell<Vec<ThreadSummary>>,
     current: RefCell<Option<ThreadDetail>>,
+    /// The user's labels as last heard, with their counts, and the one whose conversations are on show (View::Label).
+    labels: RefCell<Vec<Label>>,
+    label: RefCell<Option<Label>>,
+    /// The labels' entries in the sidebar, under the boxes: one row a label, in `labels`' order.
+    label_nav: gtk::ListBox,
+    label_section: gtk::Box,
     /// The thread the user allowed remote images for (L). Tied to one thread, so a press while
     /// another thread is still loading can't unblock that one's trackers.
     images_for: RefCell<Option<(String, HashSet<String>)>>,
@@ -253,6 +277,9 @@ pub struct Ui {
     reader_subject: gtk::Label,
     archive_btn: gtk::Button,
     inbox_btn: gtk::Button,
+    star_btn: gtk::Button,
+    unstar_btn: gtk::Button,
+    forward_all_btn: gtk::Button,
     webview: webkit6::WebView,
     /// The window's single keys, which do nothing while the search field has the keyboard.
     pub keys: omui::Keys,
@@ -321,6 +348,7 @@ enum Icon {
 
 const INBOX: Icon = Icon::Glyph("\u{f01c}");
 const ARCHIVE: Icon = Icon::Glyph("\u{f187}");
+const STAR: Icon = Icon::Om(name::STARRED);
 
 impl Icon {
     fn widget(self) -> gtk::Widget {
@@ -346,6 +374,18 @@ fn tip_button(icon: Icon, tooltip: &'static str) -> gtk::Button {
             .build(),
     };
     bind_tooltip_text(button.upcast_ref(), tooltip);
+    button
+}
+
+/// A line of the reader's menu: `text`, translated and followed.
+fn menu_item(text: &'static str) -> gtk::Button {
+    let button = gtk::Button::builder().css_classes(["flat"]).build();
+    omui::i18n::bind(&button, move |button| {
+        button.set_label(&omui::i18n::translate(text));
+        if let Some(label) = button.child().and_downcast::<gtk::Label>() {
+            label.set_xalign(0.0);
+        }
+    });
     button
 }
 
@@ -482,9 +522,35 @@ impl Ui {
             );
         }
         sidebar.append(&nav);
-        let spacer = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        spacer.set_vexpand(true);
-        sidebar.append(&spacer);
+        // The labels, each a box of its own; the heading's button renames, recolours and deletes them.
+        let label_section = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let label_head = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        label_head.add_css_class("label-head");
+        let label_title = gtk::Label::builder().xalign(0.0).hexpand(true).build();
+        omui::i18n::bind_label(&label_title, "Labels");
+        label_title.add_css_class("dim-label");
+        label_title.add_css_class("caption");
+        label_head.append(&label_title);
+        wide_only.push(label_title.upcast());
+        let manage_btn = tip_button(Icon::Om(name::EDIT), "Manage labels");
+        label_head.append(&manage_btn);
+        label_section.append(&label_head);
+        let label_nav = gtk::ListBox::new();
+        label_nav.set_selection_mode(gtk::SelectionMode::Single);
+        omui::i18n::bind(&label_nav, |list| {
+            list.update_property(&[gtk::accessible::Property::Label(&tr("Labels"))])
+        });
+        label_section.append(&label_nav);
+        label_section.set_visible(false);
+        let label_scroll = gtk::ScrolledWindow::builder()
+            .child(&label_section)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .propagate_natural_height(true)
+            .vexpand(true)
+            // The names' rows want all the width they can get, which the sidebar is not to take from the list.
+            .hexpand(false)
+            .build();
+        sidebar.append(&label_scroll);
         // Shown once the worker says you're its admin.
         let (people_btn, people_label) = sidebar_button(Icon::Om(name::USERS), &mut wide_only);
         omui::i18n::bind_label(&people_label, "People");
@@ -564,22 +630,50 @@ impl Ui {
         bar.append(&reader_subject);
         let reply_btn = tip_button(Icon::Glyph("\u{f112}"), "Reply (r)");
         let reply_all_btn = tip_button(Icon::Glyph("\u{f122}"), "Reply all (a)");
+        let forward_btn = tip_button(Icon::Glyph("\u{f064}"), "Forward (f)");
+        let star_btn = tip_button(Icon::Om(name::STAR), "Star (s)");
+        let unstar_btn = tip_button(STAR, "Unstar (s)");
+        let labels_btn = tip_button(Icon::Glyph("\u{f02c}"), "Labels (l)");
         let archive_btn = tip_button(ARCHIVE, "Archive (e)");
         let inbox_btn = tip_button(INBOX, "Move to Inbox (i)");
         let delete_btn = tip_button(Icon::Om(name::DELETE), "Delete (#)");
-        let unread_btn = tip_button(Icon::Om(name::MAIL), "Mark unread (u)");
-        let images_btn = tip_button(Icon::Om(name::IMAGE), "Load remote images (L)");
+        // What is used less is in a menu at the end, so the bar fits the reader at its narrowest.
+        let more = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let forward_all_btn = menu_item("Forward the whole conversation (F)");
+        let unread_btn = menu_item("Mark unread (u)");
+        let images_btn = menu_item("Load remote images (L)");
+        for b in [&forward_all_btn, &unread_btn, &images_btn] {
+            more.append(b);
+        }
+        let more_popover = gtk::Popover::builder().child(&more).build();
+        more_popover.add_css_class("menu");
+        let more_btn = gtk::MenuButton::builder()
+            .icon_name(name::MORE)
+            .popover(&more_popover)
+            .has_frame(false)
+            .build();
+        omui::i18n::bind_tooltip(&more_btn, "More actions");
+        for b in [&forward_all_btn, &unread_btn, &images_btn] {
+            b.connect_clicked(clone!(
+                #[weak]
+                more_popover,
+                move |_| more_popover.popdown()
+            ));
+        }
         for b in [
             &reply_btn,
             &reply_all_btn,
+            &forward_btn,
+            &star_btn,
+            &unstar_btn,
+            &labels_btn,
             &archive_btn,
             &inbox_btn,
             &delete_btn,
-            &unread_btn,
-            &images_btn,
         ] {
             bar.append(b);
         }
+        bar.append(&more_btn);
         reader.append(&bar);
 
         let settings = webkit6::Settings::new();
@@ -600,7 +694,7 @@ impl Ui {
             let placeholder = placeholder.clone();
             move || {
                 placeholder.set_title(&tr("Nothing selected"));
-                placeholder.set_description(&tr("j / k to move · 1–5 to switch boxes\n? for all keys"));
+                placeholder.set_description(&tr("j / k to move · 1–6 to switch boxes\n? for all keys"));
             }
         };
         write_placeholder();
@@ -658,6 +752,10 @@ impl Ui {
             senders: RefCell::new(Vec::new()),
             screener_threads: RefCell::new(Vec::new()),
             current: RefCell::new(None),
+            labels: RefCell::new(Vec::new()),
+            label: RefCell::new(None),
+            label_nav,
+            label_section,
             images_for: RefCell::new(None),
             opening: RefCell::new(None),
             selected_draft: RefCell::new(None),
@@ -688,6 +786,9 @@ impl Ui {
             reader_subject,
             archive_btn,
             inbox_btn,
+            star_btn,
+            unstar_btn,
+            forward_all_btn,
             webview,
             keys,
             picker,
@@ -726,6 +827,24 @@ impl Ui {
                     ui.set_view(*view);
                 }
             }
+        ));
+        ui.label_nav.connect_row_selected(clone!(
+            #[weak]
+            ui,
+            move |_, row| {
+                if ui.suppress.get() {
+                    return;
+                }
+                let label = row.and_then(|r| ui.labels.borrow().get(r.index() as usize).cloned());
+                if let Some(label) = label {
+                    ui.show_label(label);
+                }
+            }
+        ));
+        manage_btn.connect_clicked(clone!(
+            #[weak]
+            ui,
+            move |_| labels::manage(&ui)
         ));
         ui.list.connect_row_selected(clone!(
             #[weak]
@@ -810,6 +929,28 @@ impl Ui {
             #[weak]
             ui,
             move |_| ui.reply(true)
+        ));
+        forward_btn.connect_clicked(clone!(
+            #[weak]
+            ui,
+            move |_| ui.forward(false)
+        ));
+        ui.forward_all_btn.connect_clicked(clone!(
+            #[weak]
+            ui,
+            move |_| ui.forward(true)
+        ));
+        for b in [&ui.star_btn, &ui.unstar_btn] {
+            b.connect_clicked(clone!(
+                #[weak]
+                ui,
+                move |_| ui.toggle_star()
+            ));
+        }
+        labels_btn.connect_clicked(clone!(
+            #[weak]
+            ui,
+            move |_| labels::pick(&ui)
         ));
         ui.archive_btn.connect_clicked(clone!(
             #[weak]
@@ -962,6 +1103,10 @@ impl Ui {
         on("u", |ui| ui.toggle_unread());
         on("r", |ui| ui.reply(false));
         on("a", |ui| ui.reply(true));
+        on("f", |ui| ui.forward(false));
+        on("<Shift>f", |ui| ui.forward(true));
+        on("s", |ui| ui.toggle_star());
+        on("l", labels::pick);
         on("c", |ui| compose::open(ui, Draft::default()));
         on("/", |ui| {
             ui.search.grab_focus();
@@ -1076,6 +1221,7 @@ impl Ui {
             w.set_visible(!compact);
         }
         self.sidebar.set_width_request(if compact { 56 } else { 200 });
+        self.show_label_names(compact);
         self.paned.set_position(if compact { 280 } else { 430 });
     }
 
@@ -1106,7 +1252,25 @@ impl Ui {
             Some(row) => self.nav.select_row(Some(&row)),
             None => self.nav.unselect_all(),
         }
+        let label_row = (view == View::Label)
+            .then(|| {
+                let label = self.label.borrow();
+                let id = &label.as_ref()?.id;
+                self.labels.borrow().iter().position(|l| &l.id == id)
+            })
+            .flatten()
+            .and_then(|i| self.label_nav.row_at_index(i as i32));
+        match label_row {
+            Some(row) => self.label_nav.select_row(Some(&row)),
+            None => self.label_nav.unselect_all(),
+        }
         self.suppress.set(false);
+    }
+
+    /// Shows the conversations with one label, as a click on it in the sidebar does.
+    fn show_label(self: &Rc<Self>, label: Label) {
+        *self.label.borrow_mut() = Some(label);
+        self.set_view(View::Label);
     }
 
     fn set_view(self: &Rc<Self>, view: View) {
@@ -1115,7 +1279,14 @@ impl Ui {
         if view != View::Search {
             self.search.set_text("");
         }
-        self.set_title(Some(view.icon()), move || view.title());
+        match self.label.borrow().as_ref().filter(|_| view == View::Label) {
+            // The label's own name, which is not the app's to translate.
+            Some(label) => {
+                let name = label.name.clone();
+                self.set_title(Some(view.icon()), move || name.clone());
+            }
+            None => self.set_title(Some(view.icon()), move || view.title()),
+        }
         self.subtitle.set_plain("");
         self.clear_reader();
         self.selected_draft.take();
@@ -1214,8 +1385,12 @@ impl Ui {
             self.suppress.set(false);
         }
         let query = self.query.borrow().clone();
+        let refined = self.refined(None);
         util::run(
             move || -> Result<Loaded, String> {
+                if let Some(refined) = refined {
+                    return Ok((client.search_threads(&refined)?, Vec::new(), None));
+                }
                 match view {
                     View::Screener => Ok((client.threads("screener", None, None, 200)?, client.screener()?, None)),
                     View::Search => Ok((client.threads("inbox", Some(&query), None, PAGE)?, Vec::new(), None)),
@@ -1287,8 +1462,12 @@ impl Ui {
         self.loading_more.set(true);
         let generation = self.list_gen.get();
         let query = self.query.borrow().clone();
+        let refined = self.refined(Some(before));
         util::run(
             move || {
+                if let Some(refined) = refined {
+                    return client.search_threads(&refined);
+                }
                 let q = (view == View::Search).then_some(query.as_str());
                 client.threads(view.folder(), q, Some(before), PAGE)
             },
@@ -1394,6 +1573,8 @@ impl Ui {
             let text: fn() -> String = match self.view.get() {
                 View::Inbox => || tr("Inbox zero.\n\nNothing needs you right now.\nPress c or Compose to write."),
                 View::Search => || tr("No matches."),
+                View::Starred => || tr("Nothing starred.\n\nPress s to star the conversation you are reading."),
+                View::Label => || tr("Nothing has this label.\n\nPress l to label the conversation you are reading."),
                 View::Drafts => || {
                     tr(
                         "No drafts.\n\nA message you save instead of sending waits here.\nEnter opens one to change or send it.",
@@ -1617,6 +1798,9 @@ impl Ui {
         let folder = detail.thread.folder.as_str();
         self.archive_btn.set_visible(is_movable(folder) && folder != "archive");
         self.inbox_btn.set_visible(is_movable(folder) && folder != "inbox");
+        self.star_btn.set_visible(!detail.thread.starred);
+        self.unstar_btn.set_visible(detail.thread.starred);
+        self.forward_all_btn.set_visible(detail.messages.len() > 1);
         // Consent covers the messages that were on screen when L was pressed; moving to another
         // thread ends it, and a message that arrived since stays blocked until L is pressed again.
         if self
@@ -2362,6 +2546,7 @@ impl Ui {
     fn check_new(self: &Rc<Self>) {
         let Some(client) = self.client.clone() else { return };
         self.refresh_counts();
+        self.load_labels();
         util::run(
             move || Ok::<_, cloudmail_api::Error>((client.threads("inbox", None, None, 25)?, client.screener()?)),
             clone!(
@@ -2418,6 +2603,240 @@ impl Ui {
         );
     }
 
+    // ---- stars, labels, forwarding ----------------------------------------
+
+    /// What the list on show asks the worker's search for: the starred, a label's, or a search with `is:starred` or
+    /// `label:` in it; None for a box, or a search of words alone. `before` is the next page's.
+    fn refined(&self, before: Option<i64>) -> Option<SearchQuery> {
+        let mut q = match self.view.get() {
+            View::Starred => SearchQuery {
+                starred: true,
+                ..SearchQuery::words("", PAGE)
+            },
+            View::Label => SearchQuery {
+                label: Some(self.label.borrow().as_ref()?.id.clone()),
+                ..SearchQuery::words("", PAGE)
+            },
+            View::Search => parse_search(&self.query.borrow()).filter(SearchQuery::is_refined)?,
+            _ => return None,
+        };
+        q.before = before;
+        Some(q)
+    }
+
+    /// Reads the labels again, for the sidebar's entries and their counts.
+    pub(super) fn load_labels(self: &Rc<Self>) {
+        let Some(client) = self.client.clone() else { return };
+        util::run(
+            move || client.labels(),
+            clone!(
+                #[weak(rename_to = ui)]
+                self,
+                // A worker from before labels has none, and says so where a label is asked for.
+                move |result: Result<Vec<Label>, String>| ui.show_labels(result.unwrap_or_default())
+            ),
+        );
+    }
+
+    /// A label was renamed, recoloured or deleted: the sidebar, the list's chips and the page on show follow.
+    pub(super) fn labels_changed(self: &Rc<Self>) {
+        self.load_labels();
+        if self.client.is_some() && !self.list_loading.get() {
+            self.load_list(true);
+        }
+        let open = self.current.borrow().as_ref().map(|d| d.thread.id.clone());
+        if let Some(id) = open {
+            self.open_thread(&id, true);
+        }
+    }
+
+    fn show_labels(self: &Rc<Self>, labels: Vec<Label>) {
+        if *self.labels.borrow() == labels {
+            return;
+        }
+        self.suppress.set(true);
+        self.label_nav.remove_all();
+        for l in &labels {
+            let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            let dot = rows::color_dot(&l.color);
+            dot.add_css_class("glyph");
+            row_box.append(&dot);
+            let name = gtk::Label::builder()
+                .label(&l.name)
+                .xalign(0.0)
+                .hexpand(true)
+                .ellipsize(pango::EllipsizeMode::End)
+                .build();
+            row_box.append(&name);
+            let count = gtk::Label::builder().css_classes(["count", "numeric"]).build();
+            let unread = l.unread.unwrap_or(0);
+            count.set_label(&omui::i18n::format_int(unread));
+            count.set_visible(unread > 0);
+            row_box.append(&count);
+            let row = gtk::ListBoxRow::builder()
+                .css_classes(["sidebar-row"])
+                .child(&row_box)
+                .tooltip_text(&l.name)
+                .build();
+            self.label_nav.append(&row);
+        }
+        self.label_section.set_visible(!labels.is_empty());
+        // The label on show follows a rename or a recolour; one deleted leaves its list for the Inbox.
+        let shown = self.label.borrow().clone();
+        let fresh = shown
+            .as_ref()
+            .and_then(|s| labels.iter().find(|l| l.id == s.id).cloned());
+        *self.labels.borrow_mut() = labels;
+        // Narrow, the sidebar is icons alone: the dot, with the name as its tooltip.
+        self.show_label_names(self.compact.get() == Some(true));
+        self.suppress.set(false);
+        if let Some(fresh) = fresh {
+            let renamed = shown.as_ref().is_some_and(|s| s.name != fresh.name);
+            *self.label.borrow_mut() = Some(fresh.clone());
+            if self.view.get() == View::Label && renamed {
+                let name = fresh.name.clone();
+                self.set_title(Some(View::Label.icon()), move || name.clone());
+            }
+        } else if shown.is_some() {
+            self.label.take();
+            if self.view.get() == View::Label {
+                self.set_view(View::Inbox);
+                return;
+            }
+        }
+        self.select_nav(self.view.get());
+    }
+
+    /// The labels' names and counts in the sidebar, which a narrow window leaves out for their dots alone.
+    fn show_label_names(&self, compact: bool) {
+        let labels = self.labels.borrow();
+        for (i, l) in labels.iter().enumerate() {
+            let Some(row_box) = self.label_nav.row_at_index(i as i32).and_then(|r| r.child()) else {
+                continue;
+            };
+            let name = row_box.first_child().and_then(|dot| dot.next_sibling());
+            let count = name.as_ref().and_then(|n| n.next_sibling());
+            if let Some(name) = name {
+                name.set_visible(!compact);
+            }
+            if let Some(count) = count {
+                count.set_visible(!compact && l.unread.unwrap_or(0) > 0);
+            }
+        }
+    }
+
+    /// The thread the keys and the reader's buttons act on: the selected row's, or the one on show.
+    pub(super) fn target_thread(&self) -> Option<ThreadSummary> {
+        if matches!(self.view.get(), View::Drafts) {
+            return None;
+        }
+        let from_row = (self.view.get() != View::Screener)
+            .then(|| {
+                self.selected_index()
+                    .and_then(|i| self.threads.borrow().get(i).cloned())
+            })
+            .flatten();
+        from_row.or_else(|| self.current.borrow().as_ref().map(|d| d.thread.clone()))
+    }
+
+    /// Changes a thread in the list and on show, and draws its row and its page again.
+    pub(super) fn update_thread(&self, id: &str, change: impl Fn(&mut ThreadSummary)) {
+        let index = self.threads.borrow().iter().position(|t| t.id == id);
+        for t in self.threads.borrow_mut().iter_mut().filter(|t| t.id == id) {
+            change(t);
+        }
+        if self.view.get() != View::Screener
+            && let Some(i) = index
+            && let Some(row) = self.list.row_at_index(i as i32)
+        {
+            let sent = matches!(self.view.get(), View::Sent);
+            let default_email = self.default_email();
+            let fresh = rows::thread_row(&self.threads.borrow()[i], sent, default_email.as_deref());
+            // The row stays, selected or not, with what the fresh one shows.
+            let child = fresh.child();
+            fresh.set_child(gtk::Widget::NONE);
+            row.set_child(child.as_ref());
+        }
+        let shown = {
+            let mut current = self.current.borrow_mut();
+            match current.as_mut().filter(|d| d.thread.id == id) {
+                Some(d) => {
+                    change(&mut d.thread);
+                    true
+                }
+                None => false,
+            }
+        };
+        if shown {
+            self.render_current();
+        }
+    }
+
+    fn toggle_star(self: &Rc<Self>) {
+        let Some(client) = self.client.clone() else { return };
+        let Some(thread) = self.target_thread() else { return };
+        let starred = !thread.starred;
+        let id = thread.id.clone();
+        self.update_thread(&id, |t| t.starred = starred);
+        self.shell.toast(&if starred { tr("Starred") } else { tr("Unstarred") });
+        util::write(
+            move || client.star_thread(&id, starred).map(|()| id),
+            clone!(
+                #[weak(rename_to = ui)]
+                self,
+                move |result: Result<String, String>| {
+                    if let Err(e) = result {
+                        // Put back as it was: the worker did not take it.
+                        ui.update_thread(&thread.id, |t| t.starred = !starred);
+                        ui.shell.toast(&omui::tr!("Couldn't update: {}", e));
+                    }
+                }
+            ),
+        );
+    }
+
+    /// Forwards the open conversation's latest message, or with `all` every message of it, as a new draft in a
+    /// compose window: the worker quotes them the way Gmail does and puts their files on it.
+    fn forward(self: &Rc<Self>, all: bool) {
+        let Some(client) = self.client.clone() else { return };
+        let req = {
+            let current = self.current.borrow();
+            let Some(detail) = current.as_ref() else { return };
+            let Some(latest) = detail.messages.last() else { return };
+            // From the mailbox the conversation came to, as a reply is.
+            let mailboxes = self.mailboxes();
+            let from = detail
+                .thread
+                .to_address
+                .iter()
+                .find(|e| mailboxes.contains(&e.to_ascii_lowercase()))
+                .cloned();
+            crate::api::ForwardRequest {
+                draft: crate::api::SendRequest {
+                    from,
+                    ..Default::default()
+                },
+                forward_message_id: (!all).then(|| latest.id.clone()),
+                forward_thread_id: all.then(|| detail.thread.id.clone()),
+                time_zone: cloudmail_api::search::local_time_zone(),
+            }
+        };
+        util::write(
+            move || client.forward_draft(&req),
+            clone!(
+                #[weak(rename_to = ui)]
+                self,
+                move |result: Result<Saved, String>| match result {
+                    Ok(draft) => {
+                        compose::open_forward(&ui, Draft::from_saved(&draft));
+                        ui.drafts_changed();
+                    }
+                    Err(e) => ui.shell.toast(&omui::tr!("Couldn't forward: {}", e)),
+                }
+            ),
+        );
+    }
+
     // ---- keyboard ---------------------------------------------------------
 
     /// The keys that are not single characters: Escape leaves a search (from its field too), and Enter takes the
@@ -2450,6 +2869,41 @@ impl Ui {
         }
         Proceed
     }
+}
+
+/// A search's words, with `is:starred` and `label:<name>` (`label:"two words"`) taken out of them as the worker's
+/// refinements; None for a search with neither.
+fn parse_search(query: &str) -> Option<SearchQuery> {
+    let mut q = SearchQuery::words("", PAGE);
+    let mut words = Vec::new();
+    let mut tokens = query.split_whitespace();
+    while let Some(token) = tokens.next() {
+        if token.eq_ignore_ascii_case("is:starred") {
+            q.starred = true;
+        } else if let Some(name) = token
+            .get(..6)
+            .filter(|p| p.eq_ignore_ascii_case("label:"))
+            .map(|_| &token[6..])
+        {
+            let mut name = name.to_string();
+            if let Some(open) = name.strip_prefix('"') {
+                name = open.to_string();
+                while !name.ends_with('"') {
+                    let Some(more) = tokens.next() else { break };
+                    name.push(' ');
+                    name.push_str(more);
+                }
+                name = name.trim_end_matches('"').to_string();
+            }
+            if !name.trim().is_empty() {
+                q.label = Some(name.trim().to_string());
+            }
+        } else {
+            words.push(token);
+        }
+    }
+    q.words = words.join(" ");
+    (q.starred || q.label.is_some()).then_some(q)
 }
 
 fn latest_thread_for<'a>(threads: &'a [ThreadSummary], email: &str) -> Option<&'a ThreadSummary> {
@@ -2520,6 +2974,23 @@ fn subtitle_text(view: View, senders: usize, query: &str, count: usize, unread: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_search_takes_stars_and_labels_out_of_its_words() {
+        assert!(parse_search("trail map").is_none());
+        let q = parse_search("is:starred trail").unwrap();
+        assert!(q.starred);
+        assert_eq!(q.words, "trail");
+        assert_eq!(q.label, None);
+        let q = parse_search("Label:Hiking").unwrap();
+        assert_eq!(q.label.as_deref(), Some("Hiking"));
+        assert_eq!(q.words, "");
+        let q = parse_search(r#"rope label:"Day trips" IS:STARRED"#).unwrap();
+        assert_eq!(q.label.as_deref(), Some("Day trips"));
+        assert!(q.starred);
+        assert_eq!(q.words, "rope");
+        assert!(parse_search("label:").is_none());
+    }
 
     #[test]
     fn a_window_coming_back_checks_for_mail_unless_it_just_did() {

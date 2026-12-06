@@ -21,10 +21,30 @@ pub fn thread(detail: &ThreadDetail, t: &omui::Tokens, radius: i32, remote_image
         body.push_str(&message(m, open, &mut blocked_remote));
     }
     // The subject is the sender's text, isolated so that its direction is its own.
-    let heading = format!(
-        r#"<h1 class="subject"><bdi>{}</bdi></h1>"#,
+    // A star before it for a starred thread, and the thread's labels under it, each in its colour.
+    let star = if detail.thread.starred {
+        format!(
+            r#"<span class="star" title="{0}">★</span> "#,
+            escape_html(&tr("Starred"))
+        )
+    } else {
+        String::new()
+    };
+    let mut heading = format!(
+        r#"<h1 class="subject">{star}<bdi>{}</bdi></h1>"#,
         escape_html(&subject_or_placeholder(&detail.thread.subject))
     );
+    if !detail.thread.labels.is_empty() {
+        heading.push_str(r#"<div class="labels">"#);
+        for l in &detail.thread.labels {
+            heading.push_str(&format!(
+                r#"<span class="chip"><span style="color: {}">●</span> <bdi>{}</bdi></span>"#,
+                super::rows::safe_color(&l.color),
+                escape_html(&l.name)
+            ));
+        }
+        heading.push_str("</div>");
+    }
     let note = if blocked_remote && !remote_images {
         // The key is put in after the sentence is escaped, so a translation places it where its language does.
         let sentence = escape_html(&omui::tr!(
@@ -47,6 +67,10 @@ html, body {{ background: {bg}; color: {fg}; }}
 body {{ margin: 0; padding: 18px 22px 60px; font: 10.5pt "JetBrainsMono Nerd Font", "JetBrains Mono", monospace; }}
 a {{ color: {accent}; }}
 .subject {{ color: {fg}; font-size: 13pt; font-weight: bold; margin: 0 0 16px; overflow-wrap: anywhere; }}
+.subject .star {{ color: {accent}; }}
+.labels {{ margin: -8px 0 16px; }}
+.chip {{ display: inline-block; border: 1px solid {border}; border-radius: {small}px; padding: 0 6px; margin-inline-end: 6px;
+  font-size: 9pt; color: {fg}; background: {raised}; }}
 .note {{ color: {dim}; font-size: 9pt; margin: 0 0 14px; }}
 .msg {{ margin: 0 0 18px; border-bottom: 1px solid {rule}; padding-bottom: 14px; }}
 .msg:last-child {{ border-bottom: none; }}

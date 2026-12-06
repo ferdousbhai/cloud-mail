@@ -1,0 +1,163 @@
+# Stars, labels and forwarding on dev/fake-worker's stand-in data, where "Trail map for Saturday" is starred and
+# labelled Hiking, "Re: invoice 2291" is labelled Receipts, and the archived "Boots" is starred and labelled Hiking.
+
+# A starred row shows its star, and a labelled one its labels; the sidebar lists each label with its unread count.
+{"do":"wait","role":"list-item","name":"Trail map for Saturday","visible":true}
+{"do":"wait","role":"label","name":"★","in":{"role":"list-item","name":"Trail map for Saturday"},"visible":true}
+{"do":"wait","role":"label","name":"Hiking","in":{"role":"list-item","name":"Trail map for Saturday"},"visible":true}
+{"do":"wait","role":"label","name":"Receipts","in":{"role":"list-item","name":"Re: invoice 2291"},"visible":true}
+{"do":"wait","role":"list-item","name":"Hiking","in":{"role":"list","name":"Labels"},"visible":true}
+{"do":"wait","role":"label","name":"1","in":{"role":"list-item","name":"Hiking","in":{"role":"list","name":"Labels"}},"visible":true}
+{"do":"wait","role":"list-item","name":"Receipts","in":{"role":"list","name":"Labels"},"visible":true}
+
+# s takes the star off the open conversation and puts it back; the reader's button says which it would do.
+{"do":"key","keys":"j"}
+{"do":"wait","role":"list-item","name":"Trail map for Saturday","selected":true}
+{"do":"wait","role":"button","name":"Unstar (s)","visible":true}
+{"do":"wait","role":"button","name":"Star (s)","visible":false}
+{"do":"key","keys":"s"}
+{"do":"wait","role":"alert","name":"Unstarred","visible":true}
+{"do":"wait","role":"button","name":"Star (s)","visible":true}
+{"do":"wait","role":"label","name":"★","in":{"role":"list-item","name":"Trail map for Saturday"},"visible":false}
+{"do":"key","keys":"s"}
+{"do":"wait","role":"alert","name":"Starred","visible":true}
+{"do":"wait","role":"button","name":"Unstar (s)","visible":true}
+{"do":"wait","role":"label","name":"★","in":{"role":"list-item","name":"Trail map for Saturday"},"visible":true}
+{"do":"wait","role":"list-item","name":"Trail map for Saturday","selected":true}
+{"do":"shot","path":"stars.png"}
+
+# 6 is Starred: the starred conversations of every box, the archived one too.
+{"do":"key","keys":"6"}
+{"do":"wait","role":"list-item","name":"Boots","visible":true}
+{"do":"wait","role":"list-item","name":"Trail map for Saturday","visible":true}
+{"do":"wait","role":"list-item","name":"Autumn catalogue","visible":false}
+{"do":"wait","role":"label","name":"2 conversations · 1 unread"}
+{"do":"shot","path":"starred.png"}
+
+# A label's entry in the sidebar lists its conversations, wherever they are.
+{"do":"click","role":"list-item","name":"Receipts","in":{"role":"list","name":"Labels"}}
+{"do":"wait","role":"list-item","name":"Re: invoice 2291","visible":true}
+{"do":"wait","role":"list-item","name":"Boots","visible":false}
+{"do":"wait","role":"label","name":"1 conversation"}
+{"do":"shot","path":"label-view.png"}
+
+# So does a search with label: or is:starred in it.
+{"do":"key","keys":"slash"}
+{"do":"type","text":"label:hiking boots"}
+{"do":"key","keys":"Return"}
+{"do":"wait","role":"list-item","name":"Boots","visible":true}
+{"do":"wait","role":"list-item","name":"Trail map for Saturday","visible":false}
+{"do":"key","keys":"Escape"}
+{"do":"key","keys":"slash"}
+{"do":"type","text":"is:starred"}
+{"do":"key","keys":"Return"}
+{"do":"wait","role":"list-item","name":"Boots","visible":true}
+{"do":"wait","role":"list-item","name":"Trail map for Saturday","visible":true}
+{"do":"wait","role":"list-item","name":"Re: invoice 2291","visible":false}
+{"do":"key","keys":"Escape"}
+
+# l opens the picker for the open conversation: Hiking is checked; Receipts checked too, and a new label made with a
+# colour of its own, is put on it with Apply.
+{"do":"key","keys":"2"}
+{"do":"wait","role":"list-item","name":"Trail map for Saturday","visible":true}
+{"do":"key","keys":"j"}
+{"do":"wait","role":"list-item","name":"Trail map for Saturday","selected":true}
+{"do":"key","keys":"l"}
+{"do":"wait","dialog":"Labels"}
+{"do":"wait","role":"checkbox","name":"Hiking","checked":true}
+{"do":"wait","role":"checkbox","name":"Receipts","checked":false}
+{"do":"set","role":"checkbox","name":"Receipts","checked":true}
+{"do":"type","role":"text-box","name":"New label","text":"Day trips"}
+{"do":"click","role":"toggle-button","name":"#5319e7"}
+{"do":"wait","role":"toggle-button","name":"#5319e7","checked":true}
+{"do":"click","role":"button","name":"Add","in":{"role":"dialog","name":"Labels"}}
+{"do":"wait","role":"checkbox","name":"Day trips","checked":true}
+{"do":"wait","role":"text-box","name":"New label","text":""}
+{"do":"shot","path":"label-picker.png"}
+{"do":"click","role":"button","name":"Apply","in":{"role":"dialog","name":"Labels"}}
+{"do":"wait","dialog":null}
+{"do":"wait","role":"alert","name":"Labels changed","visible":true}
+{"do":"wait","role":"label","name":"Receipts","in":{"role":"list-item","name":"Trail map for Saturday"},"visible":true}
+{"do":"wait","role":"label","name":"Day trips","in":{"role":"list-item","name":"Trail map for Saturday"},"visible":true}
+{"do":"wait","role":"list-item","name":"Day trips","in":{"role":"list","name":"Labels"},"visible":true}
+
+# Unchecking takes a label off again; Cancel changes nothing.
+{"do":"key","keys":"l"}
+{"do":"wait","dialog":"Labels"}
+{"do":"set","role":"checkbox","name":"Receipts","checked":false}
+{"do":"key","keys":"Escape"}
+{"do":"wait","dialog":null}
+{"do":"wait","role":"label","name":"Receipts","in":{"role":"list-item","name":"Trail map for Saturday"},"visible":true}
+{"do":"key","keys":"l"}
+{"do":"wait","dialog":"Labels"}
+{"do":"set","role":"checkbox","name":"Receipts","checked":false}
+{"do":"click","role":"button","name":"Apply","in":{"role":"dialog","name":"Labels"}}
+{"do":"wait","dialog":null}
+{"do":"wait","role":"label","name":"Receipts","in":{"role":"list-item","name":"Trail map for Saturday"},"visible":false}
+{"do":"wait","role":"label","name":"Hiking","in":{"role":"list-item","name":"Trail map for Saturday"},"visible":true}
+{"do":"shot","path":"labels.png"}
+
+# The pencil by Labels renames, recolours and deletes them: a rename reaches the sidebar and the rows; a delete asks,
+# and takes the label off its conversations, which stay.
+{"do":"click","role":"button","name":"Manage labels"}
+{"do":"wait","dialog":"Manage labels"}
+{"do":"focus","role":"text-box","name":"Name of Hiking"}
+{"do":"key","keys":"<Control>a"}
+{"do":"type","text":"Hikes"}
+{"do":"click","role":"button","name":"Colour of Day trips"}
+{"do":"click","role":"toggle-button","name":"#b60205"}
+{"do":"shot","path":"manage-labels.png"}
+{"do":"click","role":"button","name":"Delete Receipts"}
+{"do":"wait","dialog":"Delete the label Receipts?"}
+{"do":"click","role":"button","name":"Delete","in":{"role":"dialog","name":"Delete the label Receipts?"}}
+{"do":"wait","dialog":"Manage labels"}
+{"do":"wait","role":"alert","name":"Label deleted","visible":true}
+{"do":"wait","role":"text-box","name":"Name of Receipts","visible":false}
+{"do":"click","role":"button","name":"Save","in":{"role":"dialog","name":"Manage labels"}}
+{"do":"wait","dialog":null}
+{"do":"wait","role":"alert","name":"Labels saved","visible":true}
+{"do":"wait","role":"list-item","name":"Hikes","in":{"role":"list","name":"Labels"},"visible":true}
+{"do":"wait","role":"list-item","name":"Receipts","in":{"role":"list","name":"Labels"},"visible":false}
+{"do":"wait","role":"label","name":"Hikes","in":{"role":"list-item","name":"Trail map for Saturday"},"visible":true}
+{"do":"wait","role":"label","name":"Receipts","in":{"role":"list-item","name":"Re: invoice 2291"},"visible":false}
+{"do":"wait","role":"list-item","name":"Re: invoice 2291","visible":true}
+
+# f forwards the latest message as a draft in a compose window: "Fwd:" before the subject, its file attached, the
+# keyboard in To. Closed untouched, the draft goes again.
+{"do":"key","keys":"f"}
+{"do":"wait","role":"window","name":"Forward","visible":true}
+{"do":"wait","role":"text-box","name":"Subject","text":"Fwd: Trail map for Saturday"}
+{"do":"wait","role":"label","name":"ridge-route.gpx","in":{"role":"window","name":"Forward"},"visible":true}
+{"do":"wait","role":"text-box","name":"To","focused":true}
+{"do":"key","keys":"Escape"}
+{"do":"wait","role":"window","name":"Forward","visible":false}
+{"do":"key","keys":"5"}
+{"do":"wait","role":"list-item","name":"Lake photos, at last","visible":true}
+{"do":"wait","role":"list-item","name":"Fwd: Trail map for Saturday","visible":false}
+
+# F forwards the whole conversation, and the button shows only where there is more than one message. Sent to someone,
+# the forward leaves Drafts.
+{"do":"key","keys":"2"}
+{"do":"wait","role":"list-item","name":"Trail map for Saturday","visible":true}
+{"do":"key","keys":"j"}
+{"do":"wait","role":"list-item","name":"Trail map for Saturday","selected":true}
+{"do":"click","role":"button","name":"More actions"}
+{"do":"wait","role":"button","name":"Forward the whole conversation (F)","visible":true}
+{"do":"key","keys":"Escape"}
+{"do":"wait","role":"button","name":"Forward the whole conversation (F)","visible":false}
+{"do":"key","keys":"<Shift>f"}
+{"do":"wait","role":"window","name":"Forward","visible":true}
+{"do":"wait","role":"text-box","name":"Subject","text":"Fwd: Trail map for Saturday"}
+{"do":"type","role":"text-box","name":"To","text":"lee@example.org"}
+{"do":"key","keys":"<Control>Return"}
+{"do":"wait","role":"window","name":"Forward","visible":false}
+{"do":"wait","role":"alert","name":"Sent","visible":true}
+{"do":"key","keys":"j"}
+{"do":"wait","role":"list-item","name":"Autumn catalogue","selected":true}
+{"do":"wait","role":"button","name":"Forward (f)","visible":true}
+{"do":"click","role":"button","name":"More actions"}
+{"do":"wait","role":"button","name":"Mark unread (u)","visible":true}
+{"do":"wait","role":"button","name":"Forward the whole conversation (F)","visible":false}
+{"do":"shot","path":"more.png"}
+{"do":"key","keys":"Escape"}
+{"do":"quit"}

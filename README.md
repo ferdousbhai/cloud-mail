@@ -225,6 +225,9 @@ cloudmail screener approve alice@example.com
 cloudmail inbox --unread
 cloudmail thread read <id>
 cloudmail reply <id> -m "Sounds good."
+cloudmail forward <id> --to ann@example.com -m "FYI"   # the latest message, with its files; --all: the whole thread
+cloudmail thread star <id>    # cloudmail starred lists them
+cloudmail label create Travel; cloudmail label apply Travel <id>   # also: label list|rename|color|remove|delete|threads
 cloudmail compose --to a@example.com --subject Invoice -m "Attached." --attach invoice.pdf
 cloudmail draft create --to a@example.com --subject Invoice -m "Attached." --attach invoice.pdf   # saved, not sent
 cloudmail draft list          # also: draft show|edit|send|delete <id>
@@ -241,8 +244,17 @@ push within ten minutes, or at once when started again.
 `cloudmail search` takes words, refinements, or both: `--from`, `--to`, `--subject`, `--exact`, `--any`, `--none`,
 `--date` (`last_7_days`, `last_30_days`, `last_90_days`, a year; or `--since`/`--before`), `--in inbox|archive|sent`
 and `--attachment` (`any`, `images`, `pdfs`, `calendar_invites`, `documents`, `spreadsheets`, `presentations`,
-`media`, `zip_files`). The refinements need a worker updated since they were added (run `cloudmail setup` again):
+`media`, `zip_files`), `--starred` and `--label <name>`. The refinements need a worker updated since they were added (run `cloudmail setup` again):
 an older one is left out of a refined search, and the summary says so.
+
+**Stars, labels and forwarding.** As in Gmail: a thread has a star or not, and any number of your own labels, each
+with a colour (`cloudmail label create|rename|color|delete`, `label apply|remove <label> <thread id>…`). Neither
+moves a thread: the Screener, Inbox and Archive (and the web client's Imbox, The Feed and Paper Trail) stay as they
+are, and `cloudmail starred` and `cloudmail label threads <label>` list them wherever they are. `cloudmail forward`
+sends a message on (a thread's latest, `--all` the whole thread, or one message by its `m_…` ID) with its attached
+files, quoted the way Gmail does (*Forwarded message*, From, Date, Subject, To, Cc) under your note, from the
+mailbox the thread came to (or `--from`); `--draft` keeps it as a draft instead. It carries the text and the files, not the HTML
+layout. All three need a worker updated since they were added (`cloudmail setup` again; until then they say so).
 
 **Drafts.** `cloudmail draft create` takes `compose`'s flags (or `--reply-to <thread id>` for a reply, addressed,
 quoted and threaded as `reply` does) and saves the message instead of sending it; `draft show`, `draft edit` (only
@@ -264,12 +276,16 @@ Desktop keys (`?` or `F1` lists them in the app). The single keys do nothing whi
 | `u` | Toggle unread |
 | `r` | Reply |
 | `a` | Reply all |
+| `f` | Forward |
+| `F` | Forward the whole conversation |
+| `s` | Star or unstar |
+| `l` | Labels: check, uncheck or make one |
 | `c` | Compose |
 | `y / n` | Screener: let in / block |
 | `L` | Load remote images |
 | `R` | Refresh |
-| `1 2 3 4 5` | Screener · Inbox · Archive · Sent · Drafts |
-| `/` | Search |
+| `1 2 3 4 5 6` | Screener · Inbox · Archive · Sent · Drafts · Starred |
+| `/` | Search (is:starred and label:name narrow it) |
 | `Esc` | Clear search |
 | `Enter` | Drafts: open the draft, to change, send or discard it |
 | `Ctrl+Enter` | Send (in compose) |
@@ -277,6 +293,10 @@ Desktop keys (`?` or `F1` lists them in the app). The single keys do nothing whi
 | `Ctrl+W` | Close this window (a draft asks first) |
 | `Ctrl+Q` | Quit (every draft asks first) |
 | `? / F1` | These shortcuts (while typing: F1, and Ctrl+? in compose) |
+
+Each label has its own entry in the sidebar, under the boxes, with its unread count; the pencil beside "Labels" renames,
+recolours and deletes them. A forward opens as a draft with the quoted message and its files; closed untouched, the
+draft goes again.
 
 An archive, a move to the Inbox or a delete shows an Undo button for a few seconds. A message being written is also kept
 on this computer while its window is open, and comes back the next time Cloudmail starts if it was neither sent, saved
@@ -328,8 +348,14 @@ What it has, from HEY and Gmail:
 - The Imbox shows *New for you* above *Previously seen*. **Reply Later** and **Set Aside** piles sit under it;
   **snooze** brings a thread back at a time you pick, or sooner when someone writes.
 - Threads that fold read messages away, search with Gmail's words (`from:`, `to:`, `subject:`, `has:attachment`,
-  `before:`, `after:`, `older_than:7d`, `is:unread`, `in:sent`, `"a phrase"`, `-word`), and the desktop app's keys
-  (`j`/`k`, `e` done, `r` reply, `a` reply all, `c` compose, `/` search, `?` for all of them).
+  `before:`, `after:`, `older_than:7d`, `is:unread`, `is:starred`, `label:travel`, `in:sent`, `"a phrase"`, `-word`),
+  and the desktop app's keys (`j`/`k`, `e` done, `r` reply, `a` reply all, `c` compose, `/` search, `?` for all of
+  them).
+- Gmail's **stars** (`*`, and a *Starred* box, `8`), **labels** with colours (`t` puts them on a thread or makes a
+  new one; each has its own box in the sidebar, where right-click or *Edit* renames, recolours or deletes it) and
+  **Forward** (`f` the latest message, `F` the whole thread, with its files), sent with the same undo as any message.
+  `s` and `l` stay Set Aside and Reply Later here, as in HEY; in the desktop app, which has neither, they are star and
+  labels.
 - **Undo send**: a message waits ten seconds on the worker before it goes, and *Undo* brings it back to the
   composer. Drafts save as you type; replies come from the address the mail was sent to; attachments by picker or
   drag and drop, and opened in place (images, PDF, text) or downloaded.
@@ -449,7 +475,7 @@ What it doesn't do (yet), so you know before you move a domain:
   keyring, which macOS and Windows don't have.
 - **No mobile app.** On a phone, use the [web client](#web-client) (it installs to the home screen) or
   `--forward-to` a copy to an inbox you already use there. The web client needs a host on one of your domains and a
-  Zero Trust team; it has no labels or forwarding.
+  Zero Trust team.
 - **Sending needs Cloudflare's Workers Paid plan** (about $5/month, 3,000 emails/month included,
   then $0.35 per 1,000). Receiving works on the free plan, and so does `cloudmail watch`'s push (its Durable
   Object keeps its data in SQLite, the kind the free plan has: 100,000 requests a day, which a few people's mail

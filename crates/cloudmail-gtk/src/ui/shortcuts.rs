@@ -16,6 +16,10 @@ pub fn sections() -> Vec<(String, Vec<(&'static str, String)>)> {
                 ("u", tr("Toggle unread")),
                 ("r", tr("Reply")),
                 ("a", tr("Reply all")),
+                ("f", tr("Forward")),
+                ("F", tr("Forward the whole conversation")),
+                ("s", tr("Star or unstar")),
+                ("l", tr("Labels: check, uncheck or make one")),
                 ("c", tr("Compose")),
                 ("y / n", tr("Screener: let in / block")),
                 ("L", tr("Load remote images")),
@@ -25,8 +29,11 @@ pub fn sections() -> Vec<(String, Vec<(&'static str, String)>)> {
         (
             tr("Boxes and search"),
             vec![
-                ("1 2 3 4 5", tr("Screener · Inbox · Archive · Sent · Drafts")),
-                ("/", tr("Search")),
+                (
+                    "1 2 3 4 5 6",
+                    tr("Screener · Inbox · Archive · Sent · Drafts · Starred"),
+                ),
+                ("/", tr("Search (is:starred and label:name narrow it)")),
                 ("Esc", tr("Clear search")),
             ],
         ),

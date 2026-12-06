@@ -152,6 +152,7 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         omui::i18n::CatalogCheck::new(root.join("src"), root.join("src/i18n"))
             .function("tip_button", 1, false)
+            .function("menu_item", 0, false)
             .function("bind_title", 1, false)
             .function("caption", 0, false)
             .arguments("confirm", &[1, 2, 3], false)

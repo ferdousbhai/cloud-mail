@@ -57,6 +57,9 @@ struct Compose {
     from_opened: RefCell<Option<String>>,
     /// The draft is being saved to Drafts.
     saving: Cell<bool>,
+    /// The draft was made for this window (a forward, which the worker writes): closed untouched, it goes again,
+    /// rather than wait in Drafts for nothing.
+    fresh: bool,
 }
 
 fn fields(c: &Compose) -> [String; 4] {
@@ -75,6 +78,16 @@ thread_local! {
 }
 
 pub fn open(ui: &Rc<Ui>, draft: Draft) {
+    open_with(ui, draft, false);
+}
+
+/// A forward, which the worker has just made as a draft in Drafts with the quoted messages and their files:
+/// closed without a change, that draft is deleted.
+pub fn open_forward(ui: &Rc<Ui>, draft: Draft) {
+    open_with(ui, draft, true);
+}
+
+fn open_with(ui: &Rc<Ui>, draft: Draft, fresh: bool) {
     if ui.client.is_none() {
         return;
     }
@@ -92,7 +105,9 @@ pub fn open(ui: &Rc<Ui>, draft: Draft) {
         .default_height(600)
         .build();
     window.add_css_class("compose");
-    if draft.remote.is_some() {
+    if fresh {
+        super::bind_title(&window, "Forward");
+    } else if draft.remote.is_some() {
         super::bind_title(&window, "Draft");
     } else if draft.reply_to_message_id.is_some() {
         super::bind_title(&window, "Reply");
@@ -201,6 +216,7 @@ pub fn open(ui: &Rc<Ui>, draft: Draft) {
         from_filled: Default::default(),
         from_opened: RefCell::new(draft.opened.as_ref().and_then(|o| o.from.clone())),
         saving: Cell::new(false),
+        fresh,
     });
     if let Some(id) = &draft.remote {
         ui.draft_windows.borrow_mut().push((id.clone(), c.window.downgrade()));
@@ -242,6 +258,9 @@ pub fn open(ui: &Rc<Ui>, draft: Draft) {
                 glib::Propagation::Stop
             } else {
                 forget_draft(&c);
+                if c.fresh {
+                    drop_fresh(&c);
+                }
                 glib::Propagation::Proceed
             }
         }
@@ -677,6 +696,21 @@ fn discard(c: &Rc<Compose>) {
     );
 }
 
+/// Deletes the draft a forward was made as, closed without a change: nothing was written in it.
+fn drop_fresh(c: &Rc<Compose>) {
+    let Some(id) = c.remote.borrow().clone() else { return };
+    let client = c.client.clone();
+    let ui = c.ui.clone();
+    util::write(
+        move || client.delete_draft(&id),
+        move |_: Result<(), String>| {
+            if let Some(ui) = ui.upgrade() {
+                ui.drafts_changed();
+            }
+        },
+    );
+}
+
 /// Writes the draft once typing has paused, at most every [`SAVE_AFTER`].
 fn save_soon(c: &Rc<Compose>) {
     if c.store.is_none() || c.save_timer.borrow().is_some() {
@@ -976,6 +1010,9 @@ fn close(c: &Rc<Compose>) {
     }
     if !is_dirty(c) {
         forget_draft(c);
+        if c.fresh {
+            drop_fresh(c);
+        }
         c.window.destroy();
         return;
     }

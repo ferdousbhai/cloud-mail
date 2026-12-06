@@ -4,7 +4,7 @@
 use gtk::{pango, prelude::*};
 use omui::tr;
 
-use crate::api::{PendingSender, ThreadSummary};
+use crate::api::{Label, PendingSender, ThreadSummary};
 use crate::format::short_time;
 use crate::util::subject_or_placeholder;
 
@@ -17,6 +17,39 @@ fn label(text: &str, class: &str) -> gtk::Label {
         .build();
     l.add_css_class(class);
     l
+}
+
+/// A label's colour as it can be drawn: `#rrggbb`, or a grey for anything else the worker might hold.
+pub fn safe_color(color: &str) -> &str {
+    let hex = color.strip_prefix('#').unwrap_or("");
+    if hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        color
+    } else {
+        "#888888"
+    }
+}
+
+/// A dot in the label's colour, for its chip, its sidebar row and its picker line.
+pub fn color_dot(color: &str) -> gtk::Label {
+    let dot = gtk::Label::new(None);
+    dot.set_markup(&format!("<span foreground=\"{}\">⬤</span>", safe_color(color)));
+    dot.add_css_class("label-dot");
+    dot
+}
+
+/// A label as a thread shows it: its colour and its name.
+pub fn label_chip(l: &Label) -> gtk::Box {
+    let chip = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    chip.add_css_class("label-chip");
+    chip.append(&color_dot(&l.color));
+    let name = gtk::Label::builder()
+        .label(&l.name)
+        .ellipsize(pango::EllipsizeMode::End)
+        .max_width_chars(16)
+        .single_line_mode(true)
+        .build();
+    chip.append(&name);
+    chip
 }
 
 /// `default_email` hides the receiving-address label for mail sent to your main address.
@@ -33,6 +66,11 @@ pub fn thread_row(t: &ThreadSummary, sent_view: bool, default_email: Option<&str
     let sender = label(&who, "sender");
     sender.set_hexpand(true);
     top.append(&sender);
+    if t.starred {
+        let star = label("★", "star");
+        star.set_tooltip_text(Some(&tr("Starred")));
+        top.append(&star);
+    }
     if t.has_attachments {
         let clip = omui::icon(omui::icons::name::ATTACH);
         clip.set_pixel_size(12);
@@ -54,6 +92,9 @@ pub fn thread_row(t: &ThreadSummary, sent_view: bool, default_email: Option<&str
     let snippet = label(&t.snippet, "snippet");
     snippet.set_hexpand(true);
     bottom.append(&snippet);
+    for l in &t.labels {
+        bottom.append(&label_chip(l));
+    }
     if let (Some(to), Some(default)) = (t.to_address.as_deref(), default_email)
         && !sent_view
         && !to.eq_ignore_ascii_case(default)
