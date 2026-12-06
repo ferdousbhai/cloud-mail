@@ -83,8 +83,8 @@ Invited to someone's? You only need the app (or just the CLI) and a keyring, the
 
 ```sh
 sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT &&
-  curl -fsSLo "$f" https://github.com/ferdousbhai/cloud-mail/releases/download/v0.8.5/install.sh &&
-  echo "25d6d7b6bdb7eff249a2ca745abb86f3b27e9ae5f4cce6a6a0541fc340da80e1  $f" | sha256sum -c && bash "$f"'
+  curl -fsSLo "$f" https://github.com/ferdousbhai/cloud-mail/releases/download/v0.10.0/install.sh &&
+  echo "9a8a1ce20b906b8534e525d9f71d47bfef9b48bd3e035e516f7de9512413f724  $f" | sha256sum -c && bash "$f"'
 ```
 
 Root downloads the installer to a file of its own, checks it is the file this page was written for

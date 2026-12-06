@@ -188,8 +188,8 @@ install_skill() {
 skill_note=''
 install_skill
 
-# Get started right away when someone is at a terminal: `cloudmail init` asks for an invite link,
-# your own domains, then Gmail, iCloud Mail and HEY. It runs as you, not root, in your desktop
+# Get started right away when someone is at a terminal: `cloudmail init` asks for an invite link
+# or your own domains. It runs as you, not root, in your desktop
 # session, so sign-ins open in your browser and tokens land in your keyring; it is the package's
 # /usr/bin/cloudmail, not an earlier copy on PATH. Run by an agent (no
 # terminal) it's skipped: the agent runs `cloudmail init --json` itself. CLOUDMAIL_NO_INIT=1 skips it.
@@ -207,7 +207,7 @@ run_init() {
   runtime="/run/user/$uid"
   wayland="${WAYLAND_DISPLAY:-}"
   [[ -n $wayland ]] || wayland="$(cd "$runtime" 2>/dev/null && ls -d wayland-[0-9] 2>/dev/null | head -n1)"
-  # A login shell, for the PATH where your hey, npm and browser live.
+  # A login shell, for the PATH where your npm and browser live.
   sudo -u "$user" -i env XDG_RUNTIME_DIR="$runtime" DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus" \
     ${wayland:+WAYLAND_DISPLAY="$wayland"} ${DISPLAY:+DISPLAY="$DISPLAY"} /usr/bin/cloudmail init </dev/tty
   return 0
@@ -217,15 +217,14 @@ echo
 if run_init; then
   echo
   echo "$skill_note"
-  echo "Run \`cloudmail init\` again any time to add more. Updates arrive with the rest of the system: omarchy update (or pacman -Syu elsewhere)"
+  echo "Run \`cloudmail init\` again any time. Updates arrive with the rest of the system: omarchy update (or pacman -Syu elsewhere)"
 else
   cat <<EOT
-Done. Get started (asks for an invite link, your own domains, then Gmail, iCloud Mail and HEY):
+Done. Get started (asks for an invite link, or your own domains):
   cloudmail init
 Or straight to one:
   cloudmail connect <invite link>             # someone invited you
   cloudmail setup you@yourdomain.com          # your own domains, on your Cloudflare account
-  cloudmail account add gmail                 # or: icloud, hey
 AI agents: \`cloudmail init --json\` says what's set up and what to run next.
 $skill_note
 Updates arrive with the rest of the system: omarchy update (or pacman -Syu elsewhere)
