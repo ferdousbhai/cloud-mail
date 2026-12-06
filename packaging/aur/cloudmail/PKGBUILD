@@ -1,6 +1,6 @@
 # Maintainer: Ferdous Bhai <23114244+ferdousbhai@users.noreply.github.com>
 pkgname=cloudmail
-pkgver=0.10.1
+pkgver=0.11.0
 pkgrel=1
 pkgdesc="Email for people and organizations on their own domains, run from their own Cloudflare account (CLI + GTK app)"
 arch=('x86_64' 'aarch64')
