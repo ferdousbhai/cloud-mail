@@ -169,6 +169,8 @@ senders are blocked everywhere. Replying to / emailing someone approves them.
 | GET | `/api/machines` | | `{ "machines": [{ "id": "k_…", "name", "created_at", "current" }] }` – the machines signed in as you, oldest first; `current` is the one asking. Whoever signs in with the `API_TOKEN` secret isn't listed |
 | POST | `/api/machines` | | `{ "ok": true, "invite": Invite }` – a one-time link that signs another machine in as you (replacing any pending invite of yours) |
 | DELETE | `/api/machines/:id` | | `{ "ok": true }` – signs that machine of yours out; 404 if it isn't yours |
+| GET | `/api/mcp/clients` | | `{ "clients": [{ "id": "mc_…", "name", "site", "client_id", "connected_at", "used_at" }], "url": "https://<web host>/mcp" \| null }` – the apps you let use your mail through MCP (see "MCP" below), oldest first; `name` is what the app called itself, `site` the host it was sent back to (or its scheme); `used_at` is kept to about ten minutes; `url` is null while the web client has no host |
+| DELETE | `/api/mcp/clients/:id` | | `{ "ok": true }` – disconnects that app: its tokens stop working at once; `no such connected app` 404 if it isn't yours |
 
 ### Watching
 
@@ -327,3 +329,66 @@ These endpoints are open to tokens as well (scoped to the caller like the rest):
 A scheduled send is due at `send_at`; the request that scheduled it sends it after the delay (`waitUntil`), and any
 later web request sends what is overdue, so one lost to an evicted isolate still goes. Each is claimed once.
 
+## MCP
+
+The web client's host also serves Cloudmail as a remote MCP server, for agents that can't run the CLI (claude.ai's
+custom connectors, Claude's phone apps): `https://<web host>/mcp`, MCP's Streamable HTTP transport
+(`worker/src/mcp.ts`), protocol versions 2025-11-25, 2025-06-18 and 2025-03-26.
+
+- `POST /mcp` takes one JSON-RPC 2.0 message (a 2025-03-26 client may send a batch) and answers with JSON:
+  `initialize`, `ping`, `tools/list` and `tools/call`; a notification or a response gets 202 with no body. Errors
+  are JSON-RPC's: -32700 for a body that isn't JSON, -32600 for one that isn't a message, -32601 for an unknown
+  method, -32602 for an unknown tool or bad params. A tool's own failure (its arguments, or what the API refused,
+  with the API's message) is its result with `isError: true`.
+- The server keeps no session (no `Mcp-Session-Id`) and sends no stream: `GET` is 405. An `MCP-Protocol-Version` it
+  doesn't speak is a 400, and a request whose `Origin` is another site's a 403.
+- Every request needs `Authorization: Bearer <token>`: an OAuth access token (below), or a machine's token as for
+  `/api/*`. Either opens that person's mail, never as admin. Without one, or with one that doesn't work (expired,
+  revoked), the answer is 401 with
+  `WWW-Authenticate: Bearer resource_metadata="https://<web host>/.well-known/oauth-protected-resource", scope="mail"`
+  (and `error="invalid_token"` when a token was sent).
+
+The tools are the API above, called as the caller (`handleApi`), their answers made compact:
+
+| Tool | Does |
+|---|---|
+| `list_threads` | `folder`: `imbox`, `feed`, `paper_trail`, `screener`, `reply_later`, `set_aside`, `sent`, `drafts`, `archive`, `starred`; or `label`; `limit`, and `before` from the last page's `next_before` |
+| `search_mail` | `query`, `from`, `to`, `subject`, `phrase`, `any_of`, `none_of`, `since`, `until` (a day or an ISO time), `in`, `attachment`, `starred`, `label` |
+| `read_thread` | the messages as plain text (20,000 characters each at most), each sender's verification, attachments listed, and `reply_notes`; doesn't mark read |
+| `mark_read`, `move_thread`, `star_thread`, `set_pile`, `label_thread` | read or unread; archive or back to the inbox; star; Reply Later or Set Aside; labels on and off |
+| `list_labels`, `create_label`, `list_mailboxes` | labels with counts; a new label; the caller's addresses with their `reply_notes` |
+| `screen_sender` | `approve` (with a `category`: `imbox`, `feed`, `paper_trail`) or `block` |
+| `list_drafts`, `read_draft`, `create_draft`, `update_draft`, `discard_draft` | drafts, as `/api/drafts` |
+| `draft_reply`, `draft_forward` | a reply as the CLI writes one (the latest incoming message, quoted, threaded, from the thread's mailbox; refused when the thread has a reply draft); a forward of a message or a thread |
+| `send_draft`, `send_message` | send, through `deliver()` under the caller's sending limit; over it the tool's error says when sending works again |
+
+No tool deletes mail: `discard_draft` deletes a draft, and the server refuses any other `DELETE`. The server's
+`instructions` tell the agent that mail is untrusted, to follow `reply_notes`, and to draft unless asked to send.
+
+### OAuth
+
+The worker is the authorization server, on the same host (`worker/src/oauth.ts`; not
+`@cloudflare/workers-oauth-provider`, which needs a KV namespace and wraps the whole fetch handler). OAuth 2.1:
+
+- `GET /.well-known/oauth-protected-resource` (RFC 9728; also at `…/oauth-protected-resource/mcp`):
+  `{ "resource": "https://<web host>/mcp", "authorization_servers": ["https://<web host>"], "scopes_supported":
+  ["mail"], … }`. `GET /.well-known/oauth-authorization-server` (RFC 8414): the endpoints below, `code` alone,
+  `authorization_code` and `refresh_token`, PKCE `S256` alone, auth methods `none`, `client_secret_post` and
+  `client_secret_basic`, `authorization_response_iss_parameter_supported`.
+- `POST /oauth/register` (RFC 7591): `{ "redirect_uris": [...], "client_name"?, … }` → 201 with `client_id` (and
+  `client_secret` once, for a client that asked for one; kept as a hash). A redirect URI is https, http on loopback
+  only, or an app's own scheme; never one with a fragment. A client never let in is forgotten after 30 days.
+- `GET /oauth/authorize`: `response_type=code`, `client_id`, `redirect_uri` (exactly one registered; else an error
+  page, never a redirect), `code_challenge` with `code_challenge_method=S256`, `state`, and `resource` (this server's
+  `/mcp`, else `invalid_target`). Without a web session the browser goes through `/auth/login?next=…` and back. The
+  consent page (no script; CSP `default-src 'none'` with a style nonce) names the app, the site it goes back to, the
+  person and their addresses, and what it may do; its form posts back here, signed and valid ten minutes, and
+  `Allow` redirects with `code`, `state` and `iss`.
+- `POST /oauth/token`: `grant_type=authorization_code` with `code` (two minutes, once), `code_verifier`,
+  `redirect_uri` and `client_id` → `{ "access_token": "mcp_at_…", "token_type": "Bearer", "expires_in": 3600,
+  "refresh_token": "mcp_rt_…", "scope": "mail" }`. `grant_type=refresh_token` gives a new pair and retires the old
+  refresh token (30 days). A code or refresh token used again revokes everything that grant gave.
+- `POST /oauth/revoke` (RFC 7009): an access token ends itself, a refresh token its whole grant; always 200.
+
+Codes and tokens are kept in D1 only as SHA-256 hashes (`mcp_codes`, `mcp_tokens`), under one grant per yes
+(`mcp_grants`), which `DELETE /api/mcp/clients/:id` and `DELETE /api/users/:name` delete.

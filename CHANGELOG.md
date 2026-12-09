@@ -5,6 +5,16 @@ What changed since the last release, for its notes: the notes themselves are the
 
 ## Unreleased
 
+- **Cloudmail is an MCP server too, for agents that can't run `cloudmail`.** Add a custom connector in claude.ai
+  (*Settings* → *Connectors*) with the URL `https://<your web host>/mcp`, sign in to your web client and allow it:
+  Claude, on the web and in its phone apps, then reads, searches and organizes your mail (Imbox, The Feed, Paper
+  Trail, Screener, Reply Later, Set Aside, stars, labels), screens senders, writes drafts (replies and forwards too,
+  following each mailbox's reply notes) and sends, under your sending limit. Nothing it can do deletes mail. The
+  worker is its own OAuth 2.1 server for it (dynamic client registration, PKCE S256, single-use codes, hashed
+  tokens with refresh rotation); a machine's token works as a bearer token too. `cloudmail mcp list` shows the apps
+  you let in and `cloudmail mcp revoke <id>` disconnects one; `user revoke` disconnects all of that person's. The
+  worker gains a D1 migration (0015: `mcp_clients`, `mcp_grants`, `mcp_codes`, `mcp_tokens`): run `cloudmail setup`.
+
 - **The web client signs people in itself; Cloudflare Access no longer stands in front of it.** The admin signs in
   with their Cloudflare account, through an OAuth client they make once in the dashboard (*Manage Account* → *OAuth
   clients*; `cloudmail web enable` prints the steps): `cloudmail web cloudflare --client-id <ID>` records it and the

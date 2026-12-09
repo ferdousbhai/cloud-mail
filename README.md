@@ -504,6 +504,37 @@ and using the CLI, in about 2,000 tokens. The installed copy is
 refreshed automatically when a new cloudmail runs, and only a copy cloudmail wrote (marked
 `.managed-by-cloudmail`) is ever changed or removed.
 
+### From claude.ai and other apps (MCP)
+
+An agent that can't run `cloudmail`, such as claude.ai and Claude's phone apps, uses your mail through MCP instead:
+your worker is also a remote MCP server, at the web client's host. Set up the [web client](#web-client) first (the
+app signs you in through it), then in claude.ai: *Settings* → *Connectors* → *Add custom connector*, with the URL
+
+```text
+https://<your web host>/mcp
+```
+
+and nothing in the advanced settings (the app registers itself). *Connect* opens your web client's sign-in, then a
+page naming the app, the site it goes back to, whose mail it gets and what it may do; *Allow* sends you back. A
+connector added on claude.ai is in Claude's phone apps too. Anyone you gave the web client to (`cloudmail web allow`)
+connects their own mail the same way.
+
+Its tools list threads by folder (Imbox, The Feed, Paper Trail, Screener, Reply Later, Set Aside, Sent, Drafts,
+Archive, Starred) or label, search, read a thread with its mailbox's reply notes, mark read, archive or move back,
+star, label, put on a pile, screen senders in or out, and write, change, discard and send drafts (replies and forwards
+too) or send a new message. Sending counts against the person's sending limit. Nothing deletes mail (only a draft
+the agent discards), attachments are listed but not read or added, and nothing of the admin's (people, mailboxes,
+settings) is there.
+
+```sh
+cloudmail mcp list            # the apps you let in, when each last used your mail, and the URL to connect another
+cloudmail mcp revoke <id>     # disconnect one: its tokens stop working at once
+```
+
+`cloudmail user revoke` disconnects all of that person's apps. An app that takes a header instead of signing in may
+send a machine's token (`Authorization: Bearer …`, from `cloudmail config show --show-token`); it opens that person's
+mail the same way.
+
 ## Limitations
 
 What it doesn't do (yet), so you know before you move a domain:
@@ -515,8 +546,9 @@ What it doesn't do (yet), so you know before you move a domain:
 - **Linux only.** The desktop app (GTK4 + WebKitGTK) is packaged for Arch/Omarchy on x86_64 and
   aarch64; the CLI runs on other Linux systems too. Both keep their token in a Secret Service
   keyring, which macOS and Windows don't have.
-- **No mobile app.** On a phone, use the [web client](#web-client) (it installs to the home screen) or
-  `--forward-to` a copy to an inbox you already use there. The web client needs a host on one of your domains and an
+- **No mobile app.** On a phone, use the [web client](#web-client) (it installs to the home screen), Claude's app
+  with [the MCP connector](#from-claudeai-and-other-apps-mcp), or `--forward-to` a copy to an inbox you already use
+  there. The web client needs a host on one of your domains and an
   OAuth client you make in the Cloudflare dashboard; people other than you need a Google account.
 - **Sending needs Cloudflare's Workers Paid plan** (about $5/month, 3,000 emails/month included,
   then $0.35 per 1,000). Receiving works on the free plan, and so does `cloudmail watch`'s push (its Durable
@@ -564,6 +596,13 @@ What it doesn't do (yet), so you know before you move a domain:
   (signature, issuer, audience, expiry, nonce; PKCE and state for the code), and a session is a signed cookie naming
   a row in D1 that sign-out, `user revoke` and `web remove` delete. A mailbox's address signs nobody in. Its writes
   need a same-origin request with a header a form can't send.
+- An app connected through MCP gets one person's mail and no admin powers. It signs in by OAuth 2.1 on the web
+  client's host, which the worker runs itself: an app registers its redirect URIs (matched exactly), the person signs
+  in to the web client and allows it on a page that runs no script, and the app trades a two-minute, single-use code
+  with its PKCE (S256) verifier for an access token (an hour) and a refresh token (30 days, replaced each time it is
+  used). A code or refresh token used twice ends the connection. Every code and token is random, kept only as a
+  SHA-256 hash, and ended by `cloudmail mcp revoke` and `user revoke`. Mail is untrusted input to the agent too: the
+  server tells it so, and to draft unless asked to send.
 - Screening trusts the `From` address only when its domain authenticated the message: DMARC, or,
   for domains without a DMARC policy, DKIM or SPF aligned with the From domain (the same test DMARC
   applies). Mail from a domain with no working SPF or DKIM therefore waits in the Screener each time.
