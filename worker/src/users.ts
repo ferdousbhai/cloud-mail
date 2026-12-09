@@ -180,6 +180,7 @@ export async function revokeUser(env: Env, user: UserRow, purge: boolean): Promi
     env.DB.prepare("DELETE FROM drafts WHERE user_id = ?").bind(user.id),
     env.DB.prepare("DELETE FROM senders WHERE user_id = ?").bind(user.id),
     env.DB.prepare("DELETE FROM settings WHERE user_id = ?").bind(user.id),
+    env.DB.prepare("DELETE FROM sends WHERE user_id = ?").bind(user.id),
     // Their mailboxes go with them, except those someone else shares, which stay the others'.
     env.DB.prepare(
       `DELETE FROM mailboxes WHERE email IN (SELECT email FROM mailbox_members WHERE user_id = ?1)

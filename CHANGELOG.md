@@ -4,3 +4,10 @@ What changed since the last release, for its notes: the notes themselves are the
 (`git tag -n99 v0.9.0`, or the release on GitHub). CONTRIBUTING.md, "Releasing", says how this file is used.
 
 ## Unreleased
+
+- Sending limits hold for sends at the same moment: the worker takes a send's place in the last hour and day in one
+  statement before the message goes to the Email Service, where it counted sent mail first and stored the message
+  after, so several sends at once could all pass the last place. A send the Email Service refused outright gives its
+  place back; one that failed without saying whether it went keeps it. What a member sends from a shared mailbox no
+  longer counts against the other members' limits. The worker gains a D1 migration (0016, `sends`, filled from the
+  last day's sent mail); run `cloudmail setup` to update it.

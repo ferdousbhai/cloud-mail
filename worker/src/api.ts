@@ -1,7 +1,7 @@
 import { drafts } from "./drafts";
 import { extras } from "./extras";
 import { LABELLED, labels, withLabels } from "./labels";
-import { sendLimited } from "./limits";
+import { releaseSend, reserveSend } from "./limits";
 import { connections } from "./oauth";
 import {
   allMailboxes,
@@ -550,8 +550,8 @@ export async function deliver(env: Env, u: Caller, msg: Outgoing): Promise<Respo
   const html = msg.html ?? textToHtml(msg.text);
   const large = tooLarge(msg.text, html, attachments.map((a) => a.bytes.length));
   if (large) return error(large, 413);
-  const limited = await sendLimited(env, u.id);
-  if (limited) return limited;
+  const place = await reserveSend(env, u.id);
+  if (place instanceof Response) return place;
 
   let result: EmailSendResult;
   try {
@@ -572,6 +572,8 @@ export async function deliver(env: Env, u: Caller, msg: Outgoing): Promise<Respo
   } catch (err) {
     const e = err as { code?: string; message?: string };
     const status = e.code === "E_CONTENT_TOO_LARGE" ? 413 : e.code === "E_TOO_MANY_ATTACHMENTS" ? 400 : 502;
+    // Refused outright, it never went. Any other failure may have come after it went, so it keeps its place.
+    if (status !== 502) await releaseSend(env, place).catch((why) => console.error("send refused, its place not given back", why));
     return error(`send failed: ${e.code ?? ""} ${e.message ?? String(err)}`.trim(), status);
   }
 

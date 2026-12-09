@@ -14,7 +14,7 @@ export interface Mailbox extends Address {
   members: string[];
 }
 
-interface Settings {
+export interface Settings {
   forward_to: string;
   /** The most messages the user may send in an hour, and in a day (src/limits.ts). Only the admin sets them. */
   send_per_hour: number;

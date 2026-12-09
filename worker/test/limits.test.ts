@@ -40,8 +40,8 @@ async function api<T = Record<string, unknown>>(token: string, method: string, p
 
 const send = (token = OWNER_TOKEN, to = "ann@example.net") => api<{ error?: string }>(token, "POST", "/api/send", { to: [to], subject: "Hi", text: "Hello" });
 
-/** Makes the user's sent messages `ms` older, as if they had gone out that long before. */
-const age = (ms: number) => db.run("UPDATE messages SET date = date - ? WHERE outgoing = 1", [ms]);
+/** Makes the sends counted so far `ms` older, as if they had gone out that long before. */
+const age = (ms: number) => db.run("UPDATE sends SET at = at - ?", [ms]);
 
 type Settings = { settings: { forward_to: string; send_per_hour: number; send_per_day: number } };
 
@@ -49,10 +49,7 @@ test("a user sends at most 50 messages an hour and 300 a day unless the admin sa
   expect((await api<Settings>(OWNER_TOKEN, "GET", "/api/settings")).body.settings).toEqual({ forward_to: "", send_per_hour: 50, send_per_day: 300 });
   // Fifty sent in the last hour: the next one waits, and nothing reaches the Email Service.
   const now = Date.now();
-  db.run("INSERT INTO threads (id, user_id, subject, folder, last_at) VALUES ('t_1', 'owner', 'Hi', 'archive', ?)", [now]);
-  for (let i = 0; i < 50; i++) {
-    db.run("INSERT INTO messages (id, user_id, thread_id, outgoing, from_email, subject, date) VALUES (?, 'owner', 't_1', 1, ?, 'Hi', ?)", [`m_${i}`, ME, now - HOUR + 60_000 + i]);
-  }
+  for (let i = 0; i < 50; i++) db.run("INSERT INTO sends (id, user_id, at) VALUES (?, 'owner', ?)", [`s_${i}`, now - HOUR + 60_000 + i]);
   const over = await send();
   expect(over.status).toBe(429);
   expect(over.body.error).toBe("sending limit reached: you have sent 50 messages in the last hour, and your limit is 50; you can send again in 1 minute");
@@ -62,9 +59,21 @@ test("a user sends at most 50 messages an hour and 300 a day unless the admin sa
   // An hour on, they count toward the day only.
   age(HOUR);
   expect((await send()).status).toBe(200);
-  // Mail received in that hour never counts.
-  db.run("UPDATE messages SET outgoing = 0, date = date + ? WHERE id LIKE 'm\\_%' ESCAPE '\\'", [HOUR]);
   expect((await send()).status).toBe(200);
+});
+
+test("what was sent in the last day before the limits counted sends still counts", async () => {
+  const old = new Database(":memory:");
+  migrate(old, { until: "0016_sends.sql" });
+  const now = Date.now();
+  old.run("INSERT INTO threads (id, user_id, subject, folder, last_at) VALUES ('t_1', 'owner', 'Hi', 'inbox', ?)", [now]);
+  const message = (id: string, outgoing: number, ago: number) =>
+    old.run("INSERT INTO messages (id, user_id, thread_id, outgoing, from_email, subject, date) VALUES (?, 'owner', 't_1', ?, ?, 'Hi', ?)", [id, outgoing, ME, now - ago]);
+  message("m_sent", 1, HOUR);
+  message("m_received", 0, HOUR);
+  message("m_sent_long_ago", 1, 2 * 24 * HOUR);
+  migrate(old, { from: "0016_sends.sql" });
+  expect(old.query("SELECT id, user_id FROM sends").all()).toEqual([{ id: "s_m_sent", user_id: "owner" }]);
 });
 
 test("the admin sets anyone's limits, their own too; the count is the user's own", async () => {
@@ -135,4 +144,46 @@ test("a draft over the limit stays a draft; one sent when its undo window closes
   expect(state.error).toMatch(/^sending limit reached: you have sent 1 message in the last hour, and your limit is 1; you can send again in 60 minutes$/);
   expect((await api(OWNER_TOKEN, "GET", `/api/drafts/${draft.id}`)).status).toBe(200);
   expect(sent).toHaveLength(1);
+});
+
+test("what a member sends from a shared mailbox counts against their own limit alone", async () => {
+  const created = await api<{ invite: { code: string } }>(OWNER_TOKEN, "POST", "/api/users", { name: "sam", mailboxes: ["sam@example.net"] });
+  const samToken = (await api<{ token: string }>("", "POST", "/api/connect", { code: created.body.invite.code })).body.token;
+  await api(OWNER_TOKEN, "POST", `/api/mailboxes/${encodeURIComponent(ME)}/members`, { user: "sam" });
+  await api(OWNER_TOKEN, "PATCH", "/api/settings?user=sam", { send_per_hour: 1 });
+  // The owner's message from the shared mailbox is kept in sam's copy too, and takes none of sam's places.
+  expect((await api(OWNER_TOKEN, "POST", "/api/send", { from: ME, to: ["ann@example.net"], text: "From us" })).status).toBe(200);
+  expect((await send(samToken)).status).toBe(200);
+  expect((await send(samToken)).status).toBe(429);
+});
+
+test("sends at the same moment take the limit's last places one at a time", async () => {
+  await api(OWNER_TOKEN, "PATCH", "/api/settings", { send_per_hour: 2 });
+  // The Email Service takes a moment, so all five are on their way before it answers any.
+  const quick = env.EMAIL.send;
+  (env.EMAIL as { send: unknown }).send = async (m: never) => {
+    await Bun.sleep(5);
+    return quick(m);
+  };
+  const all = await Promise.all([1, 2, 3, 4, 5].map(() => send()));
+  expect(all.map((r) => r.status).sort()).toEqual([200, 200, 429, 429, 429]);
+  expect(sent).toHaveLength(2);
+});
+
+test("a send the Email Service may have made counts; one it refused does not", async () => {
+  await api(OWNER_TOKEN, "PATCH", "/api/settings", { send_per_hour: 1 });
+  const works = env.EMAIL.send;
+  let failure: { code: string; message: string } | null = { code: "E_CONTENT_TOO_LARGE", message: "Email content exceeds size limit" };
+  (env.EMAIL as { send: unknown }).send = async (m: never) => {
+    if (failure) throw failure;
+    return works(m);
+  };
+  // Refused outright, it never went: the hour's one message is still to come.
+  expect((await send()).status).toBe(413);
+  // No answer to go by: it may have gone, so it takes the place.
+  failure = { code: "E_INTERNAL_SERVER_ERROR", message: "upstream timed out" };
+  expect((await send()).status).toBe(502);
+  failure = null;
+  expect((await send()).status).toBe(429);
+  expect(sent).toHaveLength(0);
 });

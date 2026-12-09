@@ -211,7 +211,9 @@ long body). A bigger message gets `413` with an `error` saying how much room the
 sent; malformed attachments get `400`.
 
 A user sends at most `send_per_hour` messages in any hour and `send_per_day` in any day (their settings: 50 and
-300 unless the admin set others), counted from the messages they sent. One over a limit gets `429` with an
+300 unless the admin set others). A send takes its place in both before it goes to the Email Service, in one
+statement, so sends at the same moment can't pass a limit together; a send the Email Service refused outright (`413`,
+`400`) gives its place back, and one that failed otherwise (`502`) keeps it, since it may have gone. One over a limit gets `429` with an
 `error` saying when sending works again (a `Retry-After` header gives the seconds), and nothing is sent. The same
 holds for `POST /api/drafts/:id/send` (the draft stays) and for a draft sent when its undo window closes (it goes
 back among the drafts, with the error as its `send_error`).
