@@ -455,12 +455,17 @@ async function token(req: Request, env: Env, url: URL): Promise<Response> {
   return tokenError("unsupported_grant_type", "grant_type must be authorization_code or refresh_token");
 }
 
-/** A new access token and refresh token for a grant, and the statements that keep them. */
+/** A new access token and refresh token for a grant, and the statements that keep them while the grant is there. */
 async function issue(env: Env, grantId: string, now: number) {
   const access = PREFIX.access + random(32);
   const refresh = PREFIX.refresh + random(32);
   const keep = async (t: string, kind: string, ttl: number) =>
-    env.DB.prepare("INSERT INTO mcp_tokens (hash, grant_id, kind, expires_at) VALUES (?, ?, ?, ?)").bind(await hash(t), grantId, kind, now + ttl);
+    env.DB.prepare("INSERT INTO mcp_tokens (hash, grant_id, kind, expires_at) SELECT ?, id, ?, ? FROM mcp_grants WHERE id = ?").bind(
+      await hash(t),
+      kind,
+      now + ttl,
+      grantId,
+    );
   return { access, refresh, statements: [await keep(access, "access", ACCESS_TTL_MS), await keep(refresh, "refresh", REFRESH_TTL_MS)] };
 }
 
@@ -491,10 +496,11 @@ async function exchange(env: Env, client: ClientRow, p: URLSearchParams): Promis
   const now = Date.now();
   const row = await env.DB.prepare("SELECT * FROM mcp_codes WHERE hash = ?").bind(key).first<CodeRow>();
   if (!row || row.client_id !== client.id || row.expires_at <= now) return tokenError("invalid_grant", "the code is unknown, expired or another app's");
-  if (row.grant_id) {
-    await revokeGrant(env, row.grant_id);
+  const reused = async (grantId: string | null | undefined) => {
+    if (grantId) await revokeGrant(env, grantId);
     return tokenError("invalid_grant", "the code was used already, so the tokens it gave are revoked");
-  }
+  };
+  if (row.grant_id) return reused(row.grant_id);
   const redirect = p.get("redirect_uri");
   if (row.redirect_given ? redirect !== row.redirect_uri : redirect !== null && redirect !== row.redirect_uri) {
     return tokenError("invalid_grant", "redirect_uri is not the one the code was given for");
@@ -504,23 +510,22 @@ async function exchange(env: Env, client: ClientRow, p: URLSearchParams): Promis
   }
   if (!(await activeUser(env, row.user_id))) return tokenError("invalid_grant", "this person can no longer use this Cloudmail");
   const grantId = newId("mc");
-  // Whoever sets grant_id first has the code; a second request at the same moment finds it taken.
-  const claimed = await env.DB.prepare("UPDATE mcp_codes SET grant_id = ? WHERE hash = ? AND grant_id IS NULL").bind(grantId, key).run();
-  if (!claimed.meta.changes) return tokenError("invalid_grant", "the code was used already");
   const tokens = await issue(env, grantId, now);
-  await env.DB.batch([
-    env.DB.prepare("INSERT INTO mcp_grants (id, user_id, client_id, redirect_uri, scope, created_at, used_at) VALUES (?, ?, ?, ?, ?, ?, ?)").bind(
-      grantId,
-      row.user_id,
-      client.id,
-      row.redirect_uri,
-      row.scope,
-      now,
-      now,
-    ),
+  // Whoever sets grant_id first has the code, and keeps its grant and tokens in the same batch: a second request
+  // finds the code free, or taken with a grant there to revoke, never taken by a grant still to come.
+  const [claimed] = await env.DB.batch([
+    env.DB.prepare("UPDATE mcp_codes SET grant_id = ? WHERE hash = ? AND grant_id IS NULL").bind(grantId, key),
+    env.DB.prepare(
+      `INSERT INTO mcp_grants (id, user_id, client_id, redirect_uri, scope, created_at, used_at)
+       SELECT grant_id, user_id, client_id, redirect_uri, scope, ?, ? FROM mcp_codes WHERE hash = ? AND grant_id = ?`,
+    ).bind(now, now, key, grantId),
     ...tokens.statements,
     ...prune(env, now),
   ]);
+  if (!claimed.meta.changes) {
+    const taken = await env.DB.prepare("SELECT grant_id FROM mcp_codes WHERE hash = ?").bind(key).first<{ grant_id: string | null }>();
+    return reused(taken?.grant_id);
+  }
   return tokenResponse(tokens);
 }
 

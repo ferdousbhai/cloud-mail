@@ -311,6 +311,28 @@ test("a code is traded once, for its app, its verifier and its redirect URI; a s
   expect((await tokenRequest(env, { grant_type: "refresh_token", refresh_token: got.body.refresh_token, client_id: app })).body.error).toBe("invalid_grant");
 });
 
+test("a code traded twice at once leaves no connection, whichever trade finishes first", async () => {
+  const app = (await register(env)).body.client_id;
+  const { verifier, challenge } = await pkce();
+  const cookie = await owner();
+  const code = (await decide(env, cookie, (await consentPage(env, cookie, authorizePath(app, challenge))).request)).searchParams.get("code")!;
+  const trade = () => tokenRequest(env, { grant_type: "authorization_code", code, redirect_uri: REDIRECT, client_id: app, code_verifier: verifier });
+
+  // The first trade is held just before it keeps its grant, and the second is made and answered meanwhile.
+  const db1 = env.DB as unknown as { batch: (s: { sql: string }[]) => Promise<unknown> };
+  const batch = db1.batch;
+  let second: ReturnType<typeof trade> | null = null;
+  db1.batch = async (stmts) => {
+    if (!second && stmts.some((s) => s.sql.includes("INSERT INTO mcp_grants"))) await (second = trade());
+    return batch(stmts);
+  };
+  const answers = [await trade(), await second!];
+  expect(answers.map((a) => a.body.error).filter(Boolean)).toEqual(["invalid_grant"]);
+  for (const a of answers) if (a.body.access_token) expect((await initialize(a.body.access_token)).status).toBe(401);
+  expect(db.query("SELECT COUNT(*) AS n FROM mcp_grants").get()).toEqual({ n: 0 });
+  expect(db.query("SELECT COUNT(*) AS n FROM mcp_tokens").get()).toEqual({ n: 0 });
+});
+
 test("a code lasts two minutes", async () => {
   const app = (await register(env)).body.client_id;
   const { verifier, challenge } = await pkce();
