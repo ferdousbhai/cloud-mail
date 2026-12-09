@@ -17,22 +17,15 @@ dirs = "7.0.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.151", features = ["preserve_order"] }
 toml = "1.1.6"
-ureq = { version = "3", features = ["json"] }
+ureq = { version = "3.6", features = ["json"] }
 urlencoding = "2.1.3"
 base64 = "0.23.1"
-# `cloudmail watch`'s WebSocket to the worker: the protocol alone, over the rustls (ring) and webpki-roots ureq
+# `cloudmail watch`'s WebSocket to the worker: the protocol alone, over the rustls (aws-lc-rs) and webpki-roots ureq
 # already builds.
 tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 webpki-roots = "1"
 
 [profile.release]
 lto = "thin"
 strip = true
-
-# ureq 3.4.2 hands a timed socket read's EINTR straight back as an error. A child spawned on
-# another thread (the app's notify-send) can route its SIGCHLD to the thread waiting on the worker, failing
-# that request with "Interrupted system call". Fixed upstream in algesten/ureq#1205, not yet
-# released; drop this once a ureq release after 3.4.2 includes it.
-[patch.crates-io]
-ureq = { git = "https://github.com/algesten/ureq", rev = "0ebb046e1cf269592f9edb3a55f489d508f47a1d" }

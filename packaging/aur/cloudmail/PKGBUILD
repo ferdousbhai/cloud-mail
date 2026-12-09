@@ -11,7 +11,7 @@ license=('MIT' 'ISC')  # ISC: the Lucide icons compiled into cloudmail-gtk (THIR
 depends=('gtk4' 'webkitgtk-6.0' 'glib2' 'gcc-libs' 'glibc' 'org.freedesktop.secrets')
 makedepends=('cargo')
 checkdepends=('dbus')  # the CLI tests' private session bus
-options=('!debug' '!lto')  # makepkg's C LTO breaks ring's assembly objects
+options=('!debug' '!lto')  # makepkg's C LTO leaves aws-lc's objects (rustls's crypto) unlinkable
 optdepends=(
   'npm: deploying the worker with `cloudmail setup`'
   'libnotify: new-mail notifications in the desktop app'

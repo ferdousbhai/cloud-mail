@@ -422,7 +422,7 @@ fn random_token() -> CliResult<String> {
 }
 
 fn sha256_hex(s: &str) -> String {
-    let digest = ring::digest::digest(&ring::digest::SHA256, s.as_bytes());
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, s.as_bytes());
     digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
