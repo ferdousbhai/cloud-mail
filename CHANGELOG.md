@@ -5,6 +5,9 @@ What changed since the last release, for its notes: the notes themselves are the
 
 ## Unreleased
 
+- The Deploy to Cloudflare page names the app and what it uses: `worker/package.json` gains a `cloudflare` block
+  (label Cloudmail; Workers, D1, R2, Durable Objects, Email Routing, Email Sending and Access).
+
 - A reply whose In-Reply-To and References are gone (some clients and forwarders drop them) joins its conversation by
   subject: a thread to the same mailbox with a message in the last 7 days, the same subject once every `Re:`, `Fwd:`,
   `Fw:`, `AW:` and `SV:` is gone (case ignored), and the sender already in it. Never for a subject under 5

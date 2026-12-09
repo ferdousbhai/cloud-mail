@@ -2,6 +2,10 @@
   "name": "cloud-mail-worker",
   "private": true,
   "type": "module",
+  "cloudflare": {
+    "label": "Cloudmail",
+    "products": ["Workers", "D1", "R2", "Durable Objects", "Email Routing", "Email Sending", "Access"]
+  },
   "scripts": {
     "deploy": "cf deploy",
     "types": "cf workers types",
