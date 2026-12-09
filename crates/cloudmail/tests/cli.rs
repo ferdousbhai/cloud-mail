@@ -2279,95 +2279,333 @@ fn a_current_worker_s_not_found_is_not_an_older_worker() {
     }
 }
 
-#[test]
-fn web_enable_puts_access_in_front_and_keeps_its_policy_in_step() {
+/// A worker directory as setup leaves it (its install.json given), and a stand-in cf in it that keeps what it is asked
+/// (cf.log), what it is given on stdin (cf.stdin) and answers with `answers`, a shell `case` on its arguments.
+fn worker_dir(name: &str, install: &str, answers: &str) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
-    let m = mock(|r| match (r.method.as_str(), r.path.as_str()) {
-        ("GET", "/api/web/logins") => ok(json!({ "logins": [
-            { "email": "me@example.org", "user": "owner", "source": "mailbox" },
-            { "email": "sara@gmail.com", "user": "sara", "source": "login" },
-        ] })),
-        ("PUT", "/api/web/logins/sara%40gmail.com") => ok(json!({ "ok": true })),
-        _ => default_handler(r),
-    });
-    // A worker directory as setup leaves it, and a stand-in cf that keeps what it is asked and answers as Cloudflare.
-    let dir = std::env::temp_dir().join(format!("cloudmail-web-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("cloudmail-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("node_modules")).unwrap();
     std::fs::write(dir.join("node_modules/.package-lock.json"), "{}").unwrap();
     std::fs::write(dir.join("cloudflare.config.ts"), "").unwrap();
-    std::fs::write(
-        dir.join("install.json"),
-        r#"{"name":"cloudmail","database":{"name":"cloudmail","id":"d1"},"bucket":"cloudmail"}"#,
-    )
-    .unwrap();
+    std::fs::write(dir.join("install.json"), install).unwrap();
     let cf = dir.join("cf");
     std::fs::write(
         &cf,
-        r#"#!/bin/sh
-printf '%s\n' "$*" >> "$(dirname "$0")/cf.log"
-case "$*" in
-  "zero-trust organization get") echo '{"auth_domain":"team.cloudflareaccess.com"}' ;;
-  "zero-trust access policies create"*) echo '{"id":"pol-1"}' ;;
-  "zero-trust access applications create"*) echo '{"id":"app-1","aud":"aud-1"}' ;;
-  *) echo '{}' ;;
-esac
-"#,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$(dirname \"$0\")/cf.log\"\n[ -t 0 ] || cat >> \"$(dirname \"$0\")/cf.stdin\"\ncase \"$*\" in\n{answers}\n  *) echo '{{}}' ;;\nesac\n"
+        ),
     )
     .unwrap();
     std::fs::set_permissions(&cf, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let (cf, wd) = (cf.to_str().unwrap(), dir.to_str().unwrap());
+    dir
+}
+
+fn read(dir: &std::path::Path, file: &str) -> String {
+    std::fs::read_to_string(dir.join(file)).unwrap_or_default()
+}
+
+#[test]
+fn web_enable_takes_access_away_and_says_how_to_make_the_oauth_client() {
+    let m = mock(|r| match (r.method.as_str(), r.path.as_str()) {
+        ("GET", "/api/web/signin") => ok(json!({ "cloudflare": null, "google": null })),
+        _ => default_handler(r),
+    });
+    // An install whose web client an older cloudmail put behind Cloudflare Access.
+    let dir = worker_dir(
+        "web-enable",
+        r#"{"name":"cloudmail","database":{"name":"cloudmail","id":"d1"},"bucket":"cloudmail","web":{"host":"mail.example.org","teamDomain":"https://team.cloudflareaccess.com","aud":"aud-1","appId":"app-1","policyId":"pol-1"}}"#,
+        r#"  "zero-trust access applications list") echo '[{"id":"app-1","name":"Cloudmail","domain":"mail.example.org"},{"id":"app-2","name":"Cloudmail","domain":"intranet.example.org"},{"id":"app-3","name":"Wiki","domain":"wiki.example.org"}]' ;;
+  "zero-trust access policies list") echo '[{"id":"pol-1","name":"Cloudmail web sign-in"},{"id":"pol-2","name":"Staff"}]' ;;"#,
+    );
+    let (cf, wd) = (dir.join("cf"), dir.to_str().unwrap().to_string());
+    let cf = cf.to_str().unwrap();
 
     let v = json_out(&cloudmail(
         &m,
-        &["web", "enable", "Mail.Example.org", "--cf", cf, "--worker-dir", wd],
+        &["web", "enable", "Mail.Example.org", "--cf", cf, "--worker-dir", &wd],
         None,
     ));
     assert_eq!(v["ok"], true, "{v}");
     assert_eq!(v["data"]["url"], "https://mail.example.org/");
-    let install: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("install.json")).unwrap()).unwrap();
+    let install: Value = serde_json::from_str(&read(&dir, "install.json")).unwrap();
     assert_eq!(
         install["web"],
-        json!({ "host": "mail.example.org", "teamDomain": "https://team.cloudflareaccess.com", "aud": "aud-1", "appId": "app-1", "policyId": "pol-1" })
+        json!({ "host": "mail.example.org" }),
+        "nothing of Access is kept"
     );
     assert_eq!(install["database"]["id"], "d1", "the rest of the install stays");
-    let log = std::fs::read_to_string(dir.join("cf.log")).unwrap();
-    assert!(log.contains(r#"policies create --body {"name":"Cloudmail web sign-in","decision":"allow","include":[{"email":{"email":"me@example.org"}},{"email":{"email":"sara@gmail.com"}}]"#), "{log}");
+    let log = read(&dir, "cf.log");
     assert!(
-        log.contains(r#""domain":"mail.example.org""#) && log.contains(r#""policies":[{"id":"pol-1","precedence":1}]"#),
+        log.contains("zero-trust access applications delete app-1 --force\n"),
         "{log}"
     );
-    assert!(log.lines().last() == Some("deploy"), "{log}");
+    assert!(
+        log.contains("zero-trust access policies delete pol-1 --force\n"),
+        "{log}"
+    );
+    assert!(
+        !log.contains("app-2") && !log.contains("app-3") && !log.contains("pol-2"),
+        "only what cloudmail made goes: {log}"
+    );
+    assert!(!log.contains("create"), "{log}");
+    assert_eq!(log.lines().last(), Some("deploy"), "{log}");
+    assert_eq!(
+        v["data"]["removed"],
+        json!([
+            "Access application Cloudmail (mail.example.org)",
+            "Access policy Cloudmail web sign-in"
+        ])
+    );
+    // No Cloudflare sign-in yet: the steps that make its OAuth client.
+    let next = v["data"]["next"].as_array().unwrap();
+    assert!(
+        next.iter()
+            .any(|s| s == "Redirect URL: https://mail.example.org/auth/callback"),
+        "{v}"
+    );
+    let text = String::from_utf8(
+        cloudmail(
+            &m,
+            &[
+                "web",
+                "enable",
+                "mail.example.org",
+                "--cf",
+                cf,
+                "--worker-dir",
+                &wd,
+                "--styled",
+            ],
+            None,
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert!(
+        text.contains("Manage Account → OAuth clients → Create client"),
+        "{text}"
+    );
+    assert!(text.contains("cloudmail web cloudflare --client-id"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
 
-    // Giving an address updates the same policy, not a new one.
+#[test]
+fn web_cloudflare_lets_in_the_cloudflare_user_cf_is_signed_in_as() {
+    let m = mock(|r| match (r.method.as_str(), r.path.as_str()) {
+        ("PUT", "/api/web/signin") if r.body.get("cloudflare_client_id") == Some(&json!("old-worker")) => {
+            (404, br#"{"error":"not found"}"#.to_vec(), "application/json")
+        }
+        ("PUT", "/api/web/signin") => ok(json!({
+            "cloudflare": { "client_id": r.body["cloudflare_client_id"], "admin_id": r.body["admin_cloudflare_id"] },
+            "google": null,
+        })),
+        _ => default_handler(r),
+    });
+    let dir = worker_dir(
+        "web-cloudflare",
+        r#"{"name":"cloudmail","database":{"name":"cloudmail","id":"d1"},"bucket":"cloudmail","web":{"host":"mail.example.org"}}"#,
+        r#"  "user get") echo '{"id":"cf-user-9","email":"me@example.org"}' ;;"#,
+    );
+    let (cf, wd) = (dir.join("cf"), dir.to_str().unwrap().to_string());
+    let cf = cf.to_str().unwrap();
+    let v = json_out(&cloudmail(
+        &m,
+        &[
+            "web",
+            "cloudflare",
+            "--client-id",
+            "cid-1",
+            "--cf",
+            cf,
+            "--worker-dir",
+            &wd,
+        ],
+        None,
+    ));
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["data"]["admin_id"], "cf-user-9");
+    let put = requests(&m).into_iter().find(|r| r.method == "PUT").unwrap();
+    assert_eq!(
+        put.body,
+        json!({ "cloudflare_client_id": "cid-1", "admin_cloudflare_id": "cf-user-9" })
+    );
+    assert_eq!(read(&dir, "cf.log"), "user get\n");
+
+    // Told whom: cf isn't asked.
     std::fs::remove_file(dir.join("cf.log")).unwrap();
     let v = json_out(&cloudmail(
         &m,
         &[
             "web",
-            "allow",
-            "Sara@Gmail.com",
-            "--user",
-            "sara",
+            "cloudflare",
+            "--client-id",
+            "cid-1",
+            "--user-id",
+            "cf-user-7",
             "--cf",
             cf,
             "--worker-dir",
-            wd,
+            &wd,
         ],
         None,
     ));
+    assert_eq!(v["data"]["admin_id"], "cf-user-7", "{v}");
+    assert_eq!(read(&dir, "cf.log"), "");
+
+    assert_fails!(
+        cloudmail(
+            &m,
+            &[
+                "web",
+                "cloudflare",
+                "--client-id",
+                "a b",
+                "--cf",
+                cf,
+                "--worker-dir",
+                &wd
+            ],
+            None
+        ),
+        "usage"
+    );
+    let o = cloudmail(
+        &m,
+        &[
+            "web",
+            "cloudflare",
+            "--client-id",
+            "old-worker",
+            "--cf",
+            cf,
+            "--worker-dir",
+            &wd,
+        ],
+        None,
+    );
+    assert_fails!(o, "unavailable");
+    assert_eq!(json_out(&o)["error"]["code"], "worker_outdated");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn web_google_takes_its_secret_from_stdin_never_the_command_line() {
+    let m = mock(|r| match (r.method.as_str(), r.path.as_str()) {
+        ("PUT", "/api/web/signin") => ok(json!({
+            "cloudflare": null,
+            "google": if r.body["google_client_id"] == "" { Value::Null } else { json!({ "client_id": r.body["google_client_id"], "secret_set": true }) },
+        })),
+        _ => default_handler(r),
+    });
+    let dir = worker_dir(
+        "web-google",
+        r#"{"name":"cloudmail","database":{"name":"cloudmail","id":"d1"},"bucket":"cloudmail","web":{"host":"mail.example.org"}}"#,
+        r#"  "workers secrets list --worker cloudmail") echo '[{"name":"API_TOKEN","type":"secret_text"},{"name":"GOOGLE_CLIENT_SECRET","type":"secret_text"}]' ;;"#,
+    );
+    let (cf, wd) = (dir.join("cf"), dir.to_str().unwrap().to_string());
+    let cf = cf.to_str().unwrap();
+
+    // Nothing on stdin: nothing set.
+    assert_fails!(
+        cloudmail(
+            &m,
+            &["web", "google", "--client-id", "g-1", "--cf", cf, "--worker-dir", &wd],
+            None
+        ),
+        "usage"
+    );
+    assert_eq!(read(&dir, "cf.log"), "");
+
+    let v = json_out(&cloudmail(
+        &m,
+        &["web", "google", "--client-id", "g-1", "--cf", cf, "--worker-dir", &wd],
+        Some("GOCSPX-s3cret\n"),
+    ));
     assert_eq!(v["ok"], true, "{v}");
-    assert!(
+    let log = read(&dir, "cf.log");
+    assert_eq!(
+        log,
+        "workers secrets update GOOGLE_CLIENT_SECRET --worker cloudmail --body @/dev/stdin\n"
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&read(&dir, "cf.stdin")).unwrap(),
+        json!({ "name": "GOOGLE_CLIENT_SECRET", "type": "secret_text", "text": "GOCSPX-s3cret" })
+    );
+    assert!(!v.to_string().contains("s3cret"), "the secret is never printed: {v}");
+    let puts: Vec<Value> = requests(&m)
+        .into_iter()
+        .filter(|r| r.method == "PUT")
+        .map(|r| r.body)
+        .collect();
+    assert_eq!(puts, vec![json!({ "google_client_id": "g-1" })]);
+
+    // Off: the client first, then the secret.
+    std::fs::remove_file(dir.join("cf.log")).unwrap();
+    let v = json_out(&cloudmail(
+        &m,
+        &["web", "google", "--remove", "--cf", cf, "--worker-dir", &wd],
+        None,
+    ));
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(
+        read(&dir, "cf.log"),
+        "workers secrets list --worker cloudmail\nworkers secrets delete GOOGLE_CLIENT_SECRET --worker cloudmail --force\n"
+    );
+    assert_eq!(
         requests(&m)
-            .iter()
-            .any(|r| r.method == "PUT" && r.body == json!({ "user": "sara" }))
+            .into_iter()
+            .filter(|r| r.method == "PUT")
+            .map(|r| r.body)
+            .next_back(),
+        Some(json!({ "google_client_id": "" }))
     );
-    let log = std::fs::read_to_string(dir.join("cf.log")).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn web_allow_gives_a_google_account_to_a_user_and_status_shows_who_signs_in_how() {
+    let m = mock(|r| match (r.method.as_str(), r.path.as_str()) {
+        ("PUT", "/api/web/logins/sara%40gmail.com") => ok(json!({ "ok": true })),
+        ("DELETE", "/api/web/logins/sara%40gmail.com") => ok(json!({ "ok": true })),
+        ("GET", "/api/web/logins") => {
+            ok(json!({ "logins": [{ "email": "sara@gmail.com", "user": "sara", "source": "google" }] }))
+        }
+        ("GET", "/api/web/signin") => ok(json!({
+            "cloudflare": { "client_id": "cid-1", "admin_id": "cf-user-9" },
+            "google": { "client_id": "g-1", "secret_set": true },
+        })),
+        _ => default_handler(r),
+    });
+    let v = json_out(&cloudmail(&m, &["web", "allow", "Sara@Gmail.com", "sara"], None));
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(
+        v["data"],
+        json!({ "email": "sara@gmail.com", "user": "sara", "google": true })
+    );
+    assert!(requests(&m).iter().any(|r| r.method == "PUT"
+        && r.path == "/api/web/logins/sara%40gmail.com"
+        && r.body == json!({ "user": "sara" })));
+    let v = json_out(&cloudmail(&m, &["web", "remove", "sara@gmail.com"], None));
+    assert_eq!(v["ok"], true, "{v}");
+
+    let dir = worker_dir(
+        "web-status",
+        r#"{"name":"cloudmail","database":{"name":"cloudmail","id":"d1"},"bucket":"cloudmail","web":{"host":"mail.example.org"}}"#,
+        "",
+    );
+    let wd = dir.to_str().unwrap().to_string();
+    let v = json_out(&cloudmail(&m, &["web", "status", "--worker-dir", &wd], None));
+    assert_eq!(v["data"]["host"], "mail.example.org", "{v}");
+    assert_eq!(v["data"]["signin"]["cloudflare"]["admin_id"], "cf-user-9");
+    let text =
+        String::from_utf8(cloudmail(&m, &["web", "status", "--worker-dir", &wd, "--styled"], None).stdout).unwrap();
     assert!(
-        log.starts_with("zero-trust access policies update pol-1 --body"),
-        "{log}"
+        text.contains("the admin is Cloudflare user cf-user-9 (admin)"),
+        "{text}"
     );
-    assert_eq!(log.lines().count(), 1, "{log}");
+    assert!(text.contains("Google      client g-1"), "{text}");
+    assert!(text.contains("sara@gmail.com  sara"), "{text}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

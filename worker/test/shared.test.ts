@@ -1,6 +1,5 @@
 import { Database } from "bun:sqlite";
 import { beforeEach, expect, test } from "bun:test";
-import { userForLogin, webLogins } from "../src/extras";
 import { handleEmail } from "../src/ingest";
 import { NOTICE } from "../src/watchers";
 import type { FakeSocket } from "./runtime";
@@ -294,12 +293,4 @@ test("purging a member keeps a mailbox others share, and removing it removes it 
   await share(SUPPORT, "bob");
   expect((await api(OWNER_TOKEN, "DELETE", `/api/mailboxes/${encodeURIComponent(SUPPORT)}`)).status).toBe(200);
   expect(db.query("SELECT COUNT(*) AS n FROM mailbox_members WHERE email = ?").get(SUPPORT)).toEqual({ n: 0 });
-});
-
-test("a shared mailbox's address signs in to the web client as nobody", async () => {
-  await invite("sara", SARA);
-  expect((await userForLogin(env, SUPPORT))?.name).toBe("owner");
-  await share(SUPPORT, "sara");
-  expect(await userForLogin(env, SUPPORT)).toBeNull();
-  expect((await webLogins(env)).map((l) => l.email)).toEqual([ME, SARA]);
 });

@@ -336,23 +336,42 @@ needs `cloudmail` instead.
 
 ## Web client
 
-Your mail in a browser, on a computer or a phone, served by your own worker at a host of yours and closed to everyone
-Cloudflare Access doesn't let through:
+Your mail in a browser, on a computer or a phone, served by your own worker at a host of yours. The worker signs
+people in itself: you with your Cloudflare account, everyone else with a Google account you gave them.
 
 ```sh
 cloudmail web enable mail.yourdomain.com --dry-run   # what it would do
-cloudmail web enable mail.yourdomain.com             # creates the Access application and policy, deploys the worker
-cloudmail web allow sam@gmail.com --user sam         # optional: another address that signs in as sam
-cloudmail web status                                 # the host, and who may sign in
+cloudmail web enable mail.yourdomain.com             # serves it there, deploys the worker, says how to sign in
+cloudmail web cloudflare --client-id <ID>            # you sign in with Cloudflare, through your own OAuth client
+cloudmail web google --client-id <ID> < secret.txt   # optional: others sign in with Google
+cloudmail web allow sam@gmail.com sam                # that Google account opens sam's mail
+cloudmail web status                                 # the host, how people sign in, and which Google accounts
 ```
 
-Access lets in each user's own mailbox addresses (Cloudflare emails a one-time code there; any login method set up
-in your Zero Trust team works too) and the addresses given with `web allow`; `cloudmail user invite` and
-`user revoke` rewrite its policy, and `cloudmail web sync` does it by hand. The worker checks Access's signed token
-itself on every request (signature against your team's keys, the application's AUD tag, expiry) and opens only the
-signed-in person's mail. It needs a Zero Trust team on the account (free; choose its name once under *Zero Trust*
-in the dashboard). Run without a browser login, the token also needs **Account**: Access: Apps and Policies (Edit),
-Access: Organizations, Identity Providers, and Groups (Read); **Zone**: Workers Routes (Edit) for the host's zone.
+**You** sign in with your Cloudflare account, through an OAuth client you make once in the Cloudflare dashboard
+(no API makes one): *Manage Account* → *OAuth clients* → *Create client*, with response types *Code* and *ID Token*,
+grant type *Authorization Code*, token endpoint authentication *None (PKCE)*, redirect URL
+`https://mail.yourdomain.com/auth/callback` and any one read scope, such as *User Details Read*. `web enable` prints
+these steps until it's done. `cloudmail web cloudflare --client-id <ID>` then records it, and records the Cloudflare
+user `cf` is signed in as (from Cloudflare's `/user`): an id token from that client whose subject is anyone else is
+refused, the page says which user it was, and the worker logs it. A client made in the dashboard is private to your
+account: only its members can sign in through it at all.
+
+**Everyone else** signs in with Google, through a Google OAuth client of yours (a *Web application*, its authorized
+redirect URI `https://mail.yourdomain.com/auth/callback`): `cloudmail web google --client-id <ID>` reads its secret
+from stdin and keeps it as the Worker secret `GOOGLE_CLIENT_SECRET`, never in D1, a command line or a log
+(`--remove` turns it off). Each Google account opens the mail of the user `cloudmail web allow <email> <user>` gave it
+to; Google must have verified the address.
+
+The worker checks every id token itself (RS256 against the provider's published keys, its issuer, your client as its
+audience, its expiry and the nonce of that sign-in, with PKCE and a state for the code), then gives the browser a
+session for a day: an `HttpOnly`, `Secure`, `SameSite=Lax` `__Host-` cookie signed with a key the worker made for
+itself, naming a session kept in D1. *Sign out* ends it in the worker; so do `cloudmail user revoke`, `web remove`
+of that Google account, and a change to the Cloudflare user recorded for you. Nothing runs in front of the host:
+`web enable` deletes the Cloudflare Access application and policy an older cloudmail put there, and says so. Run
+without a browser login, the token needs **Zone**: Workers Routes (Edit) for the host's zone, **User**: User Details
+(Read) for `web cloudflare`, and, to take away what an older cloudmail made, **Account**: Access: Apps and Policies
+(Edit).
 
 What it has, from HEY and Gmail:
 
@@ -496,8 +515,8 @@ What it doesn't do (yet), so you know before you move a domain:
   aarch64; the CLI runs on other Linux systems too. Both keep their token in a Secret Service
   keyring, which macOS and Windows don't have.
 - **No mobile app.** On a phone, use the [web client](#web-client) (it installs to the home screen) or
-  `--forward-to` a copy to an inbox you already use there. The web client needs a host on one of your domains and a
-  Zero Trust team.
+  `--forward-to` a copy to an inbox you already use there. The web client needs a host on one of your domains and an
+  OAuth client you make in the Cloudflare dashboard; people other than you need a Google account.
 - **Sending needs Cloudflare's Workers Paid plan** (about $5/month, 3,000 emails/month included,
   then $0.35 per 1,000). Receiving works on the free plan, and so does `cloudmail watch`'s push (its Durable
   Object keeps its data in SQLite, the kind the free plan has: 100,000 requests a day, which a few people's mail
@@ -539,9 +558,11 @@ What it doesn't do (yet), so you know before you move a domain:
   blocked and links opened in your browser. The web client has the worker strip scripts, handlers, forms and
   frames from it and shows it in a sandboxed frame under its own Content Security Policy, with remote images off
   until asked.
-- The web client trusts nobody Cloudflare Access hasn't signed in: the worker verifies the Access token on every
-  request, and a sign-in address that is nobody's mailbox or given login sees nothing. Its writes need a same-origin
-  request with a header a form can't send.
+- The web client lets in nobody but you, signed in to your Cloudflare account through your own private OAuth client,
+  and the Google accounts you gave to someone with `web allow`: the worker verifies each sign-in's id token itself
+  (signature, issuer, audience, expiry, nonce; PKCE and state for the code), and a session is a signed cookie naming
+  a row in D1 that sign-out, `user revoke` and `web remove` delete. A mailbox's address signs nobody in. Its writes
+  need a same-origin request with a header a form can't send.
 - Screening trusts the `From` address only when its domain authenticated the message: DMARC, or,
   for domains without a DMARC policy, DKIM or SPF aligned with the From domain (the same test DMARC
   applies). Mail from a domain with no working SPF or DKIM therefore waits in the Screener each time.

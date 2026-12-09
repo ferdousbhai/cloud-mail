@@ -101,6 +101,27 @@ pub fn prompt(question: &str) -> CliResult<String> {
     Ok(answer.trim().to_string())
 }
 
+/// Reads a line from the terminal after a prompt, without showing what is typed (a secret).
+pub fn prompt_hidden(question: &str) -> CliResult<String> {
+    use std::process::{Command, Stdio};
+    let stty = |arg: &str| {
+        Command::new("stty")
+            .arg(arg)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    let hidden = stty("-echo");
+    let answer = prompt(question);
+    if hidden {
+        stty("echo");
+        eprintln!();
+    }
+    answer
+}
+
 /// Asks a yes/no question at the terminal; anything but y/yes is no.
 pub fn ask_yes(question: &str) -> CliResult<bool> {
     let answer = prompt(&format!("{question} [y/N]"))?;

@@ -4,7 +4,7 @@
   "type": "module",
   "cloudflare": {
     "label": "Cloudmail",
-    "products": ["Workers", "D1", "R2", "Durable Objects", "Email Routing", "Email Sending", "Access"]
+    "products": ["Workers", "D1", "R2", "Durable Objects", "Email Routing", "Email Sending"]
   },
   "scripts": {
     "deploy": "cf deploy",

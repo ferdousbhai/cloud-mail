@@ -2,15 +2,16 @@
  * The web client on this machine, with made-up mail: `bun --preload ./test/runtime.ts dev/web-preview.ts [port]`
  * (default 8788), then open
  * http://localhost:<port>/. The Worker's own code answers, over an in-memory D1 and R2 (test/support.ts) holding
- * the made-up mail, and a stand-in Cloudflare Access (test/access.ts) signs every request in as the address in
- * CLOUDMAIL_PREVIEW_AS (default alex@example.org), as Access would at the edge. Nothing is sent: the Email Service is a
- * stand-in that keeps what it is given. Nothing here touches a Cloudflare account.
+ * the made-up mail, signed in as the admin, whose mailbox is CLOUDMAIL_PREVIEW_AS (default alex@example.org). Signing
+ * out shows the real sign-in page; its Cloudflare button signs straight back in here, where no Cloudflare is asked.
+ * Nothing is sent: the Email Service is a stand-in that keeps what it is given. Nothing here touches a Cloudflare
+ * account.
  */
 import { Database } from "bun:sqlite";
 import { deflateSync } from "node:zlib";
 import { handleEmail } from "../src/ingest";
 import worker from "../src/index";
-import { accessTeam, AUD, TEAM } from "../test/access";
+import { createSession } from "../src/signin";
 import { addMailbox, d1, migrate, r2, request, watchers } from "../test/support";
 
 const port = Number(process.argv[2] ?? 8788);
@@ -20,7 +21,8 @@ migrate(db);
 addMailbox(db, me, { name: "Alex Rivera" });
 addMailbox(db, "support@example.org", { name: "Example Support", screen: false, position: 1 });
 
-const team = await accessTeam();
+// The admin's sign-in, as set up by `cloudmail web cloudflare`; the preview stands in for Cloudflare itself.
+db.run("UPDATE web_signin SET cloudflare_client_id = 'preview-client', admin_cloudflare_id = 'preview-admin'");
 // The Durable Object's stand-in (test/runtime.ts, preloaded): notices go nowhere a browser can hear, so the page polls.
 const ns = watchers();
 const env = {
@@ -30,8 +32,6 @@ const env = {
   API_TOKEN: "preview-token",
   EMAIL: { send: async () => ({ messageId: `${crypto.randomUUID()}@preview.invalid` }) },
   WEB_HOST: "localhost",
-  ACCESS_TEAM_DOMAIN: TEAM,
-  ACCESS_AUD: AUD,
 } as unknown as Env;
 
 const HOUR = 3_600_000;
@@ -165,16 +165,26 @@ await owner("POST", "/api/drafts", { to: ["Sam Okafor <sam@okafor.example>"], su
 const club = db.query("SELECT id, from_email FROM messages WHERE thread_id = ? ORDER BY date DESC LIMIT 1").get(threadOf("Book club: next pick")) as { id: string; from_email: string };
 await owner("POST", "/api/drafts", { to: [club.from_email], subject: "Re: Book club: next pick", text: "Count me in. I'll bring the second copy.", reply_to_message_id: club.id });
 
+/** The preview's one browser session, as the cookie the Worker set (http://localhost can't keep a __Host- cookie). */
+let session: string | null = (await createSession(env, "owner", "cloudflare", "preview-admin")).split(";")[0];
+
 Bun.serve({
   port,
   hostname: "127.0.0.1",
   async fetch(req) {
-    // Access, at the edge: every request arrives signed in.
+    const url = new URL(req.url);
+    // Cloudflare's sign-in, stood in for: the admin is back at once.
+    if (url.pathname === "/auth/login" && url.searchParams.get("with") === "cloudflare") {
+      session = (await createSession(env, "owner", "cloudflare", "preview-admin")).split(";")[0];
+      return new Response(null, { status: 303, headers: { location: "/" } });
+    }
     const signed = new Request(req, { headers: new Headers(req.headers) });
-    signed.headers.set("cf-access-jwt-assertion", await team.token({ email: me }));
+    if (session) signed.headers.set("cookie", session);
     const waits: Promise<unknown>[] = [];
     const ctx = { waitUntil: (p: Promise<unknown>) => void waits.push(p), passThroughOnException() {}, exports: { Watchers: ns } } as unknown as ExecutionContext;
-    return worker.fetch(signed, env, ctx);
+    const res = await worker.fetch(signed, env, ctx);
+    if (url.pathname === "/auth/logout" && res.ok) session = null;
+    return res;
   },
 });
 console.log(`Cloudmail web preview: http://localhost:${port}/ (signed in as ${me})`);

@@ -78,6 +78,7 @@ const PATHS = {
   label: "M2 11V4h7l8 8-7 7z M5.5 7.5h.01 M13 4l8 8-7 7",
   forward: "M15 14l5-5-5-5 M20 9H9a5 5 0 0 0-5 5v4",
   plus: "M12 5v14 M5 12h14",
+  signout: "M9 21H5V3h4 M16 17l5-5-5-5 M21 12H9",
 };
 /** @param {keyof typeof PATHS} name */
 function icon(name) {
@@ -140,7 +141,7 @@ async function api(path, { method = "GET", body } = {}) {
     res = await fetch(path, {
       method,
       credentials: "same-origin",
-      // Access sends an expired sign-in to its login page: that is a redirect we must not follow here.
+      // Nothing here redirects; should something, it is not this API's answer.
       redirect: "manual",
       headers: { "x-cloudmail": "web", ...(body === undefined ? {} : { "content-type": "application/json" }) },
       body: body === undefined ? undefined : JSON.stringify(body),
@@ -195,7 +196,8 @@ const S = {
   /** @type {{name: string, email: string}[]} */ identities: [],
   /** The user's labels, with their counts. @type {Label[]} */ labels: [],
   /** The label whose threads are listed (its ID), in the view `label`. */ label: "",
-  email: "",
+  /** Whose mail this is: the signed-in user's name. */
+  me: "",
   /** @type {(() => Promise<void>)|null} */ undo: null,
   listSeq: 0,
   threadSeq: 0,
@@ -306,9 +308,10 @@ function renderSide() {
     h(
       "div",
       { class: "who" },
-      S.email,
+      S.me ? `Signed in as ${S.me}` : "",
       h("br"),
       h("button", { class: "tool", onclick: showKeys, title: "Keyboard shortcuts (?)" }, icon("keys"), h("span", { class: "label" }, "Shortcuts")),
+      h("button", { class: "tool", onclick: signOut, title: "Sign out of Cloudmail in this browser" }, icon("signout"), h("span", { class: "label" }, "Sign out")),
     ),
   );
   const unread = c.imbox_unread || 0;
@@ -1386,6 +1389,27 @@ function showKeys() {
 }
 
 let signedOutShown = false;
+/** Ends this browser's session (the Worker forgets it), then shows the sign-in page. */
+async function signOut() {
+  if (C) {
+    // What is being written is kept first, while the session still lets it be.
+    try {
+      if (C.dirty) await save(C);
+    } catch (e) {
+      toast(`The draft couldn't be saved: ${e.message}`, { bad: true });
+      return;
+    }
+    closeCompose();
+  }
+  try {
+    await fetch("/auth/logout", { method: "POST", credentials: "same-origin", headers: { "x-cloudmail": "web" } });
+  } catch {
+    toast("Cloudmail can't be reached. Are you online?", { bad: true });
+    return;
+  }
+  location.assign("/");
+}
+
 function signedOut() {
   if (signedOutShown) return;
   signedOutShown = true;
@@ -1916,7 +1940,7 @@ async function start() {
   addEventListener("popstate", fromLocation);
   try {
     const [session, ids] = await Promise.all([api("/api/web/session"), api("/api/identities")]);
-    S.email = session.email;
+    S.me = session.user.name;
     S.identities = ids.identities;
   } catch (e) {
     toast(e.message, { bad: true });

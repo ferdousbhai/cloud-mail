@@ -7,7 +7,8 @@
 import { drafts } from "./drafts";
 import { loadMessages, readJson, THREAD_COLUMNS, type ThreadRow, threadSummary } from "./api";
 import { withLabels } from "./labels";
-import { findUser, type Caller } from "./users";
+import { CLIENT_ID_RE, signInConfig } from "./signin";
+import { findUser, type Caller, OWNER } from "./users";
 import { error, json, normalizeEmail, textToHtml } from "./util";
 
 const VIEWS = ["imbox", "feed", "paper_trail", "reply_later", "set_aside", "snoozed"] as const;
@@ -260,33 +261,13 @@ async function schedule(env: Env, u: Caller, req: Request, id: string, ctx: Exec
 
 // ---------- who may sign in to the web client ----------
 
-/**
- * Mailboxes whose address signs in as their one member. A shared mailbox's signs in as nobody: every member reads the
- * one-time codes sent there.
- */
-const OWN_MAILBOXES = "SELECT email, MIN(user_id) AS user_id FROM mailbox_members GROUP BY email HAVING COUNT(*) = 1";
-
-/** Every email that signs in as someone: their own mailboxes, and the sign-in addresses the admin gave them. */
+/** The Google addresses that sign in, and whose mail each opens. The admin signs in with Cloudflare instead. */
 export async function webLogins(env: Env) {
   const rows = await env.DB.prepare(
-    `SELECT l.email, u.name AS user, 'login' AS source FROM web_logins l JOIN users u ON u.id = l.user_id WHERE u.revoked_at IS NULL
-     UNION SELECT m.email, u.name, 'mailbox' FROM (${OWN_MAILBOXES}) m JOIN users u ON u.id = m.user_id WHERE u.revoked_at IS NULL
-       AND m.email NOT IN (SELECT email FROM web_logins)
+    `SELECT l.email, u.name AS user, 'google' AS source FROM web_logins l JOIN users u ON u.id = l.user_id WHERE u.revoked_at IS NULL
      ORDER BY 2, 1`,
   ).all<{ email: string; user: string; source: string }>();
   return rows.results;
-}
-
-/** The user a verified sign-in email opens: one given to them, else the one member of that mailbox. */
-export async function userForLogin(env: Env, email: string): Promise<Caller | null> {
-  const row = await env.DB.prepare(
-    `SELECT id, name FROM users WHERE revoked_at IS NULL AND id = COALESCE(
-       (SELECT user_id FROM web_logins WHERE email = ?1), (SELECT user_id FROM (${OWN_MAILBOXES}) WHERE email = ?1))`,
-  )
-    .bind(normalizeEmail(email))
-    .first<{ id: string; name: string }>();
-  // In the browser nobody is the admin: managing people and machines stays with the command line.
-  return row ? { id: row.id, name: row.name, admin: false, machine: null } : null;
 }
 
 const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
@@ -303,10 +284,40 @@ async function logins(env: Env, u: Caller, req: Request, email: string | null): 
   const body = await readJson<{ user?: unknown }>(req);
   const user = typeof body?.user === "string" ? await findUser(env, body.user) : null;
   if (!user) return error("user must be the name of someone here", 404);
+  if (user.id === OWNER) return error("the admin signs in with their Cloudflare account (`cloudmail web cloudflare`), not with Google");
   await env.DB.prepare("INSERT INTO web_logins (email, user_id, created_at) VALUES (?, ?, ?) ON CONFLICT (email) DO UPDATE SET user_id = excluded.user_id")
     .bind(email, user.id, Date.now())
     .run();
-  return json({ ok: true, login: { email, user: user.name, source: "login" } });
+  return json({ ok: true, login: { email, user: user.name, source: "google" } });
+}
+
+/** How the web client's sign-in is set up (`cloudmail web cloudflare|google|status`). */
+async function signIn(env: Env, u: Caller, req: Request): Promise<Response> {
+  if (!u.admin) return error("only the admin sets up sign-in", 403);
+  if (req.method === "PUT") {
+    const body = await readJson<Record<string, unknown>>(req);
+    if (!body) return error("invalid JSON");
+    const fields = ["cloudflare_client_id", "admin_cloudflare_id", "google_client_id"] as const;
+    const set = fields.filter((f) => body[f] !== undefined);
+    for (const f of set) {
+      if (typeof body[f] !== "string" || (body[f] !== "" && !CLIENT_ID_RE.test(body[f] as string))) return error(`${f} must be an ID, or "" to turn it off`);
+    }
+    if (set.includes("cloudflare_client_id") !== set.includes("admin_cloudflare_id") || !!body.cloudflare_client_id !== !!body.admin_cloudflare_id) {
+      return error("cloudflare_client_id and admin_cloudflare_id go together");
+    }
+    if (set.length) {
+      await env.DB.prepare(`UPDATE web_signin SET ${set.map((f) => `${f} = ?`).join(", ")}, updated_at = ? WHERE id = 1`)
+        .bind(...set.map((f) => body[f]), Date.now())
+        .run();
+    }
+  } else if (req.method !== "GET") {
+    return error("method not allowed", 405);
+  }
+  const c = await signInConfig(env);
+  return json({
+    cloudflare: c.cloudflare_client_id ? { client_id: c.cloudflare_client_id, admin_id: c.admin_cloudflare_id } : null,
+    google: c.google_client_id ? { client_id: c.google_client_id, secret_set: !!env.GOOGLE_CLIENT_SECRET } : null,
+  });
 }
 
 function decoded(s: string): string {
@@ -371,6 +382,7 @@ export async function extras(env: Env, u: Caller, req: Request, url: URL, ctx?: 
   if (method === "GET" && (m = path.match(/^\/api\/attachments\/([\w-]+)\/preview$/))) return preview(env, u, m[1]);
   if ((m = path.match(/^\/api\/drafts\/([\w-]+)\/schedule$/))) return schedule(env, u, req, m[1], ctx);
 
+  if (path === "/api/web/signin") return signIn(env, u, req);
   if (path === "/api/web/logins") return logins(env, u, req, null);
   if ((m = path.match(/^\/api\/web\/logins\/([^/]+)$/))) return logins(env, u, req, decoded(m[1]));
   return null;

@@ -5,8 +5,28 @@ What changed since the last release, for its notes: the notes themselves are the
 
 ## Unreleased
 
+- **The web client signs people in itself; Cloudflare Access no longer stands in front of it.** The admin signs in
+  with their Cloudflare account, through an OAuth client they make once in the dashboard (*Manage Account* → *OAuth
+  clients*; `cloudmail web enable` prints the steps): `cloudmail web cloudflare --client-id <ID>` records it and the
+  Cloudflare user `cf` is signed in as (`--user-id` to say another). Everyone else signs in with Google:
+  `cloudmail web google --client-id <ID>` reads the client's secret from stdin and keeps it as the Worker secret
+  `GOOGLE_CLIENT_SECRET` (`--remove` turns it off), and `cloudmail web allow <email> <user>` (now two words, no
+  `--user`) gives a Google account to a user. The worker checks each id token itself (signature against the
+  provider's keys, issuer, audience, expiry, nonce; PKCE and state for the code) and gives a signed `__Host-` session
+  cookie for a day, kept in D1, so *Sign out* (new in the web client, beside your name) ends it in the worker, as do
+  `cloudmail user revoke` and `web remove`. A mailbox's address no longer signs anyone in, and there are no emailed
+  codes. `cloudmail web enable` no longer makes an Access application or policy: it deletes the ones an older
+  cloudmail made (by their names, and the IDs install.json kept) and says so, and `web sync` is gone, as is the
+  Access policy upkeep `user invite`, `user revoke` and `mailbox share` did. `web status` shows the host, both
+  sign-ins (the admin's recorded Cloudflare user id marked) and the Google accounts. The Deploy button's setup page
+  asks for the OAuth client's ID in place of a second address, reads your Cloudflare user id (its sign-in asks for
+  `user-details.read` now, and nothing of Access) and no longer needs a Zero Trust team. The worker gains a D1
+  migration (0014: `web_signin`, `web_sessions`; the admin's rows in `web_logins` go); run `cloudmail setup`, then
+  `cloudmail web enable <host>` and `cloudmail web cloudflare --client-id <ID>`. Until then the web client shows a
+  sign-in page that says sign-in isn't set up.
+
 - The Deploy to Cloudflare page names the app and what it uses: `worker/package.json` gains a `cloudflare` block
-  (label Cloudmail; Workers, D1, R2, Durable Objects, Email Routing, Email Sending and Access).
+  (label Cloudmail; Workers, D1, R2, Durable Objects, Email Routing and Email Sending).
 
 - A reply whose In-Reply-To and References are gone (some clients and forwarders drop them) joins its conversation by
   subject: a thread to the same mailbox with a message in the last 7 days, the same subject once every `Re:`, `Fwd:`,
@@ -41,8 +61,7 @@ What changed since the last release, for its notes: the notes themselves are the
   `mailbox unshare` to stop; `mailbox list` shows who shares each). Every member gets their own copy of its mail,
   with their own Screener decisions, labels and read state, and may send from it; a message one of them sends from it
   shows in the others' copy of the thread too, and new mail tells every member's `cloudmail watch` and browser. A new
-  member gets the mail that comes after; the last member can't be taken off. A shared mailbox's address no longer
-  signs in to the web client as anyone, since every member reads the codes sent to it. The worker needs updating
+  member gets the mail that comes after; the last member can't be taken off. The worker needs updating
   (`cloudmail setup` again), which adds the `mailbox_members` table (D1 migration 0013). A shared mailbox's reply
   notes, like its name and screening, are the admin's to change.
 

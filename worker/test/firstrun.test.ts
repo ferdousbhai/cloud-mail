@@ -23,7 +23,8 @@ let cf: {
   routing: boolean;
   rules: unknown[];
   sendingFails: boolean;
-  team: string;
+  /** The signed-in person's Cloudflare user id; empty: the API won't say. */
+  userId: string;
   mx: string[];
 };
 
@@ -32,7 +33,7 @@ beforeEach(() => {
   migrate(db);
   env = { DB: d1(db), BUCKET: r2(), API_TOKEN: "" } as unknown as Env;
   calls = [];
-  cf = { subdomain: "alex", zoneStatus: "active", routing: false, rules: [], sendingFails: false, team: "alex.cloudflareaccess.com", mx: [] };
+  cf = { subdomain: "alex", zoneStatus: "active", routing: false, rules: [], sendingFails: false, userId: "cf-user-alex", mx: [] };
   OAUTH.clientId = "client-123";
 });
 afterEach(() => {
@@ -77,16 +78,8 @@ const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       return ok([]);
     case `POST /zones/${ZONE}/email/sending/subdomains`:
       return cf.sendingFails ? no("Email Sending requires a paid plan") : ok({ name: "example.com", enabled: true });
-    case `GET /accounts/${ACCOUNT}/access/organizations`:
-      return cf.team ? ok({ auth_domain: cf.team }) : no("not found", 404);
-    case `GET /accounts/${ACCOUNT}/access/policies`:
-      return ok([]);
-    case `POST /accounts/${ACCOUNT}/access/policies`:
-      return ok({ id: "pol1" });
-    case `GET /accounts/${ACCOUNT}/access/apps`:
-      return ok([]);
-    case `POST /accounts/${ACCOUNT}/access/apps`:
-      return ok({ id: "app1", aud: "aud-tag" });
+    case "GET /user":
+      return cf.userId ? ok({ id: cf.userId, email: "alex@example.com" }) : no("Unauthorized to access requested resource", 403);
     case `PUT /accounts/${ACCOUNT}/workers/domains`:
       return ok({ id: "dom1" });
     case `PUT /accounts/${ACCOUNT}/workers/scripts/cloudmail/secrets`:
@@ -100,7 +93,7 @@ function req(path: string, init: RequestInit = {}, origin = ORIGIN) {
 }
 
 /** Fills in the form and follows it to Cloudflare's sign-in: the redirect and the cookie. */
-async function start(form: Record<string, string> = { address: "alex@example.com", signin: "alex@gmail.com" }) {
+async function start(form: Record<string, string> = { address: "alex@example.com", client: "alex-client-1" }) {
   const res = (await req("/setup", { method: "POST", body: new URLSearchParams(form) }))!;
   return { res, cookie: (res.headers.get("set-cookie") ?? "").split(";")[0] };
 }
@@ -129,9 +122,16 @@ test("the setup page runs no script and posts only here and to Cloudflare's sign
   expect(res.headers.get("cache-control")).toBe("no-store");
 });
 
-test("the form wants two addresses, the second one readable today", async () => {
-  expect(await (await start({ address: "nope", signin: "a@b.co" })).res.text()).toContain("Enter the address you want mail at");
-  expect(await (await start({ address: "a@example.com", signin: "a@example.com" })).res.text()).toContain("Enter another address you can read today");
+test("the form wants the address, and the ID of the OAuth client the page says how to make", async () => {
+  const blank = await (await req("/setup"))!.text();
+  expect(blank).toContain("Manage Account → OAuth clients → Create client");
+  expect(blank).toContain("Token endpoint authentication: None (PKCE)");
+  expect(blank).toContain("Redirect URL: https://mail.&#60;your domain&#62;/auth/callback");
+  expect(await (await start({ address: "nope", client: "c" })).res.text()).toContain("Enter the address you want mail at");
+  const noClient = await (await start({ address: "a@example.com", client: " " })).res.text();
+  expect(noClient).toContain("Enter the client ID of the OAuth client you made");
+  // With the address known, the exact redirect URL.
+  expect(noClient).toContain("Redirect URL: https://mail.example.com/auth/callback");
   OAUTH.clientId = "";
   expect(await (await start()).res.text()).toContain("sign in to Cloudflare yet");
 });
@@ -142,7 +142,7 @@ test("mail that goes elsewhere today is asked about before anything moves", asyn
   expect(asked.res.status).toBe(200);
   expect(await asked.res.text()).toContain("gets its mail at aspmx.l.google.com today");
   expect(asked.cookie).toBe("");
-  const moved = await start({ address: "alex@example.com", signin: "alex@gmail.com", move: "yes" });
+  const moved = await start({ address: "alex@example.com", client: "alex-client-1", move: "yes" });
   expect(moved.res.status).toBe(303);
   cf.mx = ["route1.mx.cloudflare.net"];
   expect(await mxElsewhere("example.com", fakeFetch)).toBeNull();
@@ -161,6 +161,9 @@ test("sign-in goes to Cloudflare with PKCE, the state naming this Worker, and th
   expect(q.get("code_challenge_method")).toBe("S256");
   expect(q.get("scope")).toBe(OAUTH.scopes.join(" "));
   expect(q.get("scope")).not.toContain("offline");
+  // Who the person is (the web client's admin), and nothing of Cloudflare Access.
+  expect(OAUTH.scopes).toContain("user-details.read");
+  expect(OAUTH.scopes.filter((s) => s.startsWith("access-"))).toEqual([]);
   const state = q.get("state")!;
   expect(atob(state.split(".")[1].replace(/-/g, "+").replace(/_/g, "/"))).toBe(ORIGIN);
   expect(res.headers.get("set-cookie")).toContain("HttpOnly; Secure; SameSite=Lax");
@@ -176,7 +179,7 @@ async function back(cookie: string, state: string, code = "good-code") {
   return (await req(`/setup/callback?code=${code}&state=${encodeURIComponent(state)}`, { headers: { cookie } }))!;
 }
 
-test("a full setup: mail routed, sending on, Access in front of mail.<domain>, the admin key set last, the token revoked", async () => {
+test("a full setup: mail routed, sending on, mail.<domain> signing in its admin, the admin key set last, the token revoked", async () => {
   const { res, cookie } = await start();
   const state = new URL(res.headers.get("location")!).searchParams.get("state")!;
   const done = await back(cookie, state);
@@ -193,23 +196,25 @@ test("a full setup: mail routed, sending on, Access in front of mail.<domain>, t
     enabled: true,
   });
   expect(apiCalls("POST https://api.cloudflare.com/client/v4/zones/zone1/email/routing/dns")).toHaveLength(1);
-  expect(JSON.parse(apiCalls("/access/policies")[1].body).include).toEqual([{ email: { email: "alex@example.com" } }, { email: { email: "alex@gmail.com" } }]);
-  expect(JSON.parse(apiCalls("POST https://api.cloudflare.com/client/v4/accounts/acc1/access/apps")[0].body)).toMatchObject({
-    type: "self_hosted",
-    domain: "mail.example.com",
-    policies: [{ id: "pol1", precedence: 1 }],
-  });
+  // Nothing of Cloudflare Access.
+  expect(calls.filter((c) => c.url.includes("/access/"))).toEqual([]);
   expect(JSON.parse(apiCalls("/workers/domains")[0].body)).toEqual({ hostname: "mail.example.com", service: "cloudmail", zone_id: ZONE, environment: "production" });
 
   const secrets = apiCalls("/workers/scripts/cloudmail/secrets").map((c) => JSON.parse(c.body));
   expect(secrets.map((s) => s.name)).toEqual(["WEB_ACCESS", "API_TOKEN"]);
-  expect(JSON.parse(secrets[0].text)).toEqual({ host: "mail.example.com", teamDomain: "https://alex.cloudflareaccess.com", aud: "aud-tag" });
+  expect(JSON.parse(secrets[0].text)).toEqual({ host: "mail.example.com" });
   expect(secrets[1].text).toMatch(/^[0-9a-f]{64}$/);
   expect(html).toContain(secrets[1].text);
 
-  // The Worker's own: the mailbox is the admin's, and the address read today signs in as them.
+  // The Worker's own: the mailbox is the admin's, who signs in with their own Cloudflare account through their client.
   expect(db.query("SELECT email, user_id, screen FROM mailboxes").all()).toEqual([{ email: "alex@example.com", user_id: "owner", screen: 1 }]);
-  expect(db.query("SELECT email, user_id FROM web_logins").all()).toEqual([{ email: "alex@gmail.com", user_id: "owner" }]);
+  expect(db.query("SELECT cloudflare_client_id, admin_cloudflare_id, google_client_id FROM web_signin").get()).toEqual({
+    cloudflare_client_id: "alex-client-1",
+    admin_cloudflare_id: "cf-user-alex",
+    google_client_id: "",
+  });
+  expect(db.query("SELECT COUNT(*) AS n FROM web_logins").get()).toEqual({ n: 0 });
+  expect(html).toContain("signing in with your Cloudflare account");
 
   // The token is used with Cloudflare's API alone, then revoked; the verifier went to the token endpoint.
   const exchange = new URLSearchParams(apiCalls(OAUTH.token)[0].body);
@@ -236,13 +241,14 @@ test("another account's sign-in changes nothing here", async () => {
 });
 
 test("a step the person must do stops setup before the Worker gets an admin, and running it again finishes", async () => {
-  cf.team = "";
+  cf.userId = "";
   let { res, cookie } = await start();
   let html = await (await back(cookie, new URL(res.headers.get("location")!).searchParams.get("state")!)).text();
-  expect(html).toContain("choose a team name");
+  expect(html).toContain("your Cloudflare user");
   expect(apiCalls("/secrets")).toEqual([]);
+  expect(db.query("SELECT admin_cloudflare_id FROM web_signin").get()).toEqual({ admin_cloudflare_id: "" });
 
-  cf.team = "alex.cloudflareaccess.com";
+  cf.userId = "cf-user-alex";
   cf.routing = true;
   cf.rules = [{ id: "rule1", matchers: [{ type: "literal", field: "to", value: "alex@example.com" }], actions: [{ type: "worker", value: ["cloudmail"] }] }];
   calls = [];

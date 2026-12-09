@@ -610,8 +610,8 @@ impl Client {
         self.delete(&format!("/api/users/{}{query}", Self::enc(name)))
     }
 
-    /// Every email that signs in to the web client, and whose mail it opens (admin): each user's own mailboxes and
-    /// the sign-in addresses given to them. Cloudflare Access lets exactly these through.
+    /// The Google accounts that sign in to the web client, and whose mail each opens (admin). The admin signs in
+    /// with Cloudflare instead (`web_signin`).
     pub fn web_logins(&self) -> Result<Vec<WebLogin>> {
         #[derive(serde::Deserialize)]
         struct Logins {
@@ -620,7 +620,7 @@ impl Client {
         self.get::<Logins>("/api/web/logins").map(|l| l.logins)
     }
 
-    /// Lets `email` sign in to the web client as `user` (admin).
+    /// Lets the Google account `email` sign in to the web client as `user` (admin).
     pub fn allow_web_login(&self, email: &str, user: &str) -> Result<()> {
         self.put::<serde_json::Value>(
             &format!("/api/web/logins/{}", Self::enc(email)),
@@ -629,13 +629,47 @@ impl Client {
         .map(drop)
     }
 
-    /// Takes a sign-in address given with `allow_web_login` away (admin); a mailbox's own address stays.
+    /// Takes a Google sign-in given with `allow_web_login` away (admin); its browsers are signed out.
     pub fn remove_web_login(&self, email: &str) -> Result<()> {
         self.delete(&format!("/api/web/logins/{}", Self::enc(email)))
     }
+
+    /// How the web client signs people in (admin): the admin's Cloudflare sign-in and Google's, each when set up.
+    pub fn web_signin(&self) -> Result<WebSignIn> {
+        self.get("/api/web/signin")
+            .map_err(|e| plain_not_found(e, "sign people in to the web client itself"))
+    }
+
+    /// Changes how the web client signs people in (admin): only the fields given, `""` turning one off.
+    /// `cloudflare_client_id` and `admin_cloudflare_id` go together.
+    pub fn set_web_signin(&self, change: &serde_json::Value) -> Result<WebSignIn> {
+        self.put("/api/web/signin", change)
+            .map_err(|e| plain_not_found(e, "sign people in to the web client itself"))
+    }
 }
 
-/// An email that signs in to the web client: `source` is `mailbox` (the user's own address) or `login` (given).
+/// How the web client signs people in: the admin through an OAuth client in their Cloudflare account, as the
+/// Cloudflare user `admin_id`; everyone else through a Google OAuth client, whose secret is a Worker secret.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct WebSignIn {
+    pub cloudflare: Option<CloudflareSignIn>,
+    pub google: Option<GoogleSignIn>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct CloudflareSignIn {
+    pub client_id: String,
+    pub admin_id: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct GoogleSignIn {
+    pub client_id: String,
+    /// Whether the Worker has the client's secret (GOOGLE_CLIENT_SECRET): without it nobody signs in with Google.
+    pub secret_set: bool,
+}
+
+/// A Google account that signs in to the web client, and whose mail it opens; `source` is `google`.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct WebLogin {
     pub email: String,

@@ -15,7 +15,7 @@ export default {
       // A Worker without an admin yet (deployed by the Deploy to Cloudflare button) sets itself up at /setup.
       const firstRun = await handleFirstRun(req, full, ctx);
       if (firstRun) return firstRun;
-      // The web client's host answers nothing without a Cloudflare Access sign-in (web.ts).
+      // The web client's host answers nothing but its sign-in page until someone signs in (web.ts, signin.ts).
       if (isWebRequest(req, env)) return await handleWeb(req, full, ctx);
       return await handleApi(req, full, ctx);
     } catch (err) {

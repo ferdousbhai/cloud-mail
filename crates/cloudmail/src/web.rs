@@ -1,78 +1,93 @@
-//! `cloudmail web`: the web client at a host of the admin's, behind a Cloudflare Access application. Access lets in
-//! exactly who may sign in (each user's mailboxes, and the addresses given with `web allow`), through one reusable
-//! policy that every change here rewrites; the worker checks Access's token itself and opens that user's mail.
+//! `cloudmail web`: the web client at a host of the admin's. The worker signs people in itself, with OpenID Connect:
+//! the admin with their Cloudflare account, through an OAuth client they make in it (`web cloudflare`), and anyone
+//! else with a Google account the admin gave to a user (`web google`, `web allow`). Nothing stands in front of the
+//! host: `web enable` takes away the Cloudflare Access application and policy an older cloudmail put there.
 
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
 
-use cloudmail_api::client::WebLogin;
+use cloudmail_api::client::{WebLogin, WebSignIn};
 
 use crate::Ctx;
 use crate::cli::{CfArgs, WebCommand};
-use crate::output::{CliError, CliResult, Response, crumb, dim};
+use crate::output::{self, CliError, CliResult, Response, crumb, dim};
 use crate::setup::{self, Cf, INSTALL_FILE, Install, WebInstall, first_json, render_install};
 
-const APP_NAME: &str = "Cloudmail";
-const POLICY_NAME: &str = "Cloudmail web sign-in";
+/// What an older cloudmail named the Access application and policy it put in front of the web client.
+const OLD_APP_NAME: &str = "Cloudmail";
+const OLD_POLICY_NAME: &str = "Cloudmail web sign-in";
+/// The Worker secret holding the Google OAuth client's secret.
+const GOOGLE_SECRET: &str = "GOOGLE_CLIENT_SECRET";
 
 pub fn web(ctx: &Ctx, cmd: WebCommand) -> CliResult {
-    let client = ctx.client()?;
     match cmd {
         WebCommand::Enable { host, cf } => enable(ctx, &host, &cf),
-        WebCommand::Status { cf } => {
-            let (_, install) = install(&cf)?;
-            let logins = client.web_logins()?;
-            let human = match &install.web {
-                Some(w) => format!(
-                    "https://{}/  (Access team {}, application {})\n\n{}",
-                    w.host,
-                    w.team_domain,
-                    w.app_id,
-                    logins_text(&logins)
-                ),
-                None => "The web client is off: `cloudmail web enable mail.<your domain>` turns it on.".into(),
-            };
-            let summary = match &install.web {
-                Some(w) => format!("Web client at https://{}/, {} sign-in addresses", w.host, logins.len()),
-                None => "Web client off".into(),
-            };
-            Ok(Response::new(json!({ "web": install.web, "logins": logins }), summary).human(human))
-        }
-        WebCommand::Allow { email, user, cf } => {
+        WebCommand::Status { cf } => status(ctx, &cf),
+        WebCommand::Cloudflare { client_id, user_id, cf } => cloudflare(ctx, &client_id, user_id.as_deref(), &cf),
+        WebCommand::Google { client_id, remove, cf } => google(ctx, client_id.as_deref().filter(|_| !remove), &cf),
+        WebCommand::Allow { email, user } => {
+            let client = ctx.client()?;
             let email = email.trim().to_ascii_lowercase();
             client.allow_web_login(&email, &user)?;
-            let synced = sync(ctx, &cf)?;
-            Ok(Response::new(
-                json!({ "email": email, "user": user, "policy": synced }),
-                format!("{email} signs in to the web client as {user}"),
-            ))
+            let google_on = client
+                .web_signin()
+                .is_ok_and(|s| s.google.is_some_and(|g| g.secret_set));
+            let summary = format!("{email} signs in to the web client with Google, as {user}");
+            let human = if google_on {
+                summary.clone()
+            } else {
+                format!(
+                    "{summary}, once Google sign-in is set up: `cloudmail web google --client-id <ID>` (the secret on stdin)."
+                )
+            };
+            Ok(Response::new(json!({ "email": email, "user": user, "google": google_on }), summary).human(human))
         }
-        WebCommand::Remove { email, cf } => {
+        WebCommand::Remove { email } => {
             let email = email.trim().to_ascii_lowercase();
-            client.remove_web_login(&email)?;
-            let synced = sync(ctx, &cf)?;
+            ctx.client()?.remove_web_login(&email)?;
             Ok(Response::new(
-                json!({ "email": email, "policy": synced }),
-                format!("{email} no longer signs in to the web client"),
+                json!({ "email": email }),
+                format!("{email} no longer signs in to the web client; its browsers are signed out"),
             ))
-        }
-        WebCommand::Sync { cf } => {
-            let synced = sync(ctx, &cf)?;
-            Ok(Response::new(&synced, "Access policy matches who may sign in"))
         }
     }
 }
 
-fn logins_text(logins: &[WebLogin]) -> String {
-    logins
+/// The steps that make the OAuth client the admin signs in with, in their Cloudflare account (no API makes one: the
+/// dashboard does). The worker's first-run page says the same (worker/src/signin.ts, clientSteps).
+pub fn client_steps(host: &str) -> Vec<String> {
+    vec![
+        "In the Cloudflare dashboard, open Manage Account → OAuth clients → Create client.".into(),
+        "Response types: Code and ID Token. Grant type: Authorization Code. Token endpoint authentication: None (PKCE)."
+            .into(),
+        format!("Redirect URL: https://{host}/auth/callback"),
+        "Scopes: any one read scope, such as User Details Read (sign-in asks for none of them).".into(),
+        "Create it, then run `cloudmail web cloudflare --client-id <its client ID>`.".into(),
+    ]
+}
+
+fn numbered(lines: &[String]) -> String {
+    lines
         .iter()
-        .map(|l| format!("{}  {}  {}", l.email, l.user, dim(&l.source)))
+        .enumerate()
+        .map(|(i, l)| format!("  {}. {l}", i + 1))
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-fn install(cf: &CfArgs) -> CliResult<(PathBuf, Install)> {
+fn logins_text(logins: &[WebLogin]) -> String {
+    if logins.is_empty() {
+        return dim("No Google accounts yet: `cloudmail web allow <email> <user>` adds one.");
+    }
+    logins
+        .iter()
+        .map(|l| format!("{}  {}", l.email, l.user))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn read_install(cf: &CfArgs) -> CliResult<(PathBuf, Install)> {
     let dir = setup::resolve_worker_dir(cf.worker_dir.as_deref())?;
     let install = setup::read_install(&dir).ok_or_else(|| {
         CliError::usage(format!("no {INSTALL_FILE} in {}", dir.display()))
@@ -81,38 +96,12 @@ fn install(cf: &CfArgs) -> CliResult<(PathBuf, Install)> {
     Ok((dir, install))
 }
 
-fn runner(cf: &CfArgs, dir: PathBuf, install: &Install, interactive: bool) -> Cf {
+fn runner(cf: &CfArgs, dir: PathBuf, install: Option<&Install>, interactive: bool) -> Cf {
     let mut w = Cf::new(&cf.cf, dir, cf.dry_run, interactive);
-    if let Some(account) = &install.account_id {
+    if let Some(account) = install.and_then(|i| i.account_id.as_deref()) {
         w.use_account(account);
     }
     w
-}
-
-/// The reusable policy's body: allow exactly these emails.
-pub fn policy_body(logins: &[WebLogin]) -> CliResult<String> {
-    let mut emails: Vec<&str> = logins.iter().map(|l| l.email.as_str()).collect();
-    emails.sort_unstable();
-    emails.dedup();
-    if emails.is_empty() {
-        return Err(CliError::usage("nobody may sign in yet")
-            .hint("add a mailbox with `cloudmail mailbox add`, or an address with `cloudmail web allow`"));
-    }
-    let include: Vec<Value> = emails.iter().map(|e| json!({ "email": { "email": e } })).collect();
-    Ok(json!({ "name": POLICY_NAME, "decision": "allow", "include": include }).to_string())
-}
-
-/// The self-hosted application's body: the host, behind the policy.
-pub fn app_body(host: &str, policy_id: &str) -> String {
-    json!({
-        "name": APP_NAME,
-        "type": "self_hosted",
-        "domain": host,
-        "session_duration": "24h",
-        "app_launcher_visible": true,
-        "policies": [{ "id": policy_id, "precedence": 1 }],
-    })
-    .to_string()
 }
 
 /// The `result` of a cf answer (or the answer itself, when cf prints the result alone).
@@ -128,6 +117,73 @@ fn field(v: &Value, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// An OAuth client ID or a Cloudflare user ID: short and printable, without spaces (as the worker checks).
+fn checked_id(id: &str, what: &str) -> CliResult<String> {
+    let id = id.trim();
+    if id.is_empty() || id.len() > 200 || !id.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(CliError::usage(format!("{id:?} is not {what}")));
+    }
+    Ok(id.to_string())
+}
+
+/// What an older cloudmail put in front of the web client, deleted: the Access application at the host (by the ID
+/// install.json kept, or by its name and host) and then its policy (by ID or name). Says what went; nothing when
+/// there was none. An account without Zero Trust has none.
+fn remove_access(w: &mut Cf, hosts: &[&str], old: Option<&WebInstall>) -> CliResult<Vec<String>> {
+    let had = old.is_some_and(|o| !o.app_id.is_empty());
+    let mut removed = Vec::new();
+    let list = |w: &Cf, args: &[&str]| -> Option<Vec<Value>> {
+        let out = w.probe(args).ok()?;
+        match result(&out) {
+            Value::Array(items) => Some(items),
+            _ => None,
+        }
+    };
+    let Some(apps) = list(w, &["zero-trust", "access", "applications", "list"]) else {
+        if had {
+            w.record(
+                "remove the Cloudflare Access application",
+                "skipped",
+                None,
+                Some(format!(
+                    "couldn't list Access applications: delete \"{OLD_APP_NAME}\" under Zero Trust → Access → Applications"
+                )),
+            );
+        }
+        return Ok(removed);
+    };
+    for app in apps {
+        let id = field(&app, "id").unwrap_or_default();
+        let domain = field(&app, "domain").unwrap_or_default().to_ascii_lowercase();
+        let ours = (had && old.is_some_and(|o| o.app_id == id))
+            || (field(&app, "name").as_deref() == Some(OLD_APP_NAME) && hosts.contains(&domain.as_str()));
+        if ours && !id.is_empty() {
+            w.mutate(
+                "remove the Cloudflare Access application",
+                &["zero-trust", "access", "applications", "delete", &id, "--force"],
+                None,
+            )?;
+            removed.push(format!("Access application {OLD_APP_NAME} ({domain})"));
+        }
+    }
+    if let Some(policies) = list(w, &["zero-trust", "access", "policies", "list"]) {
+        for p in policies {
+            let id = field(&p, "id").unwrap_or_default();
+            let ours = old.is_some_and(|o| !o.policy_id.is_empty() && o.policy_id == id)
+                || field(&p, "name").as_deref() == Some(OLD_POLICY_NAME);
+            if ours && !id.is_empty() {
+                w.mutate(
+                    "remove the Cloudflare Access policy",
+                    &["zero-trust", "access", "policies", "delete", &id, "--force"],
+                    None,
+                )?;
+                removed.push(format!("Access policy {OLD_POLICY_NAME}"));
+            }
+        }
+    }
+    Ok(removed)
+}
+
 fn enable(ctx: &Ctx, host: &str, cf: &CfArgs) -> CliResult {
     let host = host
         .trim()
@@ -138,78 +194,23 @@ fn enable(ctx: &Ctx, host: &str, cf: &CfArgs) -> CliResult {
         return Err(CliError::usage(format!("{host:?} is not a host name")).hint("e.g. mail.example.com"));
     }
     let client = ctx.client()?;
-    let (dir, mut install) = install(cf)?;
-    let logins = client.web_logins()?;
-    let mut w = runner(cf, dir.clone(), &install, ctx.interactive());
+    let (dir, mut install) = read_install(cf)?;
+    let mut w = runner(cf, dir.clone(), Some(&install), ctx.interactive());
 
-    // 1. The Zero Trust team, whose domain signs the tokens.
-    let org = result(&w.probe(&["zero-trust", "organization", "get"])?);
-    let team = match field(&org, "auth_domain") {
-        Some(t) => t,
-        None if cf.dry_run => "<team>.cloudflareaccess.com".into(),
-        None => {
-            return Err(CliError::generic("this Cloudflare account has no Zero Trust organization yet")
-                .hint("open Zero Trust in the Cloudflare dashboard once to choose a team name (free), then run this again"));
-        }
-    };
-    w.record("Zero Trust team", "exists", None, Some(team.clone()));
-
-    // 2. The reusable policy: who may sign in.
+    // 1. Nothing in front of the host any more: the worker signs people in itself.
     let previous = install.web.clone();
-    let body = policy_body(&logins)?;
-    let policy_id = match previous.as_ref().map(|p| p.policy_id.clone()) {
-        Some(id) => {
-            w.mutate(
-                "update Access policy",
-                &["zero-trust", "access", "policies", "update", &id, "--body", &body],
-                None,
-            )?;
-            id
-        }
-        None => {
-            let out = w.mutate(
-                "create Access policy",
-                &["zero-trust", "access", "policies", "create", "--body", &body],
-                None,
-            )?;
-            field(&result(&out), "id").unwrap_or_default()
-        }
-    };
+    let mut hosts = vec![host.as_str()];
+    if let Some(p) = previous.as_ref().filter(|p| p.host != host) {
+        hosts.push(&p.host);
+    }
+    let removed = remove_access(&mut w, &hosts, previous.as_ref())?;
 
-    // 3. The self-hosted application at the host.
-    let app = app_body(&host, if policy_id.is_empty() { "<policy>" } else { &policy_id });
-    let out = match previous.as_ref().map(|p| p.app_id.clone()) {
-        Some(id) => w.mutate(
-            "update Access application",
-            &["zero-trust", "access", "applications", "update", &id, "--body", &app],
-            None,
-        )?,
-        None => w.mutate(
-            "create Access application",
-            &["zero-trust", "access", "applications", "create", "--body", &app],
-            None,
-        )?,
-    };
-    let created = result(&out);
+    // 2. install.json, which cloudflare.config.ts reads: the host, as a custom domain.
     let web = WebInstall {
         host: host.clone(),
-        team_domain: format!("https://{}", team.trim_start_matches("https://")),
-        aud: field(&created, "aud")
-            .or_else(|| previous.as_ref().map(|p| p.aud.clone()))
-            .unwrap_or_default(),
-        app_id: field(&created, "id")
-            .or_else(|| previous.as_ref().map(|p| p.app_id.clone()))
-            .unwrap_or_default(),
-        policy_id,
+        app_id: String::new(),
+        policy_id: String::new(),
     };
-    if !cf.dry_run && (web.aud.is_empty() || web.app_id.is_empty() || web.policy_id.is_empty()) {
-        return Err(
-            CliError::generic("Cloudflare didn't say the Access application's AUD tag or ID")
-                .hint("see it under Zero Trust → Access → Applications, then run this again"),
-        );
-    }
-
-    // 4. install.json, which cloudflare.config.ts reads: the host as a custom domain and Access's settings.
     install.web = Some(web.clone());
     let path = dir.join(INSTALL_FILE);
     let text = render_install(&install);
@@ -220,7 +221,7 @@ fn enable(ctx: &Ctx, host: &str, cf: &CfArgs) -> CliResult {
         |_| std::fs::write(&path, &text).map_err(CliError::from),
     )?;
 
-    // 5. Deploy, which adds the custom domain and the settings.
+    // 3. Deploy, which adds the custom domain and the worker that signs people in.
     if !setup::deps_current(&dir) {
         w.run_program(
             "install worker dependencies",
@@ -229,107 +230,288 @@ fn enable(ctx: &Ctx, host: &str, cf: &CfArgs) -> CliResult {
     }
     w.mutate("deploy worker", &["deploy"], None)?;
 
+    // 4. How people sign in: during --dry-run the worker may not know yet.
+    let signin = match client.web_signin() {
+        Ok(s) => s,
+        Err(_) if cf.dry_run => WebSignIn::default(),
+        Err(e) => return Err(e.into()),
+    };
+
     let url = format!("https://{host}/");
     let summary = if cf.dry_run {
         format!("Would serve the web client at {url}")
     } else {
         format!("Web client at {url}")
     };
-    let human = format!(
-        "{summary}, behind Cloudflare Access. Who may sign in:\n\n{}\n\n`cloudmail user invite` and `user revoke` change that list; `cloudmail web allow <email> --user <name>` adds another address.",
-        logins_text(&logins)
-    );
+    let mut human = format!("{summary}, signing people in itself.");
+    if !removed.is_empty() {
+        human.push_str(&format!(
+            "\n\nRemoved what stood in front of it before: {}.",
+            removed.join(", ")
+        ));
+    }
+    let next = if signin.cloudflare.is_none() {
+        let steps = client_steps(&host);
+        human.push_str(&format!(
+            "\n\nYou sign in with your Cloudflare account, through an OAuth client you make in it:\n\n{}",
+            numbered(&steps)
+        ));
+        steps
+    } else {
+        human.push_str("\n\nYou sign in with your Cloudflare account; `cloudmail web status` shows how.");
+        Vec::new()
+    };
+    if signin.google.is_none() {
+        human.push_str(
+            "\n\nOthers sign in with Google once you run `cloudmail web google --client-id <ID>` (the secret on stdin) and `cloudmail web allow <email> <user>`.",
+        );
+    }
     Ok(Response::new(
-        json!({ "url": url, "web": web, "logins": logins, "steps": w.steps, "dry_run": cf.dry_run }),
+        json!({ "url": url, "web": web, "signin": signin, "removed": removed, "next": next, "steps": w.steps, "dry_run": cf.dry_run }),
         summary,
     )
     .human(human)
-    .crumbs(vec![crumb("status", "cloudmail web status", "See who may sign in")]))
+    .crumbs(vec![crumb("status", "cloudmail web status", "See how people sign in")]))
 }
 
-/// Rewrites the Access policy to let in who may sign in now; None when the web client is off.
-pub fn sync(ctx: &Ctx, cf: &CfArgs) -> CliResult<Option<Value>> {
-    let (dir, install) = install(cf)?;
-    let Some(web) = install.web.clone() else {
-        return Ok(None);
+fn status(ctx: &Ctx, cf: &CfArgs) -> CliResult {
+    let client = ctx.client()?;
+    let install = setup::resolve_worker_dir(cf.worker_dir.as_deref())
+        .ok()
+        .and_then(|d| setup::read_install(&d));
+    let host = install.as_ref().and_then(|i| i.web.as_ref()).map(|w| w.host.clone());
+    let signin = client.web_signin()?;
+    let logins = client.web_logins()?;
+    let place = match &host {
+        Some(h) => format!("https://{h}/"),
+        None => {
+            "The web client's host isn't recorded on this machine: `cloudmail web enable mail.<your domain>` serves it."
+                .into()
+        }
     };
-    let logins = ctx.client()?.web_logins()?;
-    let body = policy_body(&logins)?;
-    let mut w = runner(cf, dir, &install, ctx.interactive());
-    w.mutate(
-        "update Access policy",
-        &[
-            "zero-trust",
-            "access",
-            "policies",
-            "update",
-            &web.policy_id,
-            "--body",
-            &body,
-        ],
+    let cloudflare = match &signin.cloudflare {
+        Some(c) => format!(
+            "Cloudflare  client {}; the admin is Cloudflare user {} (admin)",
+            c.client_id, c.admin_id
+        ),
+        None => format!(
+            "Cloudflare  off: nobody signs in as the admin yet.\n{}",
+            numbered(&client_steps(host.as_deref().unwrap_or("<host>")))
+        ),
+    };
+    let google = match &signin.google {
+        Some(g) if g.secret_set => format!("Google      client {}", g.client_id),
+        Some(g) => format!(
+            "Google      client {}, but the worker has no secret for it: run `cloudmail web google` again",
+            g.client_id
+        ),
+        None => "Google      off: `cloudmail web google --client-id <ID>` (the secret on stdin) turns it on".into(),
+    };
+    let human = format!(
+        "{place}\n\n{cloudflare}\n{google}\n\nGoogle accounts that sign in, and whose mail each opens:\n{}",
+        logins_text(&logins)
+    );
+    let summary = match &host {
+        Some(h) => format!(
+            "Web client at https://{h}/: {}, {} Google accounts",
+            if signin.cloudflare.is_some() {
+                "admin signs in with Cloudflare"
+            } else {
+                "admin sign-in not set up"
+            },
+            logins.len()
+        ),
+        None => format!("{} Google accounts sign in to the web client", logins.len()),
+    };
+    Ok(Response::new(json!({ "host": host, "signin": signin, "logins": logins }), summary).human(human))
+}
+
+fn cloudflare(ctx: &Ctx, client_id: &str, user_id: Option<&str>, cf: &CfArgs) -> CliResult {
+    let client_id = checked_id(client_id, "an OAuth client ID")?;
+    let client = ctx.client()?;
+    let install = setup::resolve_worker_dir(cf.worker_dir.as_deref())
+        .ok()
+        .and_then(|d| setup::read_install(&d).map(|i| (d, i)));
+    let dir = install
+        .as_ref()
+        .map(|(d, _)| d.clone())
+        .unwrap_or_else(std::env::temp_dir);
+    let mut w = runner(cf, dir, install.as_ref().map(|(_, i)| i), ctx.interactive());
+
+    // Whom it lets in: the Cloudflare user cf is signed in as, unless said.
+    let admin_id = match user_id {
+        Some(id) => checked_id(id, "a Cloudflare user ID")?,
+        None => match field(&result(&w.probe(&["user", "get"])?), "id") {
+            Some(id) => id,
+            None if cf.dry_run => "<your Cloudflare user id>".into(),
+            None => {
+                return Err(CliError::generic("Cloudflare didn't say your user id")
+                    .hint("sign cf in again (`npx cf auth login`), or pass --user-id"));
+            }
+        },
+    };
+    w.record("your Cloudflare user", "exists", None, Some(admin_id.clone()));
+    w.perform(
+        "let the admin sign in with Cloudflare",
         None,
+        Some(format!("OAuth client {client_id}")),
+        |_| {
+            client
+                .set_web_signin(&json!({ "cloudflare_client_id": client_id, "admin_cloudflare_id": admin_id }))
+                .map(drop)
+                .map_err(CliError::from)
+        },
     )?;
-    Ok(Some(
-        json!({ "policy": web.policy_id, "emails": logins.len(), "steps": w.steps }),
-    ))
+    let host = install
+        .as_ref()
+        .and_then(|(_, i)| i.web.as_ref())
+        .map(|w| w.host.clone());
+    let summary = if cf.dry_run {
+        format!("Would sign the admin in to the web client as Cloudflare user {admin_id}")
+    } else {
+        format!("The admin signs in to the web client as Cloudflare user {admin_id}")
+    };
+    let human = match &host {
+        Some(h) => format!("{summary}. Open https://{h}/ and choose Sign in with Cloudflare."),
+        None => format!("{summary}."),
+    };
+    Ok(Response::new(
+        json!({ "client_id": client_id, "admin_id": admin_id, "steps": w.steps, "dry_run": cf.dry_run }),
+        summary,
+    )
+    .human(human))
 }
 
-/// After `user invite` or `revoke`: keeps the policy in step when this machine holds the install, and says so when it
-/// couldn't. Never fails the command it follows.
-pub fn sync_after_users(ctx: &Ctx) -> Value {
-    let cf = CfArgs {
-        dry_run: false,
-        worker_dir: None,
-        cf: "npx cf".into(),
+/// The Google client's secret, from stdin: asked for without echo at a terminal, else read whole. Never in argv.
+fn read_secret() -> CliResult<String> {
+    let secret = if output::stdin_is_tty() {
+        output::prompt_hidden("Google client secret:")?
+    } else {
+        crate::mail::read_stdin()?
     };
-    let Ok((_, install)) = install(&cf) else {
-        return Value::Null;
+    let secret = secret.trim().to_string();
+    if secret.is_empty() {
+        return Err(CliError::usage("no client secret on stdin")
+            .hint("e.g. `cloudmail web google --client-id <ID> < secret.txt`, or type it when asked"));
+    }
+    Ok(secret)
+}
+
+fn google(ctx: &Ctx, client_id: Option<&str>, cf: &CfArgs) -> CliResult {
+    let client = ctx.client()?;
+    let (dir, install) = read_install(cf)?;
+    let worker = install.name.clone();
+    let mut w = runner(cf, dir, Some(&install), ctx.interactive());
+    let host = install.web.as_ref().map(|w| w.host.clone());
+
+    let Some(client_id) = client_id else {
+        // Off: nobody signs in with Google from now on, then the secret goes.
+        w.perform("turn Google sign-in off", None, None, |_| {
+            client
+                .set_web_signin(&json!({ "google_client_id": "" }))
+                .map(drop)
+                .map_err(CliError::from)
+        })?;
+        let has_secret = w
+            .probe(&["workers", "secrets", "list", "--worker", &worker])
+            .is_ok_and(|out| out.contains(&format!("\"{GOOGLE_SECRET}\"")));
+        if has_secret || cf.dry_run {
+            w.mutate(
+                &format!("delete the {GOOGLE_SECRET} secret"),
+                &[
+                    "workers",
+                    "secrets",
+                    "delete",
+                    GOOGLE_SECRET,
+                    "--worker",
+                    &worker,
+                    "--force",
+                ],
+                None,
+            )?;
+        }
+        let summary = if cf.dry_run {
+            "Would turn Google sign-in off"
+        } else {
+            "Nobody signs in to the web client with Google now"
+        };
+        return Ok(Response::new(
+            json!({ "google": null, "steps": w.steps, "dry_run": cf.dry_run }),
+            summary,
+        ));
     };
-    if install.web.is_none() {
-        return Value::Null;
-    }
-    match sync(ctx, &cf) {
-        Ok(v) => v.unwrap_or(Value::Null),
-        Err(e) => json!({ "error": e.json(), "hint": "run `cloudmail web sync`" }),
-    }
+
+    let client_id = checked_id(client_id, "an OAuth client ID")?;
+    // The secret first, then the client: sign-in works only once both are there.
+    let secret = if cf.dry_run { String::new() } else { read_secret()? };
+    let body = json!({ "name": GOOGLE_SECRET, "type": "secret_text", "text": secret }).to_string();
+    w.mutate(
+        &format!("set the {GOOGLE_SECRET} secret"),
+        &[
+            "workers",
+            "secrets",
+            "update",
+            GOOGLE_SECRET,
+            "--worker",
+            &worker,
+            "--body",
+            "@/dev/stdin",
+        ],
+        Some(&body),
+    )?;
+    w.perform(
+        "let people sign in with Google",
+        None,
+        Some(format!("OAuth client {client_id}")),
+        |_| {
+            client
+                .set_web_signin(&json!({ "google_client_id": client_id }))
+                .map(drop)
+                .map_err(CliError::from)
+        },
+    )?;
+    let summary = if cf.dry_run {
+        format!("Would let people sign in to the web client with Google (client {client_id})")
+    } else {
+        format!("People sign in to the web client with Google (client {client_id})")
+    };
+    let redirect = host
+        .as_deref()
+        .map(|h| format!(" The client's authorized redirect URI must be https://{h}/auth/callback."))
+        .unwrap_or_default();
+    let human = format!(
+        "{summary}.{redirect} Each Google account opens the mail of the user `cloudmail web allow <email> <user>` gives it to."
+    );
+    Ok(Response::new(
+        json!({ "client_id": client_id, "steps": w.steps, "dry_run": cf.dry_run }),
+        summary,
+    )
+    .human(human)
+    .crumbs(vec![crumb(
+        "allow",
+        "cloudmail web allow <email> <user>",
+        "Let a Google account in",
+    )]))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn login(email: &str, user: &str) -> WebLogin {
-        WebLogin {
-            email: email.into(),
-            user: user.into(),
-            source: "mailbox".into(),
-        }
+    #[test]
+    fn the_client_steps_name_the_callback_and_pkce_without_a_secret() {
+        let steps = client_steps("mail.example.org").join("\n");
+        assert!(steps.contains("Redirect URL: https://mail.example.org/auth/callback"));
+        assert!(steps.contains("Code and ID Token"));
+        assert!(steps.contains("None (PKCE)"));
+        assert!(steps.contains("cloudmail web cloudflare --client-id"));
     }
 
     #[test]
-    fn the_policy_lets_in_each_address_once() {
-        let body: Value = serde_json::from_str(
-            &policy_body(&[
-                login("b@x.org", "sara"),
-                login("a@x.org", "owner"),
-                login("a@x.org", "owner"),
-            ])
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(body["decision"], "allow");
-        assert_eq!(
-            body["include"],
-            json!([{ "email": { "email": "a@x.org" } }, { "email": { "email": "b@x.org" } }])
-        );
-        assert!(policy_body(&[]).is_err(), "a policy that lets in nobody is refused");
-    }
-
-    #[test]
-    fn the_application_is_self_hosted_at_the_host_behind_the_policy() {
-        let app: Value = serde_json::from_str(&app_body("mail.example.org", "p1")).unwrap();
-        assert_eq!(app["type"], "self_hosted");
-        assert_eq!(app["domain"], "mail.example.org");
-        assert_eq!(app["policies"], json!([{ "id": "p1", "precedence": 1 }]));
+    fn an_id_is_printable_without_spaces() {
+        assert_eq!(checked_id(" abc-123 ", "x").unwrap(), "abc-123");
+        assert!(checked_id("a b", "x").is_err());
+        assert!(checked_id("", "x").is_err());
+        assert!(checked_id(&"a".repeat(201), "x").is_err());
     }
 }

@@ -274,14 +274,28 @@ account, also for another user's forwarding).
 ## Web client
 
 `cloudmail web enable` serves the web client (`worker/web/`, `worker/src/web.ts`) on the host in the worker's
-`WEB_HOST` setting, behind a Cloudflare Access application (`ACCESS_TEAM_DOMAIN`, `ACCESS_AUD`). On that host:
+`WEB_HOST` setting. The worker signs people in itself (`worker/src/signin.ts`), with OpenID Connect's authorization
+code flow, PKCE (S256), a `state` and a `nonce`:
 
-- Every request needs a `Cf-Access-Jwt-Assertion` the worker verifies itself: RS256 by a key from
-  `<team>/cdn-cgi/access/certs` (by `kid`), `iss` the team domain, `aud` containing the application's tag, not
-  expired (a minute's leeway), an application token with an `email`. Otherwise 403 (503 when the settings are empty).
-- The email is a user's: a sign-in given to them (`/api/web/logins`), else the owner of that mailbox; a revoked
-  user's is nobody's. Never admin. Then `/api/*` answers as for that user's token, except `/api/connect`,
-  `/api/machines`, `/api/users` and `/api/web/logins` (403: the CLI's).
+- `GET /auth/login?with=cloudflare|google` sends the browser to the provider, keeping the state, nonce and PKCE
+  verifier in a signed `__Host-cloudmail-signin` cookie (10 minutes). Cloudflare: the client in
+  `web_signin.cloudflare_client_id` (private, no secret, token endpoint auth `none`), scope `openid`. Google: the
+  client in `web_signin.google_client_id` with the Worker secret `GOOGLE_CLIENT_SECRET`, scope `openid email`.
+  Endpoints come from each provider's discovery document.
+- `GET /auth/callback` trades the code (with the verifier) for an id token and checks it: RS256 by a key from the
+  provider's JWKS (by `kid`, cached ten minutes), `iss` the provider's, `aud` the client (and `azp` when there are
+  several), not expired, not issued in the future (a minute's leeway), the sign-in's `nonce`. The access token is
+  revoked at once. Cloudflare: `sub` must be `web_signin.admin_cloudflare_id` (the admin's Cloudflare user id, as the
+  API's `/user` says), else 403, naming the `sub` in the page and in a log line. Google: `email_verified`, and the
+  address must be in `web_logins`; it opens that user's mail. Then a session: a row in `web_sessions` (its id kept
+  as a SHA-256 hash) and an `HttpOnly; Secure; SameSite=Lax` `__Host-cloudmail-session` cookie for 24 hours, signed
+  (HMAC-SHA256) with a key the worker makes for itself and keeps in `web_signin`.
+- `POST /auth/logout` (with `x-cloudmail: web`) deletes the session. So do `DELETE /api/users/:name`, and a session
+  stops working when what let it in changes: another Cloudflare id recorded, the Google address removed or given to
+  another user, that sign-in turned off.
+- Without a session a page is the sign-in page (401, a button per sign-in set up, no script) and `/api/*` answers
+  401. A session is never admin. Then `/api/*` answers as for that user's token, except `/api/connect`,
+  `/api/machines`, `/api/users`, `/api/web/logins` and `/api/web/signin` (403: the CLI's).
 - Requests other than GET need `x-cloudmail: web` and, when the browser sends it, `Sec-Fetch-Site: same-origin`.
 - `GET /api/watch` takes the upgrade only with `Origin` this host, and hands it to the user's Watchers object tagged
   `machine:web`; it answers `ping` as for the CLI.
@@ -303,9 +317,12 @@ These endpoints are open to tokens as well (scoped to the caller like the rest):
 | POST | `/api/drafts/:id/schedule` | `{ "delay": 0–30 }` (seconds) | `{ "ok": true, "send_at" }` – sends the draft after the delay (undo send) |
 | GET | `/api/drafts/:id/schedule` | | `{ "state": "scheduled"\|"sending"\|"sent"\|"failed"\|"draft", "send_at", "error" }` (a sent draft is gone, so `sent`) |
 | DELETE | `/api/drafts/:id/schedule` | | `{ "ok": true }` – undo: the draft stays; 409 once it is being sent |
-| GET | `/api/web/logins` | | admin: `{ "logins": [{ "email", "user", "source": "mailbox"\|"login" }] }` – who may sign in, what `web enable` puts in the Access policy |
-| PUT | `/api/web/logins/:email` | `{ "user": "<name>" }` | admin: `{ "ok": true }` |
+| GET | `/api/web/session` | | in the browser only: `{ "user": { "name" }, "signed_in_with": "cloudflare"\|"google", "email": <the Google address> \| null }` |
+| GET | `/api/web/logins` | | admin: `{ "logins": [{ "email", "user", "source": "google" }] }` – the Google accounts that sign in, and whose mail each opens |
+| PUT | `/api/web/logins/:email` | `{ "user": "<name>" }` | admin: `{ "ok": true, "login" }`; 400 for the admin, who signs in with Cloudflare |
 | DELETE | `/api/web/logins/:email` | | admin: `{ "ok": true }`; 404 if not given |
+| GET | `/api/web/signin` | | admin: `{ "cloudflare": { "client_id", "admin_id" } \| null, "google": { "client_id", "secret_set" } \| null }` |
+| PUT | `/api/web/signin` | `{ "cloudflare_client_id"?, "admin_cloudflare_id"?, "google_client_id"? }` (`""` turns one off; the Cloudflare two go together) | admin: as GET |
 
 A scheduled send is due at `send_at`; the request that scheduled it sends it after the delay (`waitUntil`), and any
 later web request sends what is overdue, so one lost to an evicted isolate still goes. Each is claimed once.

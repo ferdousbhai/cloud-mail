@@ -10,7 +10,8 @@
  * is worth nothing without the PKCE verifier, which never leaves this Worker and the person's own browser (an HttpOnly
  * cookie on this host). The token it is traded for is used for this one request, which does all of setup
  * (provision.ts), and is revoked at its end: nothing keeps it. What the Worker keeps are its own two secrets, the web
- * client's Access settings (WEB_ACCESS) and the admin's key (API_TOKEN), set on itself through Cloudflare's API.
+ * client's host (WEB_ACCESS) and the admin's key (API_TOKEN), set on itself through Cloudflare's API, and in D1 the
+ * web client's sign-in: the OAuth client the person made in their Cloudflare account and their Cloudflare user id.
  *
  * Setup acts only on the Cloudflare account whose workers.dev subdomain this Worker answers at, so a stranger who
  * finds the page before its owner does can sign in to their own account and change nothing here.
@@ -18,6 +19,7 @@
 import { upsertMailbox } from "./mailboxes";
 import { migrated } from "./migrate";
 import { type CfApi, cfApi, domainOf, type Outcome, type Plan, provision, putSecret, type Step } from "./provision";
+import { CLIENT_ID_RE, clientSteps } from "./signin";
 import { OWNER } from "./users";
 import { normalizeEmail, toHex } from "./util";
 
@@ -32,7 +34,8 @@ export const OAUTH = {
   /**
    * What setup does, as OAuth scopes (named as Cloudflare's API token permissions): find the account and this Worker,
    * set its secrets and its custom domain, read the domain, turn on Email Routing (which writes DNS records) and add
-   * a rule, turn on sending, and create the Access policy and application. No offline_access: no refresh token.
+   * a rule, turn on sending, and read who the person is (their user id, the web client's admin). No offline_access:
+   * no refresh token.
    */
   scopes: [
     "account-settings.read",
@@ -43,9 +46,7 @@ export const OAUTH = {
     "dns.write",
     "email-routing-rule.write",
     "email-sending.write",
-    "access-org.read",
-    "access-policy.write",
-    "access-app.write",
+    "user-details.read",
   ],
 };
 
@@ -60,7 +61,8 @@ interface Pending {
   /** The state sent to Cloudflare, which must come back unchanged. */
   state: string;
   address: string;
-  signIn: string;
+  /** The OAuth client the person made for signing in to the web client. */
+  clientId: string;
 }
 
 /** This Worker's name and subdomain, when the request came to its workers.dev address. */
@@ -88,12 +90,11 @@ export async function handleFirstRun(req: Request, env: Env, ctx?: ExecutionCont
 async function start(req: Request, url: URL, fetcher: typeof fetch): Promise<Response> {
   const form = await req.formData().catch(() => null);
   const address = normalizeEmail(String(form?.get("address") ?? ""));
-  const signIn = normalizeEmail(String(form?.get("signin") ?? ""));
+  const clientId = String(form?.get("client") ?? "").trim();
   const moveMail = form?.get("move") === "yes";
-  const filled = { address, signIn };
+  const filled = { address, clientId };
   if (!EMAIL_RE.test(address)) return setupPage({ ...filled, error: "Enter the address you want mail at, such as you@yourdomain.com." });
-  if (!EMAIL_RE.test(signIn) || signIn === address)
-    return setupPage({ ...filled, error: "Enter another address you can read today. Cloudflare sends your sign-in codes there." });
+  if (!CLIENT_ID_RE.test(clientId)) return setupPage({ ...filled, error: "Enter the client ID of the OAuth client you made, as the steps above say." });
   if (!OAUTH.clientId) return setupPage({ ...filled, error: "This version of Cloudmail can't sign in to Cloudflare yet. Update your copy, then try again." });
 
   // Email Routing replaces the domain's MX records: ask first when mail goes somewhere else today.
@@ -105,7 +106,7 @@ async function start(req: Request, url: URL, fetcher: typeof fetch): Promise<Res
   const verifier = b64url(crypto.getRandomValues(new Uint8Array(32)));
   const challenge = b64url(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier))));
   const state = `${b64url(crypto.getRandomValues(new Uint8Array(16)))}.${b64url(new TextEncoder().encode(url.origin))}`;
-  const pending: Pending = { verifier, state, address, signIn };
+  const pending: Pending = { verifier, state, address, clientId };
   const to = new URL(OAUTH.authorize);
   for (const [k, v] of Object.entries({
     response_type: "code",
@@ -145,7 +146,7 @@ function readPending(req: Request): Pending | null {
   if (!cookie) return null;
   try {
     const p = JSON.parse(new TextDecoder().decode(unb64url(cookie.slice(COOKIE.length + 1)))) as Pending;
-    return typeof p.verifier === "string" && typeof p.state === "string" && typeof p.address === "string" && typeof p.signIn === "string" ? p : null;
+    return typeof p.verifier === "string" && typeof p.state === "string" && typeof p.address === "string" && typeof p.clientId === "string" ? p : null;
   } catch {
     return null;
   }
@@ -155,7 +156,7 @@ async function callback(req: Request, url: URL, env: Env, at: { worker: string; 
   const pending = readPending(req);
   const state = url.searchParams.get("state") ?? "";
   if (!pending || !state || state !== pending.state) return messagePage("This sign-in has expired", "Start setup again.", 400);
-  if (url.searchParams.get("error")) return setupPage({ address: pending.address, signIn: pending.signIn, error: "Cloudflare sign-in was cancelled. Sign in again to continue." });
+  if (url.searchParams.get("error")) return setupPage({ address: pending.address, clientId: pending.clientId, error: "Cloudflare sign-in was cancelled. Sign in again to continue." });
   const code = url.searchParams.get("code") ?? "";
   if (!code) return messagePage("This sign-in has expired", "Start setup again.", 400);
 
@@ -165,10 +166,10 @@ async function callback(req: Request, url: URL, env: Env, at: { worker: string; 
     body: new URLSearchParams({ grant_type: "authorization_code", code, redirect_uri: OAUTH.redirectUri, client_id: OAUTH.clientId, code_verifier: pending.verifier }),
   }).catch(() => null);
   const token = tokenRes?.ok ? String(((await tokenRes.json().catch(() => ({}))) as { access_token?: string }).access_token ?? "") : "";
-  if (!token) return setupPage({ address: pending.address, signIn: pending.signIn, error: "Cloudflare didn't accept that sign-in. Sign in again to continue." });
+  if (!token) return setupPage({ address: pending.address, clientId: pending.clientId, error: "Cloudflare didn't accept that sign-in. Sign in again to continue." });
 
   try {
-    const plan: Plan = { address: pending.address, signIn: pending.signIn, host: `mail.${domainOf(pending.address)}`, ...at };
+    const plan: Plan = { address: pending.address, clientId: pending.clientId, host: `mail.${domainOf(pending.address)}`, ...at };
     const outcome = await runSetup(cfApi(token, fetcher), plan, env);
     const res = resultPage(plan, outcome);
     if (outcome.adminKey) res.headers.append("set-cookie", `${COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax`);
@@ -192,7 +193,7 @@ export interface SetupOutcome extends Outcome {
   adminKey?: string;
 }
 
-/** Everything on Cloudflare (provision.ts), then this Worker's own: its database, the mailbox, and its two secrets. */
+/** Everything on Cloudflare (provision.ts), then this Worker's own: its database, the mailbox, its sign-in and its two secrets. */
 export async function runSetup(api: CfApi, plan: Plan, env: Env): Promise<SetupOutcome> {
   const outcome: SetupOutcome = await provision(api, plan);
   if (!outcome.complete || !outcome.accountId || !outcome.web) return outcome;
@@ -204,14 +205,14 @@ export async function runSetup(api: CfApi, plan: Plan, env: Env): Promise<SetupO
 
   await migrated(env);
   await upsertMailbox(env, { email: plan.address, userId: OWNER, screen: true });
-  await env.DB.prepare(
-    "INSERT INTO web_logins (email, user_id, created_at) VALUES (?, ?, ?) ON CONFLICT (email) DO UPDATE SET user_id = excluded.user_id",
-  )
-    .bind(plan.signIn, OWNER, Date.now())
+  outcome.steps.push({ step: `mailbox ${plan.address}`, status: "done" });
+  // The web client lets in the person who set it up, signed in to Cloudflare through their own OAuth client.
+  await env.DB.prepare("UPDATE web_signin SET cloudflare_client_id = ?, admin_cloudflare_id = ?, updated_at = ? WHERE id = 1")
+    .bind(plan.clientId, outcome.web.adminId, Date.now())
     .run();
-  outcome.steps.push({ step: `mailbox ${plan.address}`, status: "done", detail: `${plan.signIn} also signs in` });
+  outcome.steps.push({ step: "web sign-in", status: "done", detail: `your Cloudflare account, through OAuth client ${plan.clientId}` });
 
-  const web = await putSecret(api, outcome.accountId, plan.worker, "WEB_ACCESS", JSON.stringify(outcome.web));
+  const web = await putSecret(api, outcome.accountId, plan.worker, "WEB_ACCESS", JSON.stringify({ host: outcome.web.host }));
   if (!web.ok) return fail("web client settings", `Cloudflare said: ${web.errors}. Run setup again.`);
   // Last: with it, the Worker has its admin and this page is gone.
   const key = toHex(crypto.getRandomValues(new Uint8Array(32)));
@@ -258,11 +259,12 @@ const STYLE = `
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,sans-serif}
 main{max-width:34rem;margin:0 auto;padding:3rem 1.25rem}h1{font-size:1.5rem;margin:0 0 .5rem}p{margin:.5rem 0 1rem}
 .muted{color:var(--muted)}label{display:block;font-weight:600;margin:1.25rem 0 .25rem}
-input[type=email]{width:100%;padding:.6rem .75rem;border:1px solid var(--line);border-radius:6px;background:var(--raised);color:inherit;font:inherit}
+input[type=email],input[type=text]{width:100%;padding:.6rem .75rem;border:1px solid var(--line);border-radius:6px;background:var(--raised);color:inherit;font:inherit}
 .check{display:flex;gap:.5rem;align-items:flex-start;font-weight:400}
 button,.button{display:inline-block;margin-top:1.5rem;padding:.65rem 1.1rem;border:0;border-radius:6px;background:var(--accent);color:var(--accent-fg);font:inherit;font-weight:600;text-decoration:none;cursor:pointer}
 .note{border:1px solid var(--line);border-left:3px solid var(--warn);border-radius:6px;padding:.75rem 1rem;background:var(--raised)}
 .error{border-left-color:var(--bad)}ol{padding:0;list-style:none}li{padding:.5rem 0;border-bottom:1px solid var(--line)}
+ol.how{list-style:decimal;padding-left:1.4rem}ol.how li{border:0;padding:.15rem 0}
 .status{display:inline-block;min-width:4.5rem;font-size:.8rem;font-weight:700;text-transform:uppercase}
 .done,.exists{color:var(--good)}.blocked{color:var(--bad)}.warning{color:var(--warn)}
 a{color:var(--accent)}a.button{color:var(--accent-fg)}code{display:block;padding:.75rem;border-radius:6px;background:var(--raised);border:1px solid var(--line);word-break:break-all;font:14px ui-monospace,monospace}`;
@@ -284,7 +286,7 @@ function page(title: string, body: string, status = 200): Response {
 
 export interface SetupForm {
   address?: string;
-  signIn?: string;
+  clientId?: string;
   error?: string;
   /** Where the domain's mail goes today, when that isn't Cloudflare: asked before moving it. */
   moveFrom?: string;
@@ -304,9 +306,10 @@ ${f.error ? `<p class="note error">${esc(f.error)}</p>` : ""}
 <form method="post" action="/setup">
 <label for="address">Your email address</label>
 <input id="address" name="address" type="email" required placeholder="you@yourdomain.com" value="${esc(f.address ?? "")}">
-<label for="signin">An address you can read today</label>
-<input id="signin" name="signin" type="email" required placeholder="you@gmail.com" value="${esc(f.signIn ?? "")}">
-<p class="muted">Cloudflare sends your sign-in codes here.</p>
+<label for="client">Your OAuth client's ID</label>
+<p class="muted">You sign in to your mail on the web with your Cloudflare account, through an OAuth client of your own. Make it first:</p>
+<ol class="how">${clientSteps(domain ? `mail.${domain}` : "mail.<your domain>", "then enter its client ID here.").map((l) => `<li>${esc(l)}</li>`).join("")}</ol>
+<input id="client" name="client" type="text" required autocomplete="off" spellcheck="false" value="${esc(f.clientId ?? "")}">
 ${move}
 <button type="submit">Sign in with Cloudflare</button>
 </form>`,
@@ -333,7 +336,7 @@ export function resultPage(plan: Plan, outcome: SetupOutcome): Response {
   return page(
     "Ready",
     `<h1>Cloudmail is ready</h1>
-<p>Mail to ${esc(plan.address)} comes to your Cloudmail. Read it at <a href="https://${esc(plan.host)}/">${esc(plan.host)}</a>, signing in with ${esc(plan.signIn)}. The address can take a few minutes to start working.</p>
+<p>Mail to ${esc(plan.address)} comes to your Cloudmail. Read it at <a href="https://${esc(plan.host)}/">${esc(plan.host)}</a>, signing in with your Cloudflare account. The address can take a few minutes to start working.</p>
 <p><a class="button" href="https://${esc(plan.host)}/">Open ${esc(plan.host)}</a></p>
 <h2>Your admin key</h2>
 <p>Save it in your password manager now; it won't be shown again. The <a href="https://github.com/ferdousbhai/cloud-mail#readme">cloudmail</a> command signs in with it to invite people and manage the Worker.</p>

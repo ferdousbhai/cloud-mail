@@ -625,7 +625,7 @@ export async function deliver(env: Env, u: Caller, msg: Outgoing): Promise<Respo
 }
 
 /**
- * The API. `signedIn` is a caller someone else has already identified (the web client's Access sign-in); without it
+ * The API. `signedIn` is a caller someone else has already identified (the web client's own sign-in); without it
  * the request needs a bearer token.
  */
 export async function handleApi(req: Request, env: Env, ctx?: ExecutionContext, signedIn?: Caller): Promise<Response> {

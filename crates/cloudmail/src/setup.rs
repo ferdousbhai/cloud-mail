@@ -54,20 +54,21 @@ pub struct Install {
     pub account_id: Option<String>,
     pub database: Database,
     pub bucket: String,
-    /// The web client (`cloudmail web enable`): its host and the Cloudflare Access application in front of it.
+    /// The web client (`cloudmail web enable`): its host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web: Option<WebInstall>,
 }
 
-/// What `cloudmail web enable` made on Cloudflare: cloudflare.config.ts serves the web client at `host` and takes
-/// tokens of the Access application `aud` signed by `team_domain`; `app_id` and `policy_id` are what `web` changes later.
+/// The web client: cloudflare.config.ts serves it at `host`, where the worker signs people in itself.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WebInstall {
     pub host: String,
-    pub team_domain: String,
-    pub aud: String,
+    /// The Cloudflare Access application and policy an older cloudmail put in front of the host; `web enable`
+    /// deletes them, and they are no longer written.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub app_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub policy_id: String,
 }
 

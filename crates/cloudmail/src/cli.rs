@@ -107,7 +107,7 @@ pub enum Command {
     /// Use your mail on another machine of yours: each gets its own token, so none is signed out or copied
     #[command(subcommand)]
     Machine(MachineCommand),
-    /// The web client: your mail in a browser at a host of yours, behind Cloudflare Access (admin)
+    /// The web client: your mail in a browser at a host of yours, signing people in with Cloudflare or Google (admin)
     #[command(subcommand)]
     Web(WebCommand),
     /// View or change worker settings (forwarding)
@@ -849,39 +849,51 @@ pub struct CfArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum WebCommand {
-    /// Serve the web client at HOST (e.g. mail.example.com) behind a Cloudflare Access application that lets in
-    /// each user's mailboxes and the sign-in addresses given with `web allow`; deploys the worker
+    /// Serve the web client at HOST (e.g. mail.example.com), which signs people in itself, and deploy the worker; takes
+    /// away the Cloudflare Access application and policy an older cloudmail put in front of it
     Enable {
         /// The host, on a domain in your Cloudflare account
         host: String,
         #[command(flatten)]
         cf: CfArgs,
     },
-    /// Show the web client's host, its Access application, and who may sign in
+    /// Show the web client's host, how it signs people in, and the Google accounts that may
     Status {
         #[command(flatten)]
         cf: CfArgs,
     },
-    /// Let EMAIL sign in to the web client as USER (an address that isn't one of their mailboxes)
+    /// Sign the admin in with their Cloudflare account, through the OAuth client CLIENT_ID they made in it (`web
+    /// enable` says how); records the Cloudflare user `cf` is signed in as
+    Cloudflare {
+        /// The OAuth client's ID (Manage Account → OAuth clients in the Cloudflare dashboard)
+        #[arg(long)]
+        client_id: String,
+        /// The Cloudflare user ID to let in, when it isn't the one `cf` is signed in as (a refused sign-in names it)
+        #[arg(long)]
+        user_id: Option<String>,
+        #[command(flatten)]
+        cf: CfArgs,
+    },
+    /// Let people sign in with Google, through the OAuth client CLIENT_ID; its secret is read from stdin and kept as a
+    /// Worker secret. --remove turns Google sign-in off
+    Google {
+        /// The Google OAuth client's ID (a web application, redirect URL https://<host>/auth/callback)
+        #[arg(long, required_unless_present = "remove", conflicts_with = "remove")]
+        client_id: Option<String>,
+        /// Turn Google sign-in off and delete the secret
+        #[arg(long)]
+        remove: bool,
+        #[command(flatten)]
+        cf: CfArgs,
+    },
+    /// Let the Google account EMAIL sign in to the web client as USER (not the admin, who signs in with Cloudflare)
     Allow {
         email: String,
-        /// The user it opens the mail of
-        #[arg(long)]
+        /// The user whose mail it opens
         user: String,
-        #[command(flatten)]
-        cf: CfArgs,
     },
-    /// Take away a sign-in address given with `web allow`
-    Remove {
-        email: String,
-        #[command(flatten)]
-        cf: CfArgs,
-    },
-    /// Make the Access policy let in exactly who may sign in now (`user invite` and `revoke` do it themselves)
-    Sync {
-        #[command(flatten)]
-        cf: CfArgs,
-    },
+    /// Take a Google account given with `web allow` away; its browsers are signed out
+    Remove { email: String },
 }
 
 #[derive(Subcommand, Debug)]

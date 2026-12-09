@@ -147,6 +147,8 @@ export async function revokeUser(env: Env, user: UserRow, purge: boolean): Promi
   await env.DB.batch([
     env.DB.prepare("UPDATE users SET token_hash = NULL, invite_hash = NULL, invite_expires_at = NULL, revoked_at = ? WHERE id = ?").bind(Date.now(), user.id),
     env.DB.prepare("DELETE FROM tokens WHERE user_id = ?").bind(user.id),
+    // The web client too: their browsers' sessions end now.
+    env.DB.prepare("DELETE FROM web_sessions WHERE user_id = ?").bind(user.id),
   ]);
   if (!purge) return;
   // All their objects in R2 in one query, then all their rows in one batch: per-thread deletes

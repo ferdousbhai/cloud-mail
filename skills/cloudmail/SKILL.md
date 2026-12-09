@@ -61,11 +61,14 @@ at hand runs `cloudmail setup` on the new one (Cloudflare login): it adds a toke
 leaves the others working. Never use `setup --force` for this: it rotates the worker's secret and signs
 the first machine out.
 
-Mail in a browser or on a phone (admin): `cloudmail web enable mail.<their domain> --json` puts a Cloudflare
-Access application in front of the worker at that host and deploys it; each user's mailbox addresses may sign in,
-`cloudmail web allow <email> --user <name>` adds another (e.g. their Gmail for the Access code), and
-`cloudmail web status --json` lists who. Needs a Zero Trust team on the account (free, chosen once in the dashboard)
-and the token permissions in README "Web client". Run it with `--dry-run` first and show the plan.
+Mail in a browser or on a phone (admin): `cloudmail web enable mail.<their domain> --json` serves the web client at
+that host and deploys the worker, which signs people in itself (run it with `--dry-run` first and show the plan).
+The admin signs in with their Cloudflare account through an OAuth client they make in the dashboard; no command
+makes it, so give the user `data.next` (the steps) and wait for its client ID, then run `cloudmail web cloudflare
+--client-id <ID> --json` (it records the Cloudflare user `cf` is signed in as). Others sign in with Google:
+`cloudmail web google --client-id <ID>` with the client's secret on stdin (have the user pipe it in or type it at
+the prompt themselves; never put a secret in a command line or repeat it), then `cloudmail web allow <gmail> <user>`
+for each person. `cloudmail web status --json` shows the host, both sign-ins and the Google accounts.
 
 ## Set up (admin only, once)
 
@@ -199,6 +202,9 @@ draft in the composer); it reads nothing back.
 - `raw` gives a received message's original .eml; a sent message has none.
 - A shared mailbox's new member gets its mail from then on, not what came before; one taken off keeps what they had
   but gets nothing new. A mailbox shared with several users can't be given to one with `mailbox add --user`.
+- The web client signs in only the admin (with Cloudflare) and Google accounts given with `web allow`; a mailbox's
+  address signs nobody in, and there is no password or emailed-code sign-in. Its OAuth clients are made by hand, in
+  Cloudflare's dashboard and Google's console.
 - The web client's Imbox, The Feed, Paper Trail, Reply Later, Set Aside and snooze are kept by the worker but have
   no CLI commands yet: the CLI shows those threads in `inbox` as before.
 - A forward carries the message's text and its attached files, not its HTML layout or the pictures drawn inside

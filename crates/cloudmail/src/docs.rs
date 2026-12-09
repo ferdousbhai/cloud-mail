@@ -342,9 +342,23 @@ pub const EXAMPLES: &[(&str, &[&str])] = &[
         ],
     ),
     ("web status", &["cloudmail web status", "cloudmail web status --json"]),
-    ("web allow", &["cloudmail web allow sara@gmail.com --user sara"]),
+    (
+        "web cloudflare",
+        &[
+            "cloudmail web cloudflare --client-id 0123456789abcdef0123456789abcdef",
+            "cloudmail web cloudflare --client-id 0123456789abcdef0123456789abcdef --user-id 9f8e7d6c5b4a39281706f5e4d3c2b1a0",
+        ],
+    ),
+    (
+        "web google",
+        &[
+            "cloudmail web google --client-id 1234-abc.apps.googleusercontent.com",
+            "cat google-secret.txt | cloudmail web google --client-id 1234-abc.apps.googleusercontent.com --json",
+            "cloudmail web google --remove",
+        ],
+    ),
+    ("web allow", &["cloudmail web allow sara@gmail.com sara"]),
     ("web remove", &["cloudmail web remove sara@gmail.com"]),
-    ("web sync", &["cloudmail web sync"]),
     ("config", &["cloudmail config show"]),
     (
         "config show",
@@ -444,7 +458,10 @@ pub const GROUPS: &[(&str, &[(&str, &str)])] = &[
             ("connect", "Connect to a worker with an invite link"),
             ("machine", "Use your mail on another machine of yours"),
             ("user", "Invite, list, limit and revoke users (admin)"),
-            ("web", "Your mail in a browser, behind Cloudflare Access (admin)"),
+            (
+                "web",
+                "Your mail in a browser, signing in with Cloudflare or Google (admin)",
+            ),
             ("setup", "Deploy or update your own worker on Cloudflare"),
             ("config", "View and change the local config file"),
             ("skill", "Print or install the agent skill"),

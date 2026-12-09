@@ -1,9 +1,8 @@
 import { Database } from "bun:sqlite";
-import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
-import { clearAccessKeys } from "../src/access";
+import { beforeEach, expect, test } from "bun:test";
 import { handleEmail } from "../src/ingest";
 import worker from "../src/index";
-import { type AccessTeam, accessTeam, AUD, TEAM } from "./access";
+import { createSession } from "../src/signin";
 import { NOTICE } from "../src/watchers";
 import type { FakeSocket } from "./runtime";
 import { addMailbox, d1, migrate, r2, request, watchers } from "./support";
@@ -11,9 +10,9 @@ import { addMailbox, d1, migrate, r2, request, watchers } from "./support";
 const HOST = "mail.example.org";
 const OWNER_TOKEN = "owner-token";
 const ME = "me@example.org";
-const SARA = "sara@saraadolfsen.com";
+const SARA = "sara@example.net";
+const ADMIN_ID = "cf-user-admin";
 
-let team: AccessTeam;
 let db: Database;
 let env: Env;
 let sent: Record<string, unknown>[];
@@ -27,16 +26,12 @@ const ctx = {
   },
 } as unknown as ExecutionContext;
 
-beforeAll(async () => {
-  team = await accessTeam();
-});
-afterAll(() => team.restore());
-
 beforeEach(() => {
-  clearAccessKeys();
   db = new Database(":memory:");
   migrate(db);
   addMailbox(db, ME, { name: "Me" });
+  db.run("UPDATE web_signin SET cloudflare_client_id = 'cf-client', admin_cloudflare_id = ?, google_client_id = 'g-client'", [ADMIN_ID]);
+  sessions = new Map();
   sent = [];
   waits = [];
   ns = watchers();
@@ -52,19 +47,35 @@ beforeEach(() => {
     },
     WATCHERS: ns,
     WEB_HOST: HOST,
-    ACCESS_TEAM_DOMAIN: TEAM,
-    ACCESS_AUD: AUD,
+    GOOGLE_CLIENT_SECRET: "g-secret",
   } as unknown as Env;
 });
 
-/** A request to the web client's host, signed in as `email` (or with the token given). */
+let sessions: Map<string, string>;
+
+/**
+ * A browser signed in as `email`: the admin's address is the admin's Cloudflare sign-in, any other a Google sign-in
+ * (signin.test.ts follows the sign-ins themselves). One session per address and test.
+ */
+async function sessionCookie(email: string): Promise<string> {
+  let cookie = sessions.get(email);
+  if (!cookie) {
+    const user = (db.query("SELECT user_id FROM web_logins WHERE email = ?").get(email) as { user_id: string } | null)?.user_id ?? "u_nobody";
+    const set = email === ME ? await createSession(env, "owner", "cloudflare", ADMIN_ID) : await createSession(env, user, "google", email);
+    cookie = set.split(";")[0];
+    sessions.set(email, cookie);
+  }
+  return cookie;
+}
+
+/** A request to the web client's host, signed in as `email` (or as nobody). */
 async function web(email: string | null, method: string, path: string, body?: unknown, headers: Record<string, string> = {}) {
-  const token = email === null ? null : await team.token({ email });
+  const cookie = email === null ? null : await sessionCookie(email);
   const res = await worker.fetch(
     new Request(`https://${HOST}${path}`, {
       method,
       headers: {
-        ...(token ? { "cf-access-jwt-assertion": token } : {}),
+        ...(cookie ? { cookie } : {}),
         ...(method === "GET" ? {} : { "x-cloudmail": "web", "sec-fetch-site": "same-origin", "content-type": "application/json" }),
         ...headers,
       },
@@ -91,16 +102,18 @@ async function deliver(to: string, from: string, subject: string, text = "hello"
   );
 }
 
+/** Invites Sara, whose mailbox's address is also her Google account. */
 async function inviteSara() {
   const res = await request(env, OWNER_TOKEN, "POST", "/api/users", { name: "sara", mailboxes: [SARA] });
   expect(res.status).toBe(200);
+  expect((await request(env, OWNER_TOKEN, "PUT", `/api/web/logins/${encodeURIComponent(SARA)}`, { user: "sara" })).status).toBe(200);
 }
 
 type Threads = { threads: { id: string; subject: string; category: string; unread: boolean; snoozed_until: number | null }[] };
 
-// ---------- Access ----------
+// ---------- the page ----------
 
-test("the page needs a valid Access token, and comes with a nonce'd CSP", async () => {
+test("signed in, the page comes with a nonce'd CSP; signed out, nothing but the sign-in page", async () => {
   const res = await web(ME, "GET", "/");
   expect(res.status).toBe(200);
   const csp = res.headers.get("content-security-policy")!;
@@ -117,36 +130,9 @@ test("the page needs a valid Access token, and comes with a nonce'd CSP", async 
   expect((await web(ME, "GET", "/feed")).headers.get("content-type")).toContain("text/html");
   expect((await web(ME, "GET", "/app.js")).headers.get("content-type")).toContain("javascript");
   expect((await web(ME, "GET", "/sw.js")).status).toBe(200);
-});
-
-test("nothing is served without a token Access signed for this application", async () => {
-  const expect403 = async (token: string | null, path = "/") => {
-    const res = await worker.fetch(new Request(`https://${HOST}${path}`, { headers: token ? { "cf-access-jwt-assertion": token } : {} }), env, ctx);
-    expect(res.status).toBe(403);
-  };
-  await expect403(null);
-  await expect403(null, "/api/threads");
-  await expect403(null, "/app.js");
-  await expect403("not.a.token");
-  await expect403(await team.token({ email: ME }, { key: team.stranger }));
-  await expect403(await team.token({ email: ME }, { kid: "unknown" }));
-  await expect403(await team.token({ email: ME, aud: ["another-app"] }));
-  await expect403(await team.token({ email: ME, iss: "https://evil.cloudflareaccess.com" }));
-  await expect403(await team.token({ email: ME, exp: Math.floor(Date.now() / 1000) - 3600 }));
-  await expect403(await team.token({ email: ME, nbf: Math.floor(Date.now() / 1000) + 3600 }));
-  // A service token names no one; an org token isn't this application's.
-  await expect403(await team.token({ email: undefined, common_name: "client.access" }));
-  await expect403(await team.token({ email: ME, type: "org" }));
-  // A tampered payload breaks the signature.
-  const [h, , s] = (await team.token({ email: SARA })).split(".");
-  const forged = btoa(JSON.stringify({ aud: [AUD], iss: TEAM, exp: 9e9, email: ME, type: "app" })).replace(/=+$/, "");
-  await expect403(`${h}.${forged}.${s}`);
-  // A bearer token is no way in on the web client's host.
-  const bearer = await worker.fetch(new Request(`https://${HOST}/api/threads`, { headers: { authorization: `Bearer ${OWNER_TOKEN}` } }), env, ctx);
-  expect(bearer.status).toBe(403);
-  // Without Access settings the web client is off.
-  env = { ...env, ACCESS_AUD: "" } as Env;
-  expect((await web(ME, "GET", "/")).status).toBe(503);
+  // Signed out: the sign-in page, and the API answers 401.
+  expect((await web(null, "GET", "/")).status).toBe(401);
+  expect((await web(null, "GET", "/api/threads")).status).toBe(401);
 });
 
 test("the API on the workers.dev host is the bearer-token API it was", async () => {
@@ -158,41 +144,33 @@ test("the API on the workers.dev host is the bearer-token API it was", async () 
   expect((await worker.fetch(new Request(`https://${HOST}/`), env, ctx)).status).toBe(404);
 });
 
-test("a sign-in email opens its own user's mail, and only that", async () => {
+test("a signed-in user's session opens their own mail, and only that", async () => {
   await inviteSara();
   await deliver(ME, "Ann <ann@a.example>", "For me");
   await deliver(SARA, "Bob <bob@b.example>", "For Sara");
   const mine = (await request(env, OWNER_TOKEN, "GET", "/api/threads?folder=screener").then((r) => r.json())) as Threads;
   expect(mine.threads.map((t) => t.subject)).toEqual(["For me"]);
 
-  // A mailbox signs in as its user; any other address only once the admin says whose it is.
-  expect((await webJson(ME, "GET", "/api/web/session")).body).toEqual({ user: { name: "owner" }, email: ME });
-  expect((await web("sara@gmail.example", "GET", "/")).status).toBe(403);
-  expect((await request(env, OWNER_TOKEN, "PUT", "/api/web/logins/Sara%40Gmail.example", { user: "sara" })).status).toBe(200);
-  expect((await webJson("sara@gmail.example", "GET", "/api/web/session")).body.user).toEqual({ name: "sara" });
+  expect((await webJson(ME, "GET", "/api/web/session")).body).toEqual({ user: { name: "owner" }, signed_in_with: "cloudflare", email: null });
+  expect((await webJson(SARA, "GET", "/api/web/session")).body).toEqual({ user: { name: "sara" }, signed_in_with: "google", email: SARA });
   const logins = (await (await request(env, OWNER_TOKEN, "GET", "/api/web/logins")).json()) as { logins: unknown[] };
-  expect(logins.logins).toEqual([
-    { email: ME, user: "owner", source: "mailbox" },
-    { email: "sara@gmail.example", user: "sara", source: "login" },
-    { email: SARA, user: "sara", source: "mailbox" },
-  ]);
+  expect(logins.logins).toEqual([{ email: SARA, user: "sara", source: "google" }]);
 
-  const saras = await webJson<Threads>("sara@gmail.example", "GET", "/api/threads?folder=screener");
+  const saras = await webJson<Threads>(SARA, "GET", "/api/threads?folder=screener");
   expect(saras.body.threads.map((t) => t.subject)).toEqual(["For Sara"]);
-  expect((await webJson("sara@gmail.example", "GET", `/api/threads/${mine.threads[0].id}`)).status).toBe(404);
-  expect((await webJson("sara@gmail.example", "GET", `/api/threads/${mine.threads[0].id}/state`)).status).toBe(404);
-  expect((await webJson("sara@gmail.example", "POST", `/api/threads/${mine.threads[0].id}/later`, { on: true })).status).toBe(404);
+  expect((await webJson(SARA, "GET", `/api/threads/${mine.threads[0].id}`)).status).toBe(404);
+  expect((await webJson(SARA, "GET", `/api/threads/${mine.threads[0].id}/state`)).status).toBe(404);
+  expect((await webJson(SARA, "POST", `/api/threads/${mine.threads[0].id}/later`, { on: true })).status).toBe(404);
 
   // Revoked is out everywhere, the browser included; purged takes the sign-in address too.
   await request(env, OWNER_TOKEN, "DELETE", "/api/users/sara");
-  expect((await web("sara@gmail.example", "GET", "/")).status).toBe(403);
-  expect((await web(SARA, "GET", "/")).status).toBe(403);
+  expect((await web(SARA, "GET", "/")).status).toBe(401);
   await request(env, OWNER_TOKEN, "DELETE", "/api/users/sara?purge=1");
   expect(db.query("SELECT COUNT(*) AS n FROM web_logins").get()).toEqual({ n: 0 });
 });
 
 test("in the browser nobody is the admin, and a page elsewhere can't post here", async () => {
-  for (const path of ["/api/users", "/api/machines", "/api/web/logins"]) expect((await web(ME, "GET", path)).status).toBe(403);
+  for (const path of ["/api/users", "/api/machines", "/api/web/logins", "/api/web/signin"]) expect((await web(ME, "GET", path)).status).toBe(403);
   expect((await web(ME, "POST", "/api/machines")).status).toBe(403);
   expect((await web(ME, "POST", "/api/connect", { code: "x" })).status).toBe(403);
   // Only the admin, with a bearer token, says who may sign in.

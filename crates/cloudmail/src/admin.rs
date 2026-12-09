@@ -222,9 +222,8 @@ pub fn mailbox(ctx: &Ctx, cmd: MailboxCommand) -> CliResult {
         MailboxCommand::Share { email, user } => {
             let email = email.trim().to_ascii_lowercase();
             let mailbox = client.share_mailbox(&email, &user)?;
-            let web = crate::web::sync_after_users(ctx);
             Ok(Response::new(
-                json!({ "mailbox": mailbox, "web": web }),
+                json!({ "mailbox": mailbox }),
                 format!("{email} is shared by {}", mailbox.members.join(", ")),
             )
             .crumbs(vec![crumb(
@@ -236,9 +235,8 @@ pub fn mailbox(ctx: &Ctx, cmd: MailboxCommand) -> CliResult {
         MailboxCommand::Unshare { email, user } => {
             let email = email.trim().to_ascii_lowercase();
             let mailbox = client.unshare_mailbox(&email, &user)?;
-            let web = crate::web::sync_after_users(ctx);
             Ok(Response::new(
-                json!({ "mailbox": mailbox, "web": web }),
+                json!({ "mailbox": mailbox }),
                 format!(
                     "{user} no longer gets {email}'s mail; it is {}'s",
                     mailbox.members.join(", ")
@@ -332,9 +330,8 @@ pub fn user(ctx: &Ctx, cmd: UserCommand) -> CliResult {
                     "Point the address's Email Routing rule at the worker",
                 ));
             }
-            let web = crate::web::sync_after_users(ctx);
             Ok(Response::new(
-                json!({ "user": name, "invite": invite, "web": web }),
+                json!({ "user": name, "invite": invite }),
                 format!("Invite for {name}: {}", invite.url),
             )
             .human(human)
@@ -396,11 +393,7 @@ pub fn user(ctx: &Ctx, cmd: UserCommand) -> CliResult {
             } else {
                 format!("Signed {name} out; their mail keeps arriving and is kept")
             };
-            let web = crate::web::sync_after_users(ctx);
-            Ok(Response::new(
-                json!({ "user": name, "purged": purge, "web": web }),
-                summary,
-            ))
+            Ok(Response::new(json!({ "user": name, "purged": purge }), summary))
         }
     }
 }

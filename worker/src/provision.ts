@@ -1,16 +1,14 @@
 /**
- * What `cloudmail setup` and `cloudmail web enable` do on Cloudflare, done by the Worker itself for someone who set it
- * up from a browser (firstrun.ts), with the Cloudflare sign-in they just gave it: the account that owns this Worker,
- * the domain's Email Routing and the rule that hands the address to this Worker, sending from the domain, and the web
- * client at mail.<domain> behind a Cloudflare Access application. The same calls the cf commands in
- * crates/cloudmail/src/setup.rs and web.rs make (`cf schema <command>` names each one's path), and the same names:
- * running `cloudmail setup` or `cloudmail web enable` later finds what this made. Every step looks before it changes
- * anything, so running it again is safe. A step that needs the person (a domain not on Cloudflare yet, no Zero Trust
- * team) stops the run and says what to do; sending is the one that may fail and leave the rest standing.
+ * What `cloudmail setup`, `cloudmail web enable` and `cloudmail web cloudflare` do on Cloudflare, done by the Worker
+ * itself for someone who set it up from a browser (firstrun.ts), with the Cloudflare sign-in they just gave it: the
+ * account that owns this Worker, the domain's Email Routing and the rule that hands the address to this Worker,
+ * sending from the domain, the person's own Cloudflare user id (whom the web client lets in as the admin), and the web
+ * client at mail.<domain>. The same calls the cf commands in crates/cloudmail/src/setup.rs and web.rs make (`cf schema
+ * <command>` names each one's path), and the same names: running `cloudmail setup` or `cloudmail web enable` later
+ * finds what this made. Every step looks before it changes anything, so running it again is safe. A step that needs
+ * the person (a domain not on Cloudflare yet) stops the run and says what to do; sending is the one that may fail and
+ * leave the rest standing.
  */
-
-export const POLICY_NAME = "Cloudmail web sign-in";
-export const APP_NAME = "Cloudmail";
 
 /** A Cloudflare API answer, its envelope unwrapped. */
 export interface CfAnswer {
@@ -42,8 +40,8 @@ export function cfApi(accessToken: string, fetcher: typeof fetch = fetch): CfApi
 export interface Plan {
   /** The address mail comes to, e.g. you@example.com. */
   address: string;
-  /** An address the person reads today, which Cloudflare Access sends its sign-in codes to. */
-  signIn: string;
+  /** The OAuth client the person made in their Cloudflare account, which they sign in to the web client through. */
+  clientId: string;
   /** The web client's host, mail.<domain>. */
   host: string;
   /** This Worker's name and its account's workers.dev subdomain: `<worker>.<subdomain>.workers.dev`. */
@@ -59,10 +57,10 @@ export interface Step {
   link?: string;
 }
 
-export interface WebAccess {
+/** The web client: its host, and the Cloudflare user id of the person who set it up, its admin. */
+export interface WebSettings {
   host: string;
-  teamDomain: string;
-  aud: string;
+  adminId: string;
 }
 
 export interface Outcome {
@@ -70,7 +68,7 @@ export interface Outcome {
   /** Every step that matters went through: the Worker can be handed its admin. */
   complete: boolean;
   accountId?: string;
-  web?: WebAccess;
+  web?: WebSettings;
 }
 
 class Blocked extends Error {}
@@ -187,47 +185,12 @@ export async function provision(api: CfApi, plan: Plan): Promise<Outcome> {
       );
     }
 
-    // 6. Cloudflare Access in front of the web client: the account's Zero Trust team, one reusable policy letting in
-    // the two addresses, and a self-hosted application at the host.
-    const org = await api("GET", `/accounts/${acct}/access/organizations`);
-    const team = String(org.result?.auth_domain ?? "");
-    if (!org.ok || !team) {
-      stop({
-        step: "Zero Trust team",
-        detail: "Cloudflare Access needs a Zero Trust team on your account. Open Zero Trust once and choose a team name (it's free), then run setup again.",
-        link: "https://one.dash.cloudflare.com/",
-      });
-    }
-    steps.push({ step: "Zero Trust team", status: "exists", detail: team });
-
-    const emails = [...new Set([plan.address, plan.signIn])].sort();
-    const policyBody = { name: POLICY_NAME, decision: "allow", include: emails.map((email) => ({ email: { email } })) };
-    const policies = must(await api("GET", `/accounts/${acct}/access/policies?per_page=50`), "Access policy").result ?? [];
-    const policy = (policies as { id: string; name: string }[]).find((p) => p.name === POLICY_NAME);
-    const savedPolicy = must(
-      policy ? await api("PUT", `/accounts/${acct}/access/policies/${policy.id}`, policyBody) : await api("POST", `/accounts/${acct}/access/policies`, policyBody),
-      "Access policy",
-    );
-    const policyId = String(savedPolicy.result?.id ?? policy?.id ?? "");
-    steps.push({ step: "Access policy", status: policy ? "exists" : "done", detail: emails.join(", ") });
-
-    const appBody = {
-      name: APP_NAME,
-      type: "self_hosted",
-      domain: plan.host,
-      session_duration: "24h",
-      app_launcher_visible: true,
-      policies: [{ id: policyId, precedence: 1 }],
-    };
-    const apps = must(await api("GET", `/accounts/${acct}/access/apps?per_page=50`), "Access application").result ?? [];
-    const app = (apps as { id: string; domain?: string; aud?: string }[]).find((a) => a.domain?.toLowerCase() === plan.host);
-    const savedApp = must(
-      app ? await api("PUT", `/accounts/${acct}/access/apps/${app.id}`, appBody) : await api("POST", `/accounts/${acct}/access/apps`, appBody),
-      "Access application",
-    );
-    const aud = String(savedApp.result?.aud ?? app?.aud ?? "");
-    if (!aud) stop({ step: "Access application", detail: "Cloudflare didn't say the application's AUD tag. Run setup again." });
-    steps.push({ step: "Access application", status: app ? "exists" : "done", detail: plan.host });
+    // 6. Who the person is on Cloudflare: their user id is what the web client's sign-in lets in as the admin (an
+    // id_token from their OAuth client names it as its subject).
+    const me = must(await api("GET", "/user"), "your Cloudflare user");
+    const adminId = String(me.result?.id ?? "");
+    if (!adminId) stop({ step: "your Cloudflare user", detail: "Cloudflare didn't say your user id. Run setup again." });
+    steps.push({ step: "your Cloudflare user", status: "exists", detail: String(me.result?.email ?? adminId) });
 
     // 7. The host on this Worker (Cloudflare adds its DNS record and certificate).
     must(
@@ -236,7 +199,7 @@ export async function provision(api: CfApi, plan: Plan): Promise<Outcome> {
     );
     steps.push({ step: `web client at ${plan.host}`, status: "done" });
 
-    out.web = { host: plan.host, teamDomain: `https://${team.replace(/^https?:\/\//, "")}`, aud };
+    out.web = { host: plan.host, adminId };
     out.complete = true;
   } catch (err) {
     if (!(err instanceof Blocked)) throw err;

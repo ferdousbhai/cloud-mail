@@ -1,6 +1,6 @@
 // Cloudmail's service worker keeps the app's own files, so the window opens without a network. It never keeps mail:
 // nothing under /api/ is cached, and every file is fetched fresh when the network answers.
-const SHELL = "cloudmail-shell-v1";
+const SHELL = "cloudmail-shell-v2";
 const FILES = ["/", "/app.js", "/app.css", "/icon.svg", "/manifest.webmanifest"];
 
 self.addEventListener("install", (event) => {
@@ -16,13 +16,14 @@ self.addEventListener("activate", (event) => {
 self.addEventListener("fetch", (event) => {
   const request = event.request;
   const url = new URL(request.url);
-  if (request.method !== "GET" || url.origin !== location.origin || url.pathname.startsWith("/api/")) return;
+  // Signing in and out is the network's alone: a page kept from before must never stand in for it.
+  if (request.method !== "GET" || url.origin !== location.origin || url.pathname.startsWith("/api/") || url.pathname.startsWith("/auth/")) return;
   const shell = request.mode === "navigate" ? "/" : FILES.includes(url.pathname) ? url.pathname : null;
   if (!shell) return;
   event.respondWith(
     fetch(request)
       .then((response) => {
-        // Only a page the Worker served itself: a sign-in redirect to Access is not the app.
+        // Only the app itself: the sign-in page (a 401) or a redirect is not.
         if (response.ok && response.type === "basic") {
           const copy = response.clone();
           caches.open(SHELL).then((cache) => cache.put(shell, copy));
