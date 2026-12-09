@@ -112,7 +112,8 @@ test("the admin signs in with Cloudflare: PKCE, scope openid alone, no secret, a
     response_type: "code",
     client_id: CF_CLIENT,
     redirect_uri: `https://${HOST}/auth/callback`,
-    scope: "openid",
+    // With a permission: Cloudflare's consent fails on `openid` alone.
+    scope: "openid user-details.read",
     code_challenge_method: "S256",
   });
   expect(to.searchParams.get("state")).toBeTruthy();

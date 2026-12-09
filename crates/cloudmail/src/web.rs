@@ -67,7 +67,7 @@ pub fn client_steps(hosts: &[String]) -> Vec<String> {
         } else {
             format!("Redirect URLs, one for each host: {}", urls.join(", "))
         },
-        "Scopes: any one read scope, such as User Details Read (sign-in asks for none of them).".into(),
+        "Scopes: User Details Read (sign-in asks for it; Cloudflare refuses a sign-in that asks for no permission).".into(),
         "Create it, then run `cloudmail web cloudflare --client-id <its client ID>`.".into(),
     ]
 }

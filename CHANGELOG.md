@@ -5,6 +5,11 @@ What changed since the last release, for its notes: the notes themselves are the
 
 ## Unreleased
 
+- Signing in to the web client with Cloudflare failed on Cloudflare's consent page ("authorization failed"): it
+  asked for `openid` alone, and Cloudflare's own server fails to grant a sign-in that asks for no permission. It now
+  asks for `openid` with *User Details Read*, the scope the OAuth client's steps already gave it; a client made with
+  another read scope needs *User Details Read* added. The access token that comes with it is never used.
+
 - Sending limits hold for sends at the same moment: the worker takes a send's place in the last hour and day in one
   statement before the message goes to the Email Service, where it counted sent mail first and stored the message
   after, so several sends at once could all pass the last place. A send the Email Service refused outright gives its

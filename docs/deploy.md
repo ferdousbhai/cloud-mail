@@ -24,8 +24,8 @@ make the same Worker.
 3. Enter the address you want mail at (`you@yourdomain.com`), and the ID of the OAuth client you sign in to your
    mail on the web with. Make it first in the Cloudflare dashboard, as the page says: *Manage Account* → *OAuth
    clients* → *Create client*, response types *Code* and *ID Token*, grant type *Authorization Code*, token endpoint
-   authentication *None (PKCE)*, redirect URL `https://mail.<your domain>/auth/callback`, and any one read scope,
-   such as *User Details Read*.
+   authentication *None (PKCE)*, redirect URL `https://mail.<your domain>/auth/callback`, and the scope *User
+   Details Read*, which sign-in asks for.
 4. Press **Sign in with Cloudflare** and approve. If your domain gets its mail somewhere else today, the page asks
    first, because setup replaces the domain's MX records.
 5. Setup then does what `cloudmail setup` and `cloudmail web enable` do:

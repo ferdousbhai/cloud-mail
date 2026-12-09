@@ -349,14 +349,15 @@ cloudmail web allow sam@gmail.com sam                # that Google account opens
 cloudmail web status                                 # the host, how people sign in, and which Google accounts
 ```
 
-**You** sign in with your Cloudflare account, through an OAuth client you make once in the Cloudflare dashboard
-(no API makes one): *Manage Account* → *OAuth clients* → *Create client*, with response types *Code* and *ID Token*,
-grant type *Authorization Code*, token endpoint authentication *None (PKCE)*, redirect URL
-`https://mail.yourdomain.com/auth/callback` and any one read scope, such as *User Details Read*. `web enable` prints
-these steps until it's done; with more than one host, the client lists each host's redirect URL. `cloudmail web cloudflare --client-id <ID>` then records it, and records the Cloudflare
-user `cf` is signed in as (from Cloudflare's `/user`): an id token from that client whose subject is anyone else is
-refused, the page says which user it was, and the worker logs it. A client made in the dashboard is private to your
-account: only its members can sign in through it at all.
+**You** sign in with your Cloudflare account, through an OAuth client you make once in the Cloudflare dashboard (no
+API makes one): *Manage Account* → *OAuth clients* → *Create client*, with response types *Code* and *ID Token*, grant
+type *Authorization Code*, token endpoint authentication *None (PKCE)*, redirect URL
+`https://mail.yourdomain.com/auth/callback` and the scope *User Details Read*, which sign-in asks for (Cloudflare's
+consent page fails on a sign-in that asks for no permission). `web enable` prints these steps until it's done; with
+more than one host, the client lists each host's redirect URL. `cloudmail web cloudflare --client-id <ID>` then
+records it, and records the Cloudflare user `cf` is signed in as (from Cloudflare's `/user`): an id token from that
+client whose subject is anyone else is refused, the page says which user it was, and the worker logs it. A client made
+in the dashboard is private to your account: only its members can sign in through it at all.
 
 **Everyone else** signs in with Google, through a Google OAuth client of yours (a *Web application*, its authorized
 redirect URI `https://mail.yourdomain.com/auth/callback`): `cloudmail web google --client-id <ID>` reads its secret

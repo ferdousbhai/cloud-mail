@@ -3,8 +3,10 @@
  * authorization code flow with PKCE (S256), a state and a nonce, at /auth/login, /auth/callback and /auth/logout.
  *
  * - The admin signs in with their Cloudflare account, through an OAuth client they made in it (private, PKCE, no
- *   secret; `cloudmail web cloudflare`). The scope is `openid` alone: a client made in the dashboard may ask for nothing
- *   more. Its id_token's `sub` must be the Cloudflare user id recorded for the admin.
+ *   secret; `cloudmail web cloudflare`). The scope is `openid` with User Details Read: Cloudflare's consent page fails
+ *   (a 500 from its own server) when nothing but `openid` is asked, and a client made in the dashboard may allow no
+ *   more of OpenID's. The access token is never used. The id_token's `sub` must be the Cloudflare user id recorded for
+ *   the admin.
  * - Everyone else signs in with Google (`cloudmail web google`; a web client, whose secret is the Worker secret
  *   GOOGLE_CLIENT_SECRET), scope `openid email`. The address, which Google must have verified, opens the mail of the
  *   user `cloudmail web allow` gave it to.
@@ -33,7 +35,7 @@ export const PROVIDERS: Record<ProviderName, Provider> = {
   cloudflare: {
     discovery: "https://dash.cloudflare.com/.well-known/openid-configuration",
     issuers: ["https://dash.cloudflare.com"],
-    scope: "openid",
+    scope: "openid user-details.read",
     label: "Cloudflare",
   },
   google: {
@@ -84,7 +86,7 @@ export function clientSteps(host: string, last: string): string[] {
     "In the Cloudflare dashboard, open Manage Account → OAuth clients → Create client.",
     "Response types: Code and ID Token. Grant type: Authorization Code. Token endpoint authentication: None (PKCE).",
     `Redirect URL: https://${host}/auth/callback`,
-    "Scopes: any one read scope, such as User Details Read (sign-in asks for none of them).",
+    "Scopes: User Details Read (sign-in asks for it; Cloudflare refuses a sign-in that asks for no permission).",
     `Create it, ${last}`,
   ];
 }
