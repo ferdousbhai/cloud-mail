@@ -229,7 +229,10 @@ fn older_worker(req: &Req) -> (u16, Vec<u8>, &'static str) {
 }
 
 fn temp_home(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("cloudmail-it-{tag}-{}", std::process::id()));
+    // Each call a folder of its own: tests run side by side, several with the same tag, and each removes its own.
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let d = std::env::temp_dir().join(format!("cloudmail-it-{tag}-{}-{n}", std::process::id()));
     std::fs::create_dir_all(&d).unwrap();
     d
 }
@@ -265,7 +268,9 @@ fn cloudmail_env(m: &Mock, args: &[&str], stdin: Option<&str>, env: &[(&str, Opt
     if let Some(s) = stdin {
         child.stdin.take().unwrap().write_all(s.as_bytes()).unwrap();
     }
-    child.wait_with_output().unwrap()
+    let out = child.wait_with_output().unwrap();
+    let _ = std::fs::remove_dir_all(&home);
+    out
 }
 
 /// The JSON a command printed: its envelope on stdout when it worked, its error at the end of stderr when it failed,
@@ -942,6 +947,7 @@ fn connect_trades_an_invite_for_a_token_in_the_keyring() {
     let v = json_out(&run(&["connect", &good]));
     assert_eq!(v["error"]["code"], "error");
     assert!(json_out(&run(&["connect", &good, "--force"]))["ok"].as_bool().unwrap());
+    let _ = std::fs::remove_dir_all(&home);
 }
 
 #[test]
@@ -1090,6 +1096,7 @@ fn watch_within(m: &Mock, args: &[&str], secs: u64) -> Output {
         if std::time::Instant::now() > deadline {
             child.kill().unwrap();
             let o = child.wait_with_output().unwrap();
+            let _ = std::fs::remove_dir_all(&home);
             panic!(
                 "watch still running after {secs}s: {}",
                 String::from_utf8_lossy(&o.stderr)
@@ -1097,7 +1104,9 @@ fn watch_within(m: &Mock, args: &[&str], secs: u64) -> Output {
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    child.wait_with_output().unwrap()
+    let o = child.wait_with_output().unwrap();
+    let _ = std::fs::remove_dir_all(&home);
+    o
 }
 
 fn printed_ids(o: &Output) -> Vec<String> {
@@ -1208,6 +1217,7 @@ fn watch_stops_when_the_token_is_refused() {
         "{}",
         String::from_utf8_lossy(&o.stderr)
     );
+    let _ = std::fs::remove_dir_all(&home);
 }
 
 #[test]
@@ -1219,6 +1229,7 @@ fn attachment_save_uses_server_filename() {
     let path = PathBuf::from(v["data"]["path"].as_str().unwrap());
     assert_eq!(path.file_name().unwrap(), "menu card.pdf");
     assert_eq!(std::fs::read(&path).unwrap(), b"%PDF");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1420,6 +1431,7 @@ fn open_starts_the_desktop_app_with_its_links() {
         "{}",
         json_out(&o)
     );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A default mail app chosen before the app was renamed (0.8) names its old `.desktop` file: any run of the CLI points
@@ -1446,6 +1458,7 @@ fn a_mailto_default_follows_the_app_to_its_new_name() {
         std::fs::read_to_string(data.join("applications/mimeapps.list")).unwrap(),
         after
     );
+    let _ = std::fs::remove_dir_all(&home);
 }
 
 /// The command line is GTK-free: it links nothing of GTK, and `--help` and `--version` need no display.
@@ -1457,20 +1470,22 @@ fn the_command_line_needs_no_display_and_links_no_gtk() {
     for gui in ["libgtk", "libgdk", "libwebkit", "libadwaita"] {
         assert!(!libraries.contains(gui), "cloudmail links {gui}:\n{libraries}");
     }
+    let home = temp_home("nodisplay");
     for flag in ["--help", "--version"] {
         let o = Command::new(exe)
             .arg(flag)
             .env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY")
             .env("DBUS_SESSION_BUS_ADDRESS", NO_BUS)
-            .env("HOME", temp_home("nodisplay"))
-            .env("XDG_CONFIG_HOME", temp_home("nodisplay").join("config"))
-            .env("XDG_DATA_HOME", temp_home("nodisplay").join("data"))
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .env("XDG_DATA_HOME", home.join("data"))
             .output()
             .unwrap();
         assert_eq!(o.status.code(), Some(0), "{flag}");
         assert!(String::from_utf8_lossy(&o.stdout).contains("cloudmail"), "{flag}");
     }
+    let _ = std::fs::remove_dir_all(&home);
 }
 
 #[test]
@@ -1650,6 +1665,7 @@ fn compose_and_reply_attach_files_through_the_worker() {
             .is_none()
     );
     assert_eq!(requests(&m).iter().filter(|r| r.path == "/api/send").count(), 3);
+    let _ = std::fs::remove_dir_all(&files);
 }
 
 #[test]
@@ -1746,6 +1762,7 @@ fn bad_attachments_fail_before_anything_is_sent() {
     );
     assert_fails!(o, "usage");
     assert_eq!(json_out(&o)["error"]["message"], "the attachments are too large");
+    let _ = std::fs::remove_dir_all(&files);
 }
 
 // ---------- the keyring (tests/support) ----------
@@ -1801,13 +1818,14 @@ fn secrets_live_in_the_keyring() {
             .contains("keyring (Secret Service) isn't available"),
         "{v}"
     );
+    let _ = std::fs::remove_dir_all(&home);
 }
 
 #[test]
 fn search_refinements_reach_the_worker() {
     let m = mock(default_handler);
-    let sources = temp_home("search-sources").join("sources.jsonl");
-    let _ = std::fs::remove_file(&sources);
+    let dir = temp_home("search-sources");
+    let sources = dir.join("sources.jsonl");
     let args = [
         "search",
         "invoice",
@@ -1876,6 +1894,7 @@ fn search_refinements_reach_the_worker() {
     let o = cloudmail(&m, &["search", "--date", "last_30_days", "--count"], None);
     assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "1");
     assert!(!requests(&m).last().unwrap().path.contains("date_before"));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2049,7 +2068,6 @@ fn every_id_a_command_says_is_one_open_takes() {
     let m = mock(drafts_worker());
     let home = temp_home("open-said");
     let sources = home.join("sources.jsonl");
-    let _ = std::fs::remove_file(&sources);
     let (app, started) = (home.join("cloudmail-gtk"), home.join("args"));
     std::fs::write(
         &app,
@@ -2086,6 +2104,7 @@ fn every_id_a_command_says_is_one_open_takes() {
             "{id}"
         );
     }
+    let _ = std::fs::remove_dir_all(&home);
 }
 
 /// What a command said it showed, where `GHOST_SOURCES` named a file.
@@ -2102,8 +2121,8 @@ fn a_draft_is_written_shown_changed_and_sent_only_when_asked() {
     let m = mock(drafts_worker());
     let files = attachment_files("drafts");
     let (pdf, notes) = (path_arg(&files, "report.pdf"), path_arg(&files, "notes.txt"));
-    let sources = temp_home("drafts-sources").join("sources.jsonl");
-    let _ = std::fs::remove_file(&sources);
+    let dir = temp_home("drafts-sources");
+    let sources = dir.join("sources.jsonl");
     let env = [("GHOST_SOURCES", sources.to_str())];
     let run = |args: &[&str]| cloudmail_env(&m, args, None, &env);
     let last = |method: &str| requests(&m).into_iter().rfind(|r| r.method == method).unwrap();
@@ -2279,6 +2298,8 @@ fn a_draft_is_written_shown_changed_and_sent_only_when_asked() {
     assert_eq!(v["summary"], "1 draft deleted");
     assert_fails!(run(&["draft", "delete", reply, "--yes"]), "not_found");
     assert_eq!(json_out(&run(&["draft", "list"]))["summary"], "0 drafts");
+    let _ = std::fs::remove_dir_all(&files);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
