@@ -35,22 +35,6 @@ pub fn path() -> PathBuf {
     config_dir().join("cloudmail").join("config.toml")
 }
 
-/// Pre-rename location, still read (and migrated) for compatibility.
-fn legacy_path() -> PathBuf {
-    config_dir().join("cloud-mail").join("config.toml")
-}
-
-/// Copies the legacy config to the new location once, if only the legacy one exists.
-pub fn migrate_legacy() -> Option<PathBuf> {
-    let (new, old) = (path(), legacy_path());
-    if new.exists() || !old.exists() {
-        return None;
-    }
-    let text = std::fs::read_to_string(&old).ok()?;
-    write_private(&new, &text).ok()?;
-    Some(new)
-}
-
 pub fn read_file(path: &Path) -> Result<Option<FileConfig>> {
     match std::fs::read_to_string(path) {
         Ok(text) => toml::from_str::<FileConfig>(&text)
@@ -108,23 +92,17 @@ pub(crate) fn write_private(path: &Path, contents: &str) -> std::io::Result<()> 
     Ok(())
 }
 
-const API_URL_ENV: [&str; 2] = ["CLOUDMAIL_API_URL", "CLOUD_MAIL_API_URL"];
-const API_TOKEN_ENV: [&str; 2] = ["CLOUDMAIL_API_TOKEN", "CLOUD_MAIL_API_TOKEN"];
+const API_URL_ENV: &str = "CLOUDMAIL_API_URL";
+const API_TOKEN_ENV: &str = "CLOUDMAIL_API_TOKEN";
 
 fn env_value(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.trim().is_empty())
 }
 
-fn env(keys: &[&str]) -> Option<String> {
-    keys.iter().find_map(|k| env_value(k))
-}
-
 /// The environment variables that are set and so override the config file.
 pub fn env_overrides() -> Vec<&'static str> {
-    API_URL_ENV
+    [API_URL_ENV, API_TOKEN_ENV]
         .into_iter()
-        .zip(API_TOKEN_ENV)
-        .flat_map(|(u, t)| [u, t])
         .filter(|k| env_value(k).is_some())
         .collect()
 }
@@ -168,17 +146,13 @@ pub fn keyring_token() -> Result<Option<String>> {
     crate::keyring::get(crate::keyring::API_TOKEN)
 }
 
-/// Loads config: the URL from env (CLOUDMAIL_API_URL, legacy CLOUD_MAIL_*) over the file, the token
-/// from env (CLOUDMAIL_API_TOKEN) over the keyring.
+/// Loads config: the URL from env (CLOUDMAIL_API_URL) over the file, the token from env (CLOUDMAIL_API_TOKEN)
+/// over the keyring.
 pub fn load() -> Result<Config> {
-    migrate_legacy();
-    let mut file = match read_file(&path())? {
-        Some(f) => f,
-        None => read_file(&legacy_path())?.unwrap_or_default(),
-    };
+    let mut file = read_file(&path())?.unwrap_or_default();
     migrate_secrets(&mut file)?;
-    let api_url = env(&API_URL_ENV).or(file.api_url).filter(|v| !v.trim().is_empty());
-    let api_token = match env(&API_TOKEN_ENV) {
+    let api_url = env_value(API_URL_ENV).or(file.api_url).filter(|v| !v.trim().is_empty());
+    let api_token = match env_value(API_TOKEN_ENV) {
         Some(t) => Some(t),
         // Only an install that has a worker has a token to look for.
         None if api_url.is_some() => crate::keyring::get(crate::keyring::API_TOKEN)?,

@@ -75,7 +75,6 @@ fn mode_from_raw_args() -> Mode {
 }
 
 fn main() {
-    config::migrate_legacy();
     // The desktop app's choices of default application name its `.desktop` file, which was renamed in 0.8.
     cloudmail_api::desktop::migrate_mimeapps();
     if let Some(home) = agent_skill::home() {

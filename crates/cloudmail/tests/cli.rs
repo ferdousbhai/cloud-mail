@@ -251,8 +251,6 @@ fn cloudmail_env(m: &Mock, args: &[&str], stdin: Option<&str>, env: &[(&str, Opt
         .env("HOME", &home)
         .env("CLOUDMAIL_API_URL", &m.url)
         .env("CLOUDMAIL_API_TOKEN", "test-token")
-        .env_remove("CLOUD_MAIL_API_URL")
-        .env_remove("CLOUD_MAIL_API_TOKEN")
         .current_dir(&home)
         .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
