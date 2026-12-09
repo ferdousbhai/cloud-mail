@@ -4,8 +4,8 @@
  * attachment shown rather than downloaded. The admin's list of who may sign in to the web client is here too.
  * Every query is scoped by the caller's user_id.
  */
-import { drafts } from "./drafts";
-import { loadMessages, readJson, THREAD_COLUMNS, type ThreadRow, threadSummary } from "./api";
+import { sendTaken } from "./drafts";
+import { loadMessages, mayHaveSent, readJson, THREAD_COLUMNS, type ThreadRow, threadSummary } from "./api";
 import { withLabels } from "./labels";
 import { CLIENT_ID_RE, signInConfig } from "./signin";
 import { findUser, type Caller, OWNER } from "./users";
@@ -208,11 +208,12 @@ export async function sendIfDue(env: Env, u: Caller, id: string): Promise<void> 
   if (!taken.meta.changes) return;
   let res: Response;
   try {
-    res = await drafts(env, u, new Request(`https://cloudmail.internal/api/drafts/${id}/send`, { method: "POST" }), `/api/drafts/${id}/send`);
+    res = await sendTaken(env, u, id);
   } catch (err) {
     res = error(`send failed: ${String(err)}`, 500);
   }
-  if (res.status === 200) return;
+  // Sent; or it may have been, and sendTaken kept it from being sent again, saying why.
+  if (res.status === 200 || mayHaveSent(res)) return;
   const why = ((await res.json().catch(() => ({}))) as { error?: string }).error ?? `send failed (${res.status})`;
   // Back among the drafts, saying why.
   await env.DB.prepare("UPDATE drafts SET send_at = NULL, send_error = ? WHERE id = ? AND user_id = ?").bind(why, id, u.id).run();
@@ -233,7 +234,8 @@ async function schedule(env: Env, u: Caller, req: Request, id: string, ctx: Exec
   if (req.method === "GET") {
     // Gone is sent: a sent draft is removed.
     if (!row) return json({ state: "sent" });
-    const state = row.send_at === -1 ? "sending" : row.send_at ? "scheduled" : row.send_error ? "failed" : "draft";
+    // Taken for sending with an error: it may have gone, and is not sent again (sendTaken in drafts.ts).
+    const state = row.send_at === -1 ? (row.send_error ? "failed" : "sending") : row.send_at ? "scheduled" : row.send_error ? "failed" : "draft";
     return json({ state, send_at: row.send_at && row.send_at > 0 ? row.send_at : null, error: row.send_error });
   }
   if (!row) return error("draft not found", 404);
@@ -247,7 +249,7 @@ async function schedule(env: Env, u: Caller, req: Request, id: string, ctx: Exec
   const body = await readJson<{ delay?: unknown }>(req);
   const delay = Number(body?.delay ?? 10);
   if (!Number.isFinite(delay) || delay < 0 || delay > MAX_SEND_DELAY_S) return error(`delay must be 0 to ${MAX_SEND_DELAY_S} seconds`);
-  if (row.send_at === -1) return error("it is already being sent", 409);
+  if (row.send_at === -1) return error(row.send_error ?? "it is already being sent", 409);
   const at = Date.now() + Math.round(delay * 1000);
   await env.DB.prepare("UPDATE drafts SET send_at = ?, send_error = NULL WHERE id = ? AND user_id = ?").bind(at, id, u.id).run();
   ctx.waitUntil(

@@ -18,3 +18,10 @@ What changed since the last release, for its notes: the notes themselves are the
   the grant it gave after, so a second trade caught in between revoked a grant that was not there yet and the first
   kept a working connection; now the claim, the grant and its tokens are one batch, and a trade that finds the code
   taken revokes whatever it gave.
+- A draft is sent once: `POST /api/drafts/:id/send` takes it for sending before it goes, as the undo window's send
+  already did, so two sends at once (or one during the undo window's) can't both deliver it; the second is a 409.
+  When the Email Service fails without saying whether it sent the message (`E_DELIVERY_FAILED`,
+  `E_INTERNAL_SERVER_ERROR`, an error with no code), or the draft can't be removed after it went, the draft stays
+  but is not sent again: a send says why, and its writer deletes it. A draft the Email Service refused outright is a
+  draft again, and a refused message gives its place in the sending limits back for every documented refusal, not
+  only for a message too large or with too many files.

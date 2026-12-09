@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { beforeEach, expect, test } from "bun:test";
+import { handleApi } from "../src/api";
 import { addMailbox, d1, migrate, r2, request, watchers } from "./support";
 
 let db: Database;
@@ -269,4 +270,76 @@ test("a draft is its writer's alone, and goes when they are purged", async () =>
   expect(db.query("SELECT COUNT(*) AS n FROM drafts").get()).toEqual({ n: 1 });
   expect(db.query("SELECT COUNT(*) AS n FROM draft_attachments").get()).toEqual({ n: 1 });
   expect([...bucket.objects.keys()]).toEqual([`draft/${mine.attachments[0].id}`]);
+});
+
+test("a draft sent twice at once goes once", async () => {
+  const draft = (await api<{ draft: Draft }>("POST", "/api/drafts", { to: ["ann@example.net"], subject: "Once", text: "x" })).body.draft;
+  // The Email Service takes a moment, so both sends are on their way before it answers either.
+  const quick = env.EMAIL.send;
+  (env.EMAIL as { send: unknown }).send = async (m: never) => {
+    await Bun.sleep(5);
+    return quick(m);
+  };
+  const both = await Promise.all([1, 2].map(() => api<{ error?: string }>("POST", `/api/drafts/${draft.id}/send`)));
+  expect(both.map((r) => r.status).sort()).toEqual([200, 409]);
+  expect(sent).toHaveLength(1);
+  // Gone is sent: a retry finds nothing to send.
+  expect((await api("POST", `/api/drafts/${draft.id}/send`)).status).toBe(404);
+  expect(sent).toHaveLength(1);
+});
+
+test("a draft the Email Service refused is a draft again; one it may have sent is never sent again", async () => {
+  const works = env.EMAIL.send;
+  let failure: { code: string; message: string } | null = { code: "E_SENDER_NOT_VERIFIED", message: "Sender address not allowed" };
+  (env.EMAIL as { send: unknown }).send = async (m: never) => {
+    if (failure) throw failure;
+    return works(m);
+  };
+  const draft = (await api<{ draft: Draft }>("POST", "/api/drafts", { to: ["ann@example.net"], subject: "Maybe", text: "x" })).body.draft;
+  const schedule = () => api<{ state: string; error: string | null }>("GET", `/api/drafts/${draft.id}/schedule`);
+
+  // Refused outright, it never went: it can be sent again.
+  expect((await api("POST", `/api/drafts/${draft.id}/send`)).status).toBe(502);
+  expect((await schedule()).body.state).toBe("draft");
+
+  // No answer to go by: it may have gone, so it stays out of reach of a retry, saying why.
+  failure = { code: "E_INTERNAL_SERVER_ERROR", message: "Internal service error" };
+  expect((await api("POST", `/api/drafts/${draft.id}/send`)).status).toBe(502);
+  failure = null;
+  const again = await api<{ error: string }>("POST", `/api/drafts/${draft.id}/send`);
+  expect(again.status).toBe(409);
+  expect(again.body.error).toMatch(/^send failed: E_INTERNAL_SERVER_ERROR Internal service error\. It may have gone anyway, so it is not sent again/);
+  expect((await schedule()).body).toMatchObject({ state: "failed", error: again.body.error });
+  // Nor by sending it after an undo window.
+  const ctx = { waitUntil: () => {}, passThroughOnException() {} } as unknown as ExecutionContext;
+  const scheduled = await handleApi(
+    new Request(`https://cloudmail.test.workers.dev/api/drafts/${draft.id}/schedule`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${OWNER}`, "content-type": "application/json" },
+      body: JSON.stringify({ delay: 0 }),
+    }),
+    env,
+    ctx,
+  );
+  expect(scheduled.status).toBe(409);
+  expect(((await scheduled.json()) as { error: string }).error).toBe(again.body.error);
+  expect(sent).toHaveLength(0);
+  // Its writer deletes it once they know.
+  expect((await api("DELETE", `/api/drafts/${draft.id}`)).status).toBe(200);
+});
+
+test("a draft sent but not removed after is not sent again", async () => {
+  const draft = (await api<{ draft: Draft }>("POST", "/api/drafts", { to: ["ann@example.net"], subject: "Kept", text: "x" })).body.draft;
+  const batch = env.DB.batch;
+  (env.DB as { batch: unknown }).batch = async (stmts: { sql: string }[]) => {
+    if (stmts.some((s) => s.sql.startsWith("DELETE FROM drafts"))) throw new Error("D1 is unavailable");
+    return batch(stmts as never);
+  };
+  const res = await api<{ ok: boolean; warning: string }>("POST", `/api/drafts/${draft.id}/send`);
+  expect(res.body).toMatchObject({ ok: true, warning: "it was sent, but its draft couldn't be removed: delete the draft, don't send it again" });
+  (env.DB as { batch: unknown }).batch = batch;
+  const again = await api<{ error: string }>("POST", `/api/drafts/${draft.id}/send`);
+  expect(again.status).toBe(409);
+  expect(again.body.error).toBe("it was sent, but its draft couldn't be removed: delete the draft, don't send it again");
+  expect(sent).toHaveLength(1);
 });

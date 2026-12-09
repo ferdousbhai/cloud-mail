@@ -1,4 +1,4 @@
-import { deliver, type OutgoingAttachment, oversized, parseAttachments, readJson, senderIdentity, tooLarge } from "./api";
+import { deliver, mayHaveSent, type OutgoingAttachment, oversized, parseAttachments, readJson, senderIdentity, tooLarge } from "./api";
 import { forwardContent, type Forwarded, timeZone } from "./forward";
 import type { Caller } from "./users";
 import { type Address, byteLength, error, json, newId, parseAddressList, textToHtml } from "./util";
@@ -124,6 +124,68 @@ async function remove(env: Env, id: string, files: FileRow[]): Promise<void> {
   if (files.length) await env.BUCKET.delete(files.map((x) => x.r2_key)).catch(() => {});
 }
 
+const KEPT_AFTER_SENDING = "it was sent, but its draft couldn't be removed: delete the draft, don't send it again";
+
+/**
+ * Sends a draft its writer has taken for sending (`send_at` -1), and keeps what came of it. Sent, the draft goes.
+ * Refused, or never sent, it is a draft again. When the Email Service failed without saying whether it went, or it went
+ * and the draft could not be removed, it stays taken with the reason as its `send_error`, so no retry sends it again;
+ * its writer deletes it.
+ */
+export async function sendTaken(env: Env, u: Caller, id: string): Promise<Response> {
+  const release = () => env.DB.prepare("UPDATE drafts SET send_at = NULL WHERE id = ? AND user_id = ? AND send_at = -1").bind(id, u.id).run();
+  const keep = (why: string) => env.DB.prepare("UPDATE drafts SET send_error = ? WHERE id = ? AND user_id = ?").bind(why, id, u.id).run();
+  let draft: Awaited<ReturnType<typeof find>>;
+  let res: Response;
+  try {
+    draft = await find(env, u.id, id);
+    if (!draft) return error("draft not found", 404);
+    const attachments: OutgoingAttachment[] = [];
+    for (const file of draft.files) {
+      const obj = await env.BUCKET.get(file.r2_key);
+      if (!obj) {
+        await release();
+        return error(`the draft's file ${file.filename} is gone; remove it from the draft and attach it again`, 409);
+      }
+      attachments.push({ filename: file.filename, mimeType: file.mime_type, bytes: new Uint8Array(await obj.arrayBuffer()) });
+    }
+    const d = view(draft.row, draft.files);
+    // deliver() throws only before the message goes.
+    res = await deliver(env, u, {
+      from: d.from || undefined,
+      to: d.to,
+      cc: d.cc,
+      bcc: d.bcc,
+      subject: d.subject,
+      text: d.text,
+      replyToMessageId: d.reply_to_message_id,
+      attachments,
+    });
+  } catch (err) {
+    await release().catch(() => {});
+    throw err;
+  }
+  if (res.status !== 200) {
+    if (!mayHaveSent(res)) {
+      await release();
+      return res;
+    }
+    const why = ((await res.clone().json()) as { error?: string }).error ?? `send failed (${res.status})`;
+    await keep(`${why}. It may have gone anyway, so it is not sent again: delete this draft, or write it again if it never arrived`);
+    return res;
+  }
+  // The mail has gone out: a draft that stays must not look like a failed send, nor be sent again.
+  try {
+    await remove(env, id, draft.files);
+    return res;
+  } catch (err) {
+    console.error("sent but the draft was not removed", err);
+    await keep(KEPT_AFTER_SENDING).catch(() => {});
+    const sent = (await res.json()) as Record<string, unknown>;
+    return json({ ...sent, warning: KEPT_AFTER_SENDING });
+  }
+}
+
 /**
  * `/api/drafts…`: messages written and not yet sent. A worker from before drafts answers these paths with a plain
  * 404 "not found", which the client reads as "update your worker": nothing here may say that. A draft that is not
@@ -205,35 +267,15 @@ export async function drafts(env: Env, u: Caller, req: Request, path: string): P
 
   if (m[2]) {
     if (method !== "POST") return notAllowed();
-    const draft = await find(env, u.id, id);
-    if (!draft) return missing();
-    const attachments: OutgoingAttachment[] = [];
-    for (const file of draft.files) {
-      const obj = await env.BUCKET.get(file.r2_key);
-      if (!obj) return error(`the draft's file ${file.filename} is gone; remove it from the draft and attach it again`, 409);
-      attachments.push({ filename: file.filename, mimeType: file.mime_type, bytes: new Uint8Array(await obj.arrayBuffer()) });
+    // Taken before it goes, so that two sends at once can't both deliver it (the undo window's send takes it so too).
+    const taken = await env.DB.prepare("UPDATE drafts SET send_at = -1, send_error = NULL WHERE id = ? AND user_id = ? AND (send_at IS NULL OR send_at > 0)")
+      .bind(id, u.id)
+      .run();
+    if (!taken.meta.changes) {
+      const row = await env.DB.prepare("SELECT send_error FROM drafts WHERE id = ? AND user_id = ?").bind(id, u.id).first<{ send_error: string | null }>();
+      return row ? error(row.send_error ?? "it is already being sent", 409) : missing();
     }
-    const d = view(draft.row, draft.files);
-    const res = await deliver(env, u, {
-      from: d.from || undefined,
-      to: d.to,
-      cc: d.cc,
-      bcc: d.bcc,
-      subject: d.subject,
-      text: d.text,
-      replyToMessageId: d.reply_to_message_id,
-      attachments,
-    });
-    if (res.status !== 200) return res;
-    // The mail has gone out: a draft that stays must not look like a failed send.
-    try {
-      await remove(env, id, draft.files);
-      return res;
-    } catch (err) {
-      console.error("sent but the draft was not removed", err);
-      const sent = (await res.json()) as Record<string, unknown>;
-      return json({ ...sent, warning: "it was sent, but its draft couldn't be removed: delete the draft, don't send it again" });
-    }
+    return sendTaken(env, u, id);
   }
 
   const draft = await find(env, u.id, id);

@@ -180,6 +180,8 @@ test("a send the Email Service may have made counts; one it refused does not", a
   };
   // Refused outright, it never went: the hour's one message is still to come.
   expect((await send()).status).toBe(413);
+  failure = { code: "E_SENDER_NOT_VERIFIED", message: "Sender address not allowed" };
+  expect((await send()).status).toBe(502);
   // No answer to go by: it may have gone, so it takes the place.
   failure = { code: "E_INTERNAL_SERVER_ERROR", message: "upstream timed out" };
   expect((await send()).status).toBe(502);

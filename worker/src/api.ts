@@ -522,6 +522,43 @@ async function send(env: Env, u: Caller, req: Request): Promise<Response> {
   });
 }
 
+/**
+ * The Email Service's errors that refuse a message before it goes: its documented codes but E_DELIVERY_FAILED and
+ * E_INTERNAL_SERVER_ERROR. After any other failure, those two or one with no code, the message may have gone.
+ */
+const REFUSED = new Set([
+  "E_VALIDATION_ERROR",
+  "E_FIELD_MISSING",
+  "E_TOO_MANY_RECIPIENTS",
+  "E_TOO_MANY_ATTACHMENTS",
+  "E_SENDER_NOT_VERIFIED",
+  "E_SENDER_DOMAIN_NOT_AVAILABLE",
+  "E_SENDER_DOMAIN_NOT_CONFIGURED",
+  "E_EMAIL_SENDING_NOT_READY",
+  "E_RECIPIENT_NOT_ALLOWED",
+  "E_RECIPIENT_PLAN_RESTRICTED",
+  "E_RECIPIENT_SUPPRESSED",
+  "E_ACCOUNT_SUSPENDED",
+  "E_CONTENT_TOO_LARGE",
+  "E_RATE_LIMIT_EXCEEDED",
+  "E_DAILY_LIMIT_EXCEEDED",
+  "E_HEADER_NOT_ALLOWED",
+  "E_HEADER_USE_API_FIELD",
+  "E_HEADER_VALUE_INVALID",
+  "E_HEADER_VALUE_TOO_LONG",
+  "E_HEADER_NAME_INVALID",
+  "E_HEADERS_TOO_LARGE",
+  "E_HEADERS_TOO_MANY",
+]);
+
+/** deliver()'s failures after which the message may have gone all the same. */
+const unsure = new WeakSet<Response>();
+
+/** Whether deliver() failed in a way that may have sent the message: then it must not be sent again unasked. */
+export function mayHaveSent(res: Response): boolean {
+  return unsure.has(res);
+}
+
 /** Sends a message and keeps it in Sent. */
 export async function deliver(env: Env, u: Caller, msg: Outgoing): Promise<Response> {
   const { to, cc, bcc, attachments } = msg;
@@ -572,9 +609,11 @@ export async function deliver(env: Env, u: Caller, msg: Outgoing): Promise<Respo
   } catch (err) {
     const e = err as { code?: string; message?: string };
     const status = e.code === "E_CONTENT_TOO_LARGE" ? 413 : e.code === "E_TOO_MANY_ATTACHMENTS" ? 400 : 502;
+    const res = error(`send failed: ${e.code ?? ""} ${e.message ?? String(err)}`.trim(), status);
     // Refused outright, it never went. Any other failure may have come after it went, so it keeps its place.
-    if (status !== 502) await releaseSend(env, place).catch((why) => console.error("send refused, its place not given back", why));
-    return error(`send failed: ${e.code ?? ""} ${e.message ?? String(err)}`.trim(), status);
+    if (REFUSED.has(e.code ?? "")) await releaseSend(env, place).catch((why) => console.error("send refused, its place not given back", why));
+    else unsure.add(res);
+    return res;
   }
 
   // The mail has gone out. Anything failing from here must not look like a failed send, or a
