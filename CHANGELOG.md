@@ -29,3 +29,8 @@ What changed since the last release, for its notes: the notes themselves are the
   elsewhere with Bcc (`cloudmail draft create --bcc`, an agent) opened in the app used to be sent to its Bcc unseen;
   now a change to a draft in Drafts always carries the Bcc the window shows, so it goes to no one the window did not
   show, a draft kept on this computer by an earlier version included.
+- Release packages: the aarch64 package is built in Arch Linux ARM's root filesystem only once its signature verifies
+  against the Arch Linux ARM Build System key the repository pins (`bin/arch-arm-image`, `packaging/archlinuxarm.asc`);
+  before, the workflow imported whatever the mirror served. GitHub attests each package's provenance (the packages
+  workflow, the tag, its commit), and `bin/release` signs only a package whose attestation `gh attestation verify`
+  accepts. Every GitHub Action the workflows use is pinned to a commit.

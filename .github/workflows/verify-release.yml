@@ -17,14 +17,13 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.event.release.tag_name }}
+      # Imported only once its signature verifies against the Arch Linux ARM key this repository pins.
       - name: Prepare native Arch Linux ARM image
         if: matrix.arch == 'aarch64'
-        run: |
-          curl --fail --location --retry 3 https://ca.us.mirror.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz -o /tmp/archlinuxarm.tar.gz
-          docker import /tmp/archlinuxarm.tar.gz cloudmail-archlinuxarm:ci
+        run: bin/arch-arm-image cloudmail-archlinuxarm:ci
       - name: Verify the triggering release
         env:
           RELEASE_TAG: ${{ github.event.release.tag_name }}

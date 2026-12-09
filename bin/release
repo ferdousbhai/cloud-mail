@@ -93,6 +93,11 @@ for arch in x86_64 aarch64; do
   for field in 'pkgname = cloudmail' "pkgver = $version-1" "arch = $arch"; do
     grep -qxF "$field" <<< "$info" || { echo "Invalid package metadata: $field" >&2; exit 1; }
   done
+  # What the build says of itself is not enough to sign: GitHub's attestation must bind these very bytes to the
+  # packages workflow, run on GitHub's own runners for this tag at the release's commit.
+  gh attestation verify "$package" --repo "$gh_repo" --signer-workflow "$gh_repo/.github/workflows/packages.yml" \
+    --source-ref "refs/tags/$tag" --source-digest "$source_commit" --deny-self-hosted-runners >/dev/null \
+    || { echo "cloudmail-$arch has no attested provenance from the packages workflow for $tag at $source_commit; not signing it." >&2; exit 1; }
   cp "$package" "$out/assets/"
 done
 # Validate both packages before requesting any signature or touching the draft release.

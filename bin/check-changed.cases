@@ -79,6 +79,7 @@ docs/images/cloudmail-inbox.webp                        => nothing
 crates/cloudmail-gtk/dev/preview.sh                     => nothing
 shared-support.json                                     => nothing
 bin/check-shared-support                                => nothing
+bin/arch-arm-image                                      => nothing
 bin/build-package                                       => nothing
 bin/release                                             => nothing
 bin/release-on-tag                                      => nothing
@@ -90,6 +91,7 @@ packaging/repo/add_signed_repo.sha256                   => nothing
 packaging/aur/cloudmail/PKGBUILD                        => nothing
 packaging/aur/cloudmail/.SRCINFO                        => nothing
 packaging/test-check-links.sh                           => nothing
+packaging/archlinuxarm.asc                              => nothing
 
 # Together: every rule a path matches counts, and one path that means everything decides.
 AGENTS.md README.md                                     => rust

@@ -3,6 +3,7 @@
 import fcntl
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -160,6 +161,75 @@ class VerificationTests(unittest.TestCase):
             self.assertFalse(log.exists())
 
 
+class ArmImageTests(unittest.TestCase):
+    """bin/arch-arm-image: Arch Linux ARM's root filesystem is imported only when the key this repository pins signed it."""
+    SCRIPT = ROOT / 'bin/arch-arm-image'
+
+    def gpg(self, home, *args, **kwargs):
+        return subprocess.run(['gpg', '--homedir', str(home), '--batch', *args], check=True, capture_output=True, **kwargs)
+
+    def test_the_pinned_key_is_arch_linux_arm_s_and_the_only_way_in(self):
+        with tempfile.TemporaryDirectory() as home:
+            keys = self.gpg(home, '--with-colons', '--show-keys', str(ROOT / 'packaging/archlinuxarm.asc'), text=True).stdout
+        self.assertIn('Arch Linux ARM Build System <builder@archlinuxarm.org>', keys)
+        primary = next(line.split(':')[9] for line in keys.splitlines() if line.startswith('fpr:'))
+        self.assertEqual(primary, re.search(r'^fingerprint=(\w+)$', self.SCRIPT.read_text(), re.M).group(1))
+        # The workflows that build and verify the ARM package make its image so, and import nothing themselves.
+        for workflow in ('packages.yml', 'verify-release.yml'):
+            text = (ROOT / '.github/workflows' / workflow).read_text()
+            self.assertIn('run: bin/arch-arm-image cloudmail-archlinuxarm:ci', text)
+            self.assertNotIn('docker import', text)
+
+    def test_only_a_root_filesystem_that_key_signed_is_imported(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            homes = {name: root / name for name in ('pinned', 'other')}
+            try:
+                for name, home in homes.items():
+                    home.mkdir(mode=0o700)
+                    self.gpg(home, '--passphrase', '', '--quick-gen-key', f'{name} <{name}@example.org>', 'ed25519', 'sign', 'never')
+                fingerprint = next(line.split(':')[9] for line in self.gpg(homes['pinned'], '--with-colons', '--list-keys', text=True).stdout.splitlines()
+                                   if line.startswith('fpr:'))
+                # A checkout whose pinned key is the test's own.
+                checkout = root / 'checkout'
+                (checkout / 'bin').mkdir(parents=True)
+                (checkout / 'packaging').mkdir()
+                script = re.sub(r'^fingerprint=\w+$', f'fingerprint={fingerprint}', self.SCRIPT.read_text(), flags=re.M)
+                executable(checkout / 'bin/arch-arm-image', script.split('\n', 1)[1])
+                (checkout / 'packaging/archlinuxarm.asc').write_bytes(self.gpg(homes['pinned'], '--armor', '--export').stdout)
+                # The mirror: what curl is asked for, by file name; docker says what it was asked to import.
+                mirror = root / 'mirror'
+                mirror.mkdir()
+                tarball = mirror / 'ArchLinuxARM-aarch64-latest.tar.gz'
+                executable(root / 'curl', 'while [[ $1 != -o ]]; do shift; done\nurl=${!#}\ncp "$MIRROR/${url##*/}" "$2" 2>/dev/null || exit 22\n')
+                executable(root / 'docker', 'printf "%s\\n" "$@" > "$CALL_LOG"\n')
+                log = root / 'docker-args'
+                env = dict(os.environ, PATH=f'{root}:{os.environ["PATH"]}', MIRROR=str(mirror), CALL_LOG=str(log))
+
+                def publish(signer, tamper=False):
+                    tarball.write_bytes(b'root filesystem')
+                    signature = mirror / f'{tarball.name}.sig'
+                    signature.unlink(missing_ok=True)
+                    if signer:
+                        self.gpg(homes[signer], '--pinentry-mode', 'loopback', '--passphrase', '', '--detach-sign', '-o', str(signature), str(tarball))
+                    if tamper:
+                        tarball.write_bytes(b'root filesystem, changed')
+                    log.unlink(missing_ok=True)
+                    return subprocess.run(['bash', str(checkout / 'bin/arch-arm-image'), 'test-arm:ci'], env=env, cwd=root, capture_output=True, text=True)
+
+                done = publish('pinned')
+                self.assertEqual(done.returncode, 0, done.stderr)
+                args = log.read_text().splitlines()
+                self.assertEqual((args[0], args[-1]), ('import', 'test-arm:ci'))
+                for refused in (publish('pinned', tamper=True), publish('other'), publish(None)):
+                    self.assertNotEqual(refused.returncode, 0)
+                    self.assertFalse(log.exists(), 'nothing imported')
+                self.assertIn('not importing it', publish('other').stderr)
+            finally:
+                for home in homes.values():
+                    subprocess.run(['gpgconf', '--homedir', str(home), '--kill', 'all'], capture_output=True)
+
+
 class LauncherTests(unittest.TestCase):
     """`cloudmail-gtk`, the app's command before 0.8, still on PATH: it runs `cloudmail open` with its arguments."""
     LAUNCHER = ROOT / 'crates/cloudmail-gtk/data/cloudmail-gtk'
@@ -219,6 +289,7 @@ case "$1 $2" in
   'api '*/artifacts) [[ "$*" == *cloudmail-aarch64* ]] && echo 2 || echo 1 ;;
   'api '*) echo "$COMMIT" ;;
   'auth token') echo token ;;
+  'attestation verify') [[ $FAILURE != provenance || $3 != *aarch64* ]] ;;
   'run list')
     # The tag's own run of Check, which is always everything, and the packages' run.
     if [[ "$*" == *'--workflow check.yml'* ]]; then
@@ -301,8 +372,10 @@ done
                 if failure == 'install-pin':
                     self.assertIn('README.md installs from v0.4.1', result.stderr)
                     self.assertFalse(log.exists())
-                if failure in ('source', 'architecture', 'ci', 'unchecked', 'check', 'branch'):
+                if failure in ('source', 'architecture', 'ci', 'unchecked', 'check', 'branch', 'provenance'):
                     self.assertNotIn('--detach-sign', calls)
+                if failure == 'provenance':
+                    self.assertIn('cloudmail-aarch64 has no attested provenance', result.stderr)
                 if failure in ('unchecked', 'check', 'branch'):
                     # Refused before the packages are so much as looked for.
                     self.assertNotIn('--workflow packages.yml', calls)
@@ -314,12 +387,21 @@ done
                     self.assertFalse((assets / f'{repo}.db').is_symlink())
                     self.assertTrue((assets / f'{repo}-signing-key.asc').exists())
                 self.assertIn('gh release edit v0.4.2', calls)
+                # Each package was signed only once GitHub's attestation tied it to the packages workflow, the tag
+                # and its commit.
+                for arch in ('x86_64', 'aarch64'):
+                    self.assertRegex(calls, rf'gh attestation verify \S+/cloudmail-0\.4\.2-1-{arch}\.pkg\.tar\.zst --repo ferdousbhai/cloud-mail '
+                                     rf'--signer-workflow ferdousbhai/cloud-mail/\.github/workflows/packages\.yml --source-ref refs/tags/v0\.4\.2 '
+                                     rf'--source-digest {commit} --deny-self-hosted-runners\n')
+                self.assertLess(calls.index('gh attestation verify'), calls.index('--detach-sign'))
                 self.assertEqual((assets / 'install.sh').read_text(), 'installer fixture\n')
 
     def test_success(self): self.run_release()
     def test_install_command_of_another_release_s_installer_is_refused(self): self.run_release('install-pin')
     def test_wrong_source(self): self.run_release('source')
     def test_wrong_architecture(self): self.run_release('architecture')
+    # Signed only with GitHub's attestation that the packages workflow built these bytes for the tag's commit.
+    def test_unattested_package_is_not_signed(self): self.run_release('provenance')
     def test_ci_failure(self): self.run_release('ci')
     # A release needs the tag's own run of Check, which is always everything, to have passed.
     def test_no_full_check(self): self.run_release('unchecked')

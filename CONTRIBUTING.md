@@ -81,16 +81,21 @@ git tag -a v0.3.2 -F notes.md --cleanup=verbatim && git push origin main v0.3.2
 
 Pushing the tag is the release: the pre-push hook starts `bin/release-on-tag` in the background.
 It drafts the GitHub release from the tag's message, then runs `bin/release`. The native
-package workflow, which runs only for version tags, builds and tests unsigned x86_64 and aarch64 packages. The release command
+package workflow, which runs only for version tags, builds and tests unsigned x86_64 and aarch64 packages, and GitHub
+attests each package's provenance: that workflow, this repository, the tag and its commit. The aarch64 one is built in
+Arch Linux ARM's root filesystem, which `bin/arch-arm-image` imports only once its signature verifies against the Arch
+Linux ARM Build System key the repository pins (`packaging/archlinuxarm.asc`). The workflows' Actions are pinned by
+commit. The release command
 waits for the tag's own Check run, which is always the full check, and for that exact commit's successful package run, verifies each artifact's source commit and
-package metadata, and signs the packages and both repository databases locally. The private
+package metadata, refuses a package without that attestation (`gh attestation verify`), and signs the packages and both
+repository databases locally. The private
 signing key never goes to GitHub. `[cloudmail]` serves x86_64; `[cloudmail-aarch64]` serves ARM,
 and the installer chooses the native repository automatically.
 
 After publication, GitHub verifies the exact release on native Arch and Arch Linux ARM
 runners. Failed verification reports an error without deleting a release or tag. Run
 `bin/verify-release <version> <architecture>` manually on a matching native host; ARM requires
-`ARM_BUILD_IMAGE` pointing to an Arch Linux ARM Docker image. `bin/build-package <architecture>`
+`ARM_BUILD_IMAGE` pointing to an Arch Linux ARM Docker image, which `bin/arch-arm-image <name>` makes. `bin/build-package <architecture>`
 builds an unsigned package locally with the same native-container process used by CI.
 
 The release hook then moves the omarchy-pkgs pull request to the new version (while open).

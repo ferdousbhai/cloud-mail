@@ -77,6 +77,7 @@ preview.png                               nothing  # the bar widget's picture fo
 crates/cloudmail-gtk/dev/preview.sh       nothing
 shared-support.json                       nothing
 bin/check-shared-support                  nothing
+bin/arch-arm-image                        nothing
 bin/build-package                         nothing
 bin/release                               nothing
 bin/release-on-tag                        nothing
@@ -86,3 +87,4 @@ packaging/repo/*                          nothing
 packaging/aur/cloudmail/PKGBUILD          nothing
 packaging/aur/cloudmail/.SRCINFO          nothing
 packaging/test-check-links.sh             nothing
+packaging/archlinuxarm.asc                nothing  # bin/arch-arm-image's key; packaging/repo/test_arch.py checks both

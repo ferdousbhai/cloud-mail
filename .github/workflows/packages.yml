@@ -12,10 +12,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: bash packaging/repo/test.sh
       - run: python3 packaging/repo/test_arch.py
-      - run: bash -n bin/build-package bin/release bin/verify-release
+      - run: for script in bin/arch-arm-image bin/build-package bin/release bin/verify-release; do bash -n "$script"; done
   build:
     strategy:
       fail-fast: false
@@ -27,20 +27,29 @@ jobs:
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
+    # To attest the packages' provenance, which bin/release verifies before it signs them.
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # No cache: a run for a tag may read only that tag's caches and the default branch's, and this runs for tags
       # alone, so what one release saved (2.5 GB) the next never found.
+      # The ARM image is imported only once its signature verifies against the Arch Linux ARM key this repository pins.
       - name: Prepare native Arch Linux ARM image
         if: matrix.arch == 'aarch64'
-        run: |
-          curl --fail --location --retry 3 https://ca.us.mirror.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz -o /tmp/archlinuxarm.tar.gz
-          docker import /tmp/archlinuxarm.tar.gz cloudmail-archlinuxarm:ci
+        run: bin/arch-arm-image cloudmail-archlinuxarm:ci
       - name: Build and test native package
         env:
           ARM_BUILD_IMAGE: cloudmail-archlinuxarm:ci
         run: bin/build-package '${{ matrix.arch }}'
-      - uses: actions/upload-artifact@v4
+      # Signed by GitHub for this workflow, this repository, the commit and the ref it ran for: bin/release signs
+      # only a package this attests.
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-path: target/packages/${{ matrix.arch }}/*.pkg.tar.zst
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: cloudmail-${{ matrix.arch }}
           path: |

@@ -133,7 +133,7 @@ bash packaging/repo/test.sh
 python3 packaging/repo/test_arch.py
 bash packaging/test-check-links.sh
 # bash -n reads one script (the rest would be its arguments), so one at a time.
-for script in bin/build-package bin/release bin/release-on-tag bin/verify-release install.sh .githooks/pre-push \
+for script in bin/arch-arm-image bin/build-package bin/release bin/release-on-tag bin/verify-release install.sh .githooks/pre-push \
   bin/check-changed bin/test-check-changed bin/check-plugin tests/plugin/preview.sh; do
   bash -n "$script"
 done
