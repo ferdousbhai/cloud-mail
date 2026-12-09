@@ -258,6 +258,8 @@ pub const EXAMPLES: &[(&str, &[&str])] = &[
         &[
             "cloudmail mailbox set support@example.com --screen false",
             "cloudmail mailbox set hi@example.com --position 0",
+            "cloudmail mailbox set support@example.com --reply-notes \"Warm and brief. Sign off: The Support Team\"",
+            "cat reply-notes.txt | cloudmail mailbox set support@example.com --reply-notes -",
         ],
     ),
     ("mailbox remove", &["cloudmail mailbox remove old@example.com --yes"]),
@@ -824,7 +826,7 @@ Triage the Screener:
 Read and reply:
 
     cloudmail inbox --unread --json
-    cloudmail thread read <thread-id> --json        # data: {thread, messages: [{id, from, to, text, has_html, auth, attachments}]}; add --html for the HTML
+    cloudmail thread read <thread-id> --json        # data: {thread, messages: [{id, from, to, text, has_html, auth, attachments}], reply_notes}; add --html for the HTML
     cloudmail reply <thread-id> -m "Thanks, that works." --dry-run --json   # preview the request
     cloudmail reply <thread-id> -m "Thanks, that works."
     cloudmail thread archive <thread-id>
@@ -845,6 +847,12 @@ named by its name (any case) or its ID. A forward quotes the message under the n
 `--from`), as a new conversation;
 it goes through a draft, so a send that fails leaves the draft to send with `draft send`. A worker older than
 this cloudmail has none of these: `worker_outdated`, until `cloudmail setup` updates it.
+
+`reply_notes` is what the user wants a reply from that thread's mailbox to follow (tone, a signature, standard
+answers); "" when there are none. Read it before writing a reply or a reply draft, and follow it. For a new message,
+the notes are the From mailbox's `reply_notes` in `cloudmail mailbox list --json`. The user sets them with
+`cloudmail mailbox set <address> --reply-notes "…"` (`-` reads them from stdin, `""` clears them); nothing adds
+them to a message by itself.
 
 Longer bodies: `--message-file reply.txt`, or pipe them on stdin (`-m -`, or no -m when stdin is piped).
 Replies go out from the mailbox the thread was addressed to, quote the latest incoming message, and

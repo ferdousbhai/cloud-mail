@@ -203,6 +203,12 @@ Open **Cloudmail** from the app launcher.
 
 Add addresses later with `cloudmail mailbox add sales@yourdomain.com --route`.
 
+Each address can carry **reply notes**: how a reply from it should sound and end, and the answers you give again
+and again (`cloudmail mailbox set support@yourdomain.com --reply-notes "Warm and brief. Sign off: The Support
+Team. Refunds: within 14 days."`, or `--reply-notes - < notes.txt`). They come with every thread to that address
+(`cloudmail thread read`), and the agent skill has an agent read and follow them before it drafts a reply. Nothing
+adds them to a message by itself.
+
 **For agents and scripts**, setup never prompts when output is piped. Give it a Cloudflare API token
 instead of the browser login, and `--yes` to allow moving a domain's mail:
 

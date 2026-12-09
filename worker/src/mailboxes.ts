@@ -4,6 +4,8 @@ import { type Address, normalizeEmail } from "./util";
 export interface Mailbox extends Address {
   screen: boolean;
   position: number;
+  /** What a reply from this address should follow (tone, signature, standard answers), for whoever drafts one. */
+  reply_notes: string;
   /** The user whose mail this is (users.id) and their name. */
   user_id: string;
   user: string;
@@ -25,11 +27,11 @@ export type SettingsPatch = { forward_to?: string } & { [K in (typeof SEND_LIMIT
 /** One user's mailboxes, or with `null` everyone's (incoming mail is sorted by them). */
 export async function mailboxes(env: Env, userId: string | null): Promise<Mailbox[]> {
   const rows = await env.DB.prepare(
-    `SELECT m.email, m.name, m.screen, m.position, m.user_id, u.name AS user FROM mailboxes m JOIN users u ON u.id = m.user_id
+    `SELECT m.email, m.name, m.screen, m.position, m.reply_notes, m.user_id, u.name AS user FROM mailboxes m JOIN users u ON u.id = m.user_id
      WHERE ?1 IS NULL OR m.user_id = ?1 ORDER BY m.position, m.created_at`,
   )
     .bind(userId)
-    .all<{ email: string; name: string; screen: number; position: number; user_id: string; user: string }>();
+    .all<{ email: string; name: string; screen: number; position: number; reply_notes: string; user_id: string; user: string }>();
   return rows.results.map((r) => ({ ...r, screen: !!r.screen }));
 }
 
@@ -45,7 +47,7 @@ export function findMailbox(list: Mailbox[], email: string): Mailbox | undefined
  */
 export async function upsertMailbox(
   env: Env,
-  input: { email: string; userId: string; name?: string; screen?: boolean; position?: number },
+  input: { email: string; userId: string; name?: string; screen?: boolean; position?: number; replyNotes?: string },
   existing: Mailbox | undefined = undefined,
 ): Promise<Mailbox> {
   const email = normalizeEmail(input.email);
@@ -56,13 +58,14 @@ export async function upsertMailbox(
     name: input.name ?? existing?.name ?? "",
     screen: input.screen ?? existing?.screen ?? true,
     position: input.position ?? (existing?.user_id === input.userId ? existing.position : await nextPosition(env, input.userId)),
+    reply_notes: input.replyNotes ?? existing?.reply_notes ?? "",
   };
   const stmts = [
     env.DB.prepare(
-      `INSERT INTO mailboxes (email, name, screen, position, user_id, created_at) VALUES (?, ?, ?, ?, ?, ?)
+      `INSERT INTO mailboxes (email, name, screen, position, reply_notes, user_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (email) DO UPDATE SET name = excluded.name, screen = excluded.screen, position = excluded.position,
-         user_id = excluded.user_id`,
-    ).bind(next.email, next.name, next.screen ? 1 : 0, next.position, next.user_id, Date.now()),
+         reply_notes = excluded.reply_notes, user_id = excluded.user_id`,
+    ).bind(next.email, next.name, next.screen ? 1 : 0, next.position, next.reply_notes, next.user_id, Date.now()),
   ];
   const previous = existing?.user_id ?? OWNER;
   if (previous !== next.user_id) {
@@ -81,6 +84,15 @@ async function nextPosition(env: Env, userId: string): Promise<number> {
     .bind(userId)
     .first<{ p: number }>();
   return row?.p ?? 0;
+}
+
+/** The reply notes of the user's mailbox at this address; '' for none, or for an address that is no mailbox of theirs. */
+export async function replyNotes(env: Env, userId: string, email: string | null): Promise<string> {
+  if (!email) return "";
+  const row = await env.DB.prepare("SELECT reply_notes FROM mailboxes WHERE email = ? AND user_id = ?")
+    .bind(normalizeEmail(email), userId)
+    .first<{ reply_notes: string }>();
+  return row?.reply_notes ?? "";
 }
 
 export async function deleteMailbox(env: Env, email: string): Promise<boolean> {

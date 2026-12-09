@@ -155,7 +155,7 @@ pub fn mailbox(ctx: &Ctx, cmd: MailboxCommand) -> CliResult {
                     user: user.clone(),
                     name,
                     screen: Some(!direct),
-                    position: None,
+                    ..Default::default()
                 },
             )?;
             let mut data = json!({ "mailbox": mailbox });
@@ -183,10 +183,17 @@ pub fn mailbox(ctx: &Ctx, cmd: MailboxCommand) -> CliResult {
             name,
             screen,
             position,
+            reply_notes,
         } => {
-            if name.is_none() && screen.is_none() && position.is_none() {
-                return Err(CliError::usage("nothing to change").hint("pass --name, --screen or --position"));
+            if name.is_none() && screen.is_none() && position.is_none() && reply_notes.is_none() {
+                return Err(
+                    CliError::usage("nothing to change").hint("pass --name, --screen, --position or --reply-notes")
+                );
             }
+            let reply_notes = match reply_notes.as_deref() {
+                Some("-") => Some(crate::mail::read_stdin()?),
+                _ => reply_notes,
+            };
             let email = email.to_ascii_lowercase();
             if !client.mailboxes(false)?.iter().any(|m| m.email == email) {
                 return Err(
@@ -200,8 +207,16 @@ pub fn mailbox(ctx: &Ctx, cmd: MailboxCommand) -> CliResult {
                     name,
                     screen,
                     position,
+                    reply_notes: reply_notes.clone(),
                 },
             )?;
+            // A worker from before reply notes takes the rest and leaves them out.
+            if reply_notes.as_deref().is_some_and(|n| !n.trim().is_empty()) && mailbox.reply_notes.is_empty() {
+                return Err(CliError::from(cloudmail_api::Error::new(
+                    ErrorKind::WorkerOutdated,
+                    "your worker is older than this cloudmail and cannot keep reply notes: update it with `cloudmail setup` (invited? its admin runs that)",
+                )));
+            }
             Ok(Response::new(&mailbox, format!("Updated {email}")))
         }
         MailboxCommand::Remove { email, yes } => {

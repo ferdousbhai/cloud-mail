@@ -5,6 +5,12 @@ What changed since the last release, for its notes: the notes themselves are the
 
 ## Unreleased
 
+- Reply notes per mailbox: free text (tone, a signature, standard answers) that an agent reads and follows before it
+  drafts a reply. `cloudmail mailbox set <address> --reply-notes "…"` sets them (`-` reads stdin, `""` clears),
+  `mailbox list` shows which addresses have some, and `cloudmail thread read` gives those of the thread's mailbox as
+  `data.reply_notes` and at the end of its text. The skill tells the agent to follow them. The worker gains a D1
+  migration (0012) and `reply_notes` on mailboxes and on `GET /api/threads/:id`; run `cloudmail setup` to update it.
+
 - A conversation with a reply waiting in Drafts says *Draft* in the list, in the desktop app and the web client,
   and its JSON has `has_draft: true` (`cloudmail inbox`, `search` and every list; the CLI's text marks it `✎
   draft`). The worker works it out from the drafts that answer a message of the thread; a draft in its undo window

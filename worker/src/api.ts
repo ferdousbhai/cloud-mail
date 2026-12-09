@@ -8,6 +8,7 @@ import {
   getSettings,
   isForwardTarget,
   mailboxes,
+  replyNotes,
   SEND_LIMITS,
   type SettingsPatch,
   updateSettings,
@@ -174,6 +175,8 @@ export async function loadMessages(env: Env, where: string, bind: unknown[]) {
 }
 
 const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
+/** The longest a mailbox's reply notes may be. */
+const MAX_REPLY_NOTES = 10_000;
 /** The highest sending limit the admin can set, an hour's or a day's. */
 const MAX_SEND_LIMIT = 100_000;
 
@@ -690,7 +693,8 @@ export async function handleApi(req: Request, env: Env, ctx?: ExecutionContext, 
       const t = await env.DB.prepare(`SELECT ${THREAD_COLUMNS} FROM threads t WHERE id = ? AND user_id = ?`).bind(id, u.id).first<ThreadRow>();
       if (!t) return error("not found", 404);
       const [thread] = await withLabels(env, u.id, [threadSummary(t)]);
-      return json({ thread, messages: await loadMessages(env, "thread_id = ?", [id]) });
+      // The notes of the mailbox it came to, for whoever drafts the reply.
+      return json({ thread, messages: await loadMessages(env, "thread_id = ?", [id]), reply_notes: await replyNotes(env, u.id, t.to_address) });
     }
     if (method === "DELETE") {
       return (await deleteThread(env, u.id, id)) ? json({ ok: true }) : error("not found", 404);
@@ -797,10 +801,13 @@ export async function handleApi(req: Request, env: Env, ctx?: ExecutionContext, 
   if ((m = path.match(/^\/api\/mailboxes\/([^/]+)$/))) {
     const email = normalizeEmail(safeDecode(m[1]));
     if (method === "PUT") {
-      const body = await readJson<{ name?: unknown; screen?: unknown; position?: unknown; user?: unknown }>(req);
+      const body = await readJson<{ name?: unknown; screen?: unknown; position?: unknown; user?: unknown; reply_notes?: unknown }>(req);
       if (!body) return error("invalid JSON");
       if (!EMAIL_RE.test(email)) return error("invalid email address");
       if (body.name !== undefined && typeof body.name !== "string") return error("name must be a string");
+      if (body.reply_notes !== undefined && typeof body.reply_notes !== "string") return error("reply_notes must be a string");
+      const notes = typeof body.reply_notes === "string" ? body.reply_notes.replace(/\r\n?/g, "\n").trim() : undefined;
+      if (notes && notes.length > MAX_REPLY_NOTES) return error(`reply_notes is too long (at most ${MAX_REPLY_NOTES} characters)`);
       if (body.screen !== undefined && typeof body.screen !== "boolean") return error("screen must be a boolean");
       if (body.position !== undefined && !Number.isInteger(body.position)) return error("position must be an integer");
       if (body.user !== undefined && typeof body.user !== "string") return error("user must be a user name");
@@ -827,6 +834,7 @@ export async function handleApi(req: Request, env: Env, ctx?: ExecutionContext, 
           name: body.name as string | undefined,
           screen: body.screen as boolean | undefined,
           position: body.position as number | undefined,
+          replyNotes: notes,
         },
         existing,
       );

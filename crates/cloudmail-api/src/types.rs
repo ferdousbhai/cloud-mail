@@ -224,6 +224,8 @@ pub struct Mailbox {
     /// Whose mail it is (a user name; "owner" is the admin). Empty from a worker without users.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub user: String,
+    /// What a reply from this address should follow (tone, signature, standard answers); empty when there are none.
+    pub reply_notes: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -237,6 +239,8 @@ pub struct MailboxUpdate {
     pub screen: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub position: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_notes: Option<String>,
 }
 
 /// Who the API token belongs to.
@@ -468,10 +472,14 @@ pub struct SendResponse {
     pub warning: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ThreadDetail {
     pub thread: ThreadSummary,
     pub messages: Vec<Message>,
+    /// The reply notes of the mailbox the thread came to: what a reply should follow. Empty when it has none (and
+    /// from a worker from before them).
+    #[serde(default)]
+    pub reply_notes: String,
 }
 
 impl ThreadDetail {

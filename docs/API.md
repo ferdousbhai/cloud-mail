@@ -102,8 +102,9 @@ senders are blocked everywhere. Replying to / emailing someone approves them.
 
 // Mailbox – an address the worker receives and can send from. The first is the default From.
 // screen: true sends first-time senders to the Screener; false delivers straight to the Inbox.
-// user: whose mail it is.
-{ "email": "hi@example.com", "name": "Jane Doe", "screen": true, "position": 0, "user": "owner" }
+// user: whose mail it is. reply_notes: what a reply from it should follow (tone, signature, standard
+// answers), free text for whoever drafts one; "" when there are none.
+{ "email": "hi@example.com", "name": "Jane Doe", "screen": true, "position": 0, "user": "owner", "reply_notes": "" }
 
 // PendingSender (screener): any non-blocked sender with threads waiting in the screener
 { "email": "new@person.com", "name": "New Person", "thread_count": 2, "last_subject": "Hi", "last_at": 1727600000000 }
@@ -115,7 +116,7 @@ senders are blocked everywhere. Replying to / emailing someone approves them.
 |---|---|---|---|
 | GET | `/api/counts` | | `{ "screener": 3, "inbox": 12, "inbox_unread": 2 }` (screener = number of senders in `/api/screener`) |
 | GET | `/api/threads` | `?folder=inbox\|archive\|screener\|sent\|blocked\|all&limit=50&before=<last_at>&since=<last_at>&unread=1&q=<search>` | `{ "threads": [ThreadSummary] }` newest first. `all` = every non-blocked folder. `since` returns only threads with activity after that time (what a watcher reads when told of new mail); `unread=1` only unread threads. For `sent`, `last_at`, `before` and `since` use the time you last wrote in the thread. `q` does full-text search across all non-blocked folders (folder ignored). Search refinements, with or without `q`: `from` and `to` (text in the sender's, or a recipient's, name or address), `subject` (words in the subject), `exact` (a phrase), `any` (words, at least one), `none` (words, none of them), `date_since` and `date_before` (Unix ms, exclusive), `in=inbox\|archive\|sent`, `attachment=any\|images\|pdfs\|calendar_invites\|documents\|spreadsheets\|presentations\|media\|zip_files`, `starred=1` (starred threads) and `label=<name or id>` (threads with that label; the Starred view and a label's view are these). A thread is found when one of its messages meets all of them, and the answer then also has `"refinements": [names applied]`: a worker from before them ignores them and names none, which is how the CLI tells (`worker_outdated`). A value that isn't one is a 400. |
-| GET | `/api/threads/:id` | | `{ "thread": ThreadSummary, "messages": [Message] }` oldest first. Does not mark read. |
+| GET | `/api/threads/:id` | | `{ "thread": ThreadSummary, "messages": [Message], "reply_notes": "" }` messages oldest first; `reply_notes` are those of the mailbox the thread came to (`to_address`), "" for none. Does not mark read. |
 | POST | `/api/threads/:id/move` | `{ "folder": "inbox"\|"archive" }` | `{ "ok": true }`; only moves a thread already in inbox/archive, otherwise 409 (a Screener or Blocked thread moves when its sender is approved or blocked) |
 | POST | `/api/threads/:id/read` | `{ "unread": false }` | `{ "ok": true }` |
 | DELETE | `/api/threads/:id` | | `{ "ok": true }` – deletes thread, messages, R2 objects |
@@ -140,7 +141,7 @@ senders are blocked everywhere. Replying to / emailing someone approves them.
 | GET | `/api/messages/:id/raw` | | original `.eml` (`message/rfc822`) |
 | GET | `/api/identities` | | `{ "identities": [Address], "default": Address \| null }` – addresses you can send from (= mailboxes); `default` is null when there are none |
 | GET | `/api/mailboxes` | `?all=1` (admin: everyone's) | `{ "mailboxes": [Mailbox] }` in display order |
-| PUT | `/api/mailboxes/:email` | `{ "name"?: string, "screen"?: bool, "position"?: int, "user"?: string }` | `{ "ok": true, "mailbox": Mailbox }` – creates or updates. Only the admin creates mailboxes or gives one to a `user` (which moves the threads addressed to it); others can change their own |
+| PUT | `/api/mailboxes/:email` | `{ "name"?: string, "screen"?: bool, "position"?: int, "user"?: string, "reply_notes"?: string }` (notes trimmed, at most 10000 characters; `""` clears them) | `{ "ok": true, "mailbox": Mailbox }` – creates or updates. Only the admin creates mailboxes or gives one to a `user` (which moves the threads addressed to it); others can change their own |
 | DELETE | `/api/mailboxes/:email` | | `{ "ok": true }` (admin) |
 | GET | `/api/settings` | `?user=<name>` (admin) | `{ "settings": { "forward_to": "", "send_per_hour": 50, "send_per_day": 300 } }` |
 | PATCH | `/api/settings` | `{ "forward_to": "me@elsewhere.com" }` (`""` turns forwarding off); `send_per_hour`, `send_per_day`: 0 to 100000, or `null` for the default (admin only, the admin's own included); `?user=<name>` (admin) | `{ "ok": true, "settings": {…} }` |

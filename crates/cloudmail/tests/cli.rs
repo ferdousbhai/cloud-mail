@@ -507,6 +507,72 @@ fn compose_from_stdin_and_mailbox_settings() {
 }
 
 #[test]
+fn reply_notes_are_set_per_mailbox_and_read_with_the_thread() {
+    let m = mock(|r| match (r.method.as_str(), r.path.as_str()) {
+        ("GET", "/api/mailboxes") => ok(json!({ "mailboxes": [
+            { "email": "hi@example.com", "name": "Me", "screen": true, "position": 0, "reply_notes": "" },
+            { "email": "support@example.org", "name": "Support", "screen": false, "position": 1, "reply_notes": "Warm." },
+        ] })),
+        ("PUT", "/api/mailboxes/support%40example.org") => ok(json!({ "ok": true, "mailbox": {
+            "email": "support@example.org", "name": "Support", "screen": false, "position": 1,
+            "reply_notes": r.body["reply_notes"].as_str().unwrap_or("Warm.").trim(),
+        } })),
+        // A worker from before reply notes: it takes the rest and says nothing of them.
+        ("PUT", "/api/mailboxes/hi%40example.com") => ok(
+            json!({ "ok": true, "mailbox": { "email": "hi@example.com", "name": "Me", "screen": true, "position": 0 } }),
+        ),
+        ("GET", "/api/threads/t_1") => {
+            let mut d = detail();
+            d["reply_notes"] = json!("Warm and brief.\nSign off: The Support Team");
+            ok(d)
+        }
+        _ => default_handler(r),
+    });
+
+    let o = cloudmail(
+        &m,
+        &["mailbox", "set", "support@example.org", "--reply-notes", "-"],
+        Some("Warm and brief.\nSign off: The Support Team\n"),
+    );
+    let v = json_out(&o);
+    assert_eq!(
+        v["data"]["reply_notes"], "Warm and brief.\nSign off: The Support Team",
+        "{v}"
+    );
+    let put = requests(&m).into_iter().find(|r| r.method == "PUT").unwrap();
+    assert_eq!(
+        put.body,
+        json!({ "reply_notes": "Warm and brief.\nSign off: The Support Team\n" })
+    );
+    let list = String::from_utf8(cloudmail(&m, &["mailbox", "list", "--styled"], None).stdout).unwrap();
+    assert!(list.lines().nth(1).unwrap().contains("(reply notes)"), "{list}");
+    assert!(!list.lines().next().unwrap().contains("reply notes"), "{list}");
+
+    let o = cloudmail(
+        &m,
+        &["mailbox", "set", "hi@example.com", "--reply-notes", "Short."],
+        None,
+    );
+    assert_fails!(o, "unavailable");
+    assert_eq!(json_out(&o)["error"]["code"], "worker_outdated");
+
+    let v = json_out(&cloudmail(&m, &["thread", "read", "t_1"], None));
+    assert_eq!(v["data"]["reply_notes"], "Warm and brief.\nSign off: The Support Team");
+    let text = String::from_utf8(cloudmail(&m, &["thread", "read", "t_1", "--styled"], None).stdout).unwrap();
+    assert!(
+        text.trim_end()
+            .ends_with("Reply notes for support@example.org\nWarm and brief.\nSign off: The Support Team"),
+        "{text}"
+    );
+    // A thread whose mailbox has none says so with an empty field, and nothing in the text.
+    let m = mock(default_handler);
+    let v = json_out(&cloudmail(&m, &["thread", "read", "t_1"], None));
+    assert_eq!(v["data"]["reply_notes"], "");
+    let text = String::from_utf8(cloudmail(&m, &["thread", "read", "t_1", "--styled"], None).stdout).unwrap();
+    assert!(!text.contains("Reply notes"), "{text}");
+}
+
+#[test]
 fn users_are_invited_listed_and_revoked() {
     let m = mock(|r| match (r.method.as_str(), r.path.as_str()) {
         ("POST", "/api/users") => ok(json!({

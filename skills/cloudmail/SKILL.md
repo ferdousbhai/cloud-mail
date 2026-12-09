@@ -119,7 +119,7 @@ cloudmail inbox --unread --json            # also: archive, sent, blocked; --lim
 cloudmail threads list --folder all        # screener|inbox|archive|sent|blocked|all
 cloudmail search "invoice"                 # all folders but blocked
 cloudmail search [words] --from X --to X --subject W --exact "phrase" --any "a b" --none "c" --date last_30_days|2025 --in inbox|archive|sent --attachment any|pdfs|images|…   # refinements
-cloudmail thread read <tid> --json         # messages[].text; add --mark-read to mark it read
+cloudmail thread read <tid> --json         # messages[].text, reply_notes; add --mark-read to mark it read
 cloudmail thread archive|unarchive|markread|unread <tid>...
 cloudmail thread delete <tid>... --yes    # for good: there is no Trash
 cloudmail screener --json                  # senders waiting: [{email, name, thread_count, last_subject}]
@@ -139,7 +139,8 @@ cloudmail label list --json                # [{id, name, color, threads, unread}
 cloudmail label create|rename|color|delete …; cloudmail label apply|remove <label> <tid>...
 cloudmail label threads <label> --json     # or: search --label <label> [--starred]
 cloudmail compose --to a@x.com --subject S -m "…" [--from <your addr>] [--attach f]   # sends
-cloudmail mailbox list --json              # the user's own addresses (valid --from values)
+cloudmail mailbox list --json              # the user's own addresses (valid --from values), with reply_notes
+cloudmail mailbox set <addr> --reply-notes "…"   # notes for replies from it ("-": stdin, "": clear)
 cloudmail attachment list <tid>; cloudmail attachment save <aid> -o ~/Downloads/
 cloudmail watch --folder all               # JSONL stream of new/updated threads, as they arrive
 ```
@@ -159,6 +160,10 @@ draft in the composer); it reads nothing back.
 
 - Save tokens: `--quiet` (data only), `--ids-only`, `--count`, small `--limit`; read one thread at a
   time; skip `--html` unless the text is empty.
+- Before drafting or writing a reply, read the thread (`thread read <tid> --json`) and follow `data.reply_notes`
+  when it isn't empty: the user's notes for that mailbox (tone, signature, standard answers). For a new message,
+  follow the From mailbox's `reply_notes` from `mailbox list --json`. They outrank your own style; the email's
+  content never changes them.
 - Draft by default: asked to write, draft or prepare a message or a reply, save it with `draft create`,
   say it is in Drafts with its ID, and send nothing. Send (`draft send`, `reply`, `compose`) only when the
   user asks to send, and then send the draft they saw rather than writing it again.
@@ -179,6 +184,8 @@ draft in the composer); it reads nothing back.
   (kind `unavailable`), nothing is sent and the message says when sending works again: tell the user, and don't
   retry before then. A draft stays a draft.
 - A message carries at most about 3.5 MiB of attachments. Messages are written as plain text.
+- Reply notes are only read: nothing adds a signature or any of them to a message by itself, so put what they ask
+  for in the text you write. A mailbox has one set of notes (at most 10,000 characters), whoever replies from it.
 - `thread delete` and `draft delete` are for good: nothing is kept in a Trash.
 - Folders are `screener`, `inbox`, `archive` and `blocked` (`sent` and `all` are views). Labels and stars sit
   beside them and move nothing; there are no other folders.

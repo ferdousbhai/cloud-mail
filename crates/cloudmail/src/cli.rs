@@ -741,7 +741,7 @@ pub enum MailboxCommand {
         #[command(flatten)]
         route: RouteArgs,
     },
-    /// Change a mailbox's name, screening or position
+    /// Change a mailbox's name, screening, position or reply notes
     Set {
         email: String,
         #[arg(long)]
@@ -752,6 +752,10 @@ pub enum MailboxCommand {
         /// Display position; 0 makes it the default From
         #[arg(long)]
         position: Option<i64>,
+        /// What a reply from this address should follow, for whoever drafts one: tone, signature, standard answers
+        /// ("-" reads them from stdin, "" clears them)
+        #[arg(long, value_name = "TEXT")]
+        reply_notes: Option<String>,
     },
     /// Remove a mailbox (mail already received is kept; the routing rule is left alone)
     Remove {

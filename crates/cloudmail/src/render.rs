@@ -150,6 +150,18 @@ pub fn thread(detail: &ThreadDetail, html: bool) -> String {
             }
         }
     }
+    let notes = detail.reply_notes.trim();
+    if !notes.is_empty() {
+        out.push_str(&format!(
+            "\n\n{}\n{}\n{}",
+            dim(&"─".repeat(width().min(80))),
+            bold(&clean_line(&format!(
+                "Reply notes for {}",
+                t.to_address.as_deref().unwrap_or("this mailbox")
+            ))),
+            clean(notes)
+        ));
+    }
     out
 }
 
@@ -298,8 +310,13 @@ pub fn mailboxes(list: &[Mailbox], owners: bool) -> String {
             } else {
                 String::new()
             };
+            let notes = if m.reply_notes.trim().is_empty() {
+                String::new()
+            } else {
+                dim("  (reply notes)")
+            };
             format!(
-                "{}  {owner}{}  {}{default}",
+                "{}  {owner}{}  {}{default}{notes}",
                 pad(&clean_line(&m.email), w),
                 pad(kind, 8),
                 clean_line(&m.name)

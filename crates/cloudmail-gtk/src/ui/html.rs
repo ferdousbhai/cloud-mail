@@ -411,10 +411,7 @@ mod tests {
         .unwrap();
         assert_ne!(dark.background, light.background);
         for t in [dark, light] {
-            let detail = ThreadDetail {
-                thread: Default::default(),
-                messages: Vec::new(),
-            };
+            let detail = ThreadDetail::default();
             let page = thread(&detail, &t, 6, false);
             for rule in [
                 format!("html, body {{ background: {}; color: {}; }}", t.background, t.text),
@@ -458,8 +455,8 @@ mod tests {
             ..Default::default()
         };
         let detail = ThreadDetail {
-            thread: Default::default(),
             messages: vec![m],
+            ..Default::default()
         };
         let page = thread(&detail, &omui::Tokens::fallback(), 0, false);
         // The app's words; the language and its direction are the page's.
