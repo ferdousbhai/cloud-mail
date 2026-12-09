@@ -19,8 +19,9 @@ two users is stored once for each, and a reply only joins its own user's threads
 A mailbox can be shared: it has one member or several (`POST /api/mailboxes/:email/members`). Each member gets their
 own copy of its mail, with their own screening decisions, labels, stars and read state, and may send from it. A
 message one member sends from it is also kept in each other member's copy of the thread (found by the Message-IDs it
-refers to; else a thread of its own in their Archive), and its recipients are screened in for them unless they had
-decided on that sender. A new member gets the mail that comes after; one taken off keeps what they had.
+refers to; else a thread of its own in their Archive). Its recipients are screened in for the member who sent it
+alone: each member's Screener is theirs to decide. A new member gets the mail that comes after; one taken off keeps
+what they had.
 
 Tokens and invite codes are stored as SHA-256 hashes. An invite works once, for 7 days; redeeming it
 gives the user a new token and invalidates any earlier one. The admin can read every user's mail in

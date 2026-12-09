@@ -214,13 +214,19 @@ test("any member sends from a shared mailbox, and the others keep the answer in 
     const refund = (await threads(token)).find((t) => t.subject === "Your refund");
     expect(refund).toMatchObject({ message_count: 2, folder: "inbox" });
   }
-  // Writing to Dan screened him in for both; a sender Sara blocked stays blocked for her.
-  for (const token of [OWNER_TOKEN, sara]) {
-    expect((await api<{ senders: { email: string }[] }>(token, "GET", "/api/senders")).body.senders.map((s) => s.email)).toContain("dan@example.com");
-  }
+  // Writing to Dan screened him in for the owner, who wrote; Sara's Screener is hers alone to decide.
+  const senders = async (token: string, status: string) =>
+    (await api<{ senders: { email: string }[] }>(token, "GET", `/api/senders?status=${status}`)).body.senders.map((s) => s.email);
+  expect(await senders(OWNER_TOKEN, "approved")).toContain("dan@example.com");
+  expect(await senders(sara, "approved")).not.toContain("dan@example.com");
+  // So one member's mail lets no one past another's Screener: not someone waiting there, nor someone she blocked.
+  await deliver(SARA, { From: "Gil <gil@example.com>", To: SARA, Subject: "Hello Sara", "Message-ID": "<g1@example.com>" });
   await api(sara, "POST", "/api/senders/eve%40example.com", { status: "blocked" });
-  await api(OWNER_TOKEN, "POST", "/api/send", { from: SUPPORT, to: "eve@example.com", text: "Hello" });
-  expect((await api<{ senders: { email: string }[] }>(sara, "GET", "/api/senders?status=blocked")).body.senders.map((s) => s.email)).toEqual(["eve@example.com"]);
+  await api(OWNER_TOKEN, "POST", "/api/send", { from: SUPPORT, to: ["gil@example.com", "eve@example.com"], text: "Hello" });
+  expect(await senders(sara, "pending")).toEqual(["gil@example.com"]);
+  expect(await senders(sara, "blocked")).toEqual(["eve@example.com"]);
+  await deliver(SARA, { From: "Gil <gil@example.com>", To: SARA, Subject: "Hello again", "Message-ID": "<g2@example.com>" });
+  expect((await threads(sara, "folder=screener")).map((t) => t.subject)).toEqual(["Hello again", "Hello Sara"]);
 
   // Sent from a mailbox that isn't shared, it stays the sender's.
   await api(OWNER_TOKEN, "POST", "/api/send", { from: ME, to: "fay@example.com", subject: "Private", text: "Just us." });

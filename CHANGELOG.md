@@ -11,3 +11,6 @@ What changed since the last release, for its notes: the notes themselves are the
   place back; one that failed without saying whether it went keeps it. What a member sends from a shared mailbox no
   longer counts against the other members' limits. The worker gains a D1 migration (0016, `sends`, filled from the
   last day's sent mail); run `cloudmail setup` to update it.
+- Shared mailboxes: what one member sends from one no longer screens its recipients in for the other members. It
+  approved them in every member's Screener, those still waiting there included, so one member's mail let senders past
+  another's Screener; now only the member who wrote lets them in, and each member's Screener is theirs alone.

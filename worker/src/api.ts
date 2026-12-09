@@ -612,7 +612,7 @@ export async function deliver(env: Env, u: Caller, msg: Outgoing): Promise<Respo
       if ((await senderStatus(env, u.id, r.email)) !== "approved") await setSenderStatus(env, u.id, r.email, r.name || null, "approved");
     }
     // From a shared mailbox, its other members keep it too.
-    await shareSent(env, u.id, kept, [...to, ...cc, ...bcc]);
+    await shareSent(env, u.id, kept);
 
     const [message] = await loadMessages(env, "id = ?", [id]);
     return json({ ok: true, thread_id: threadId, message });

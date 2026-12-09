@@ -13,7 +13,8 @@ say yes or no, once, for that sender.
 
 ## Who skips it
 
-- **People you write to.** Anyone in To, Cc or Bcc of a message you send is screened in.
+- **People you write to.** Anyone in To, Cc or Bcc of a message you send is screened in. From a shared
+  mailbox, only for you: what another member sends from it lets no one past your Screener.
 - **Direct addresses.** Addresses set up with `:direct` (for example `support@a.com:direct`) deliver
   straight to the Inbox, because a role address shouldn't make customers wait.
 - **You.** Mail from your own addresses goes to the Inbox, as long as it really is from you (see below).
