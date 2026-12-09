@@ -2,6 +2,7 @@ import { drafts } from "./drafts";
 import { extras } from "./extras";
 import { LABELLED, labels, withLabels } from "./labels";
 import { sendLimited } from "./limits";
+import { connections } from "./oauth";
 import {
   allMailboxes,
   deleteMailbox,
@@ -657,7 +658,7 @@ export async function handleApi(req: Request, env: Env, ctx?: ExecutionContext, 
   const auth = req.headers.get("authorization") ?? "";
   const u = signedIn ?? (await authenticate(env, auth.startsWith("Bearer ") ? auth.slice(7) : ""));
   if (!u) return error("unauthorized", 401);
-  const more = (await extras(env, u, req, url, ctx)) ?? (await labels(env, u, req, url));
+  const more = (await extras(env, u, req, url, ctx)) ?? (await labels(env, u, req, url)) ?? (await connections(env, u, req, url));
   if (more) return more;
 
   // `cloudmail watch`: a WebSocket on which the caller's own object says the moment their mail changes.

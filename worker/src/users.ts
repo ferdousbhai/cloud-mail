@@ -141,7 +141,7 @@ export async function listUsers(env: Env) {
   }));
 }
 
-/** Signs a user out everywhere. With `purge`, also deletes their mail, decisions, settings and mailboxes. */
+/** Signs a user out everywhere, apps connected through MCP too. With `purge`, also deletes their mail, decisions, settings and mailboxes. */
 export async function revokeUser(env: Env, user: UserRow, purge: boolean): Promise<void> {
   // Signed out first, so nothing new is written while the mail goes.
   await env.DB.batch([
@@ -149,6 +149,10 @@ export async function revokeUser(env: Env, user: UserRow, purge: boolean): Promi
     env.DB.prepare("DELETE FROM tokens WHERE user_id = ?").bind(user.id),
     // The web client too: their browsers' sessions end now.
     env.DB.prepare("DELETE FROM web_sessions WHERE user_id = ?").bind(user.id),
+    // And every app they let in through MCP (oauth.ts), with its tokens and any code not yet traded.
+    env.DB.prepare("DELETE FROM mcp_tokens WHERE grant_id IN (SELECT id FROM mcp_grants WHERE user_id = ?)").bind(user.id),
+    env.DB.prepare("DELETE FROM mcp_grants WHERE user_id = ?").bind(user.id),
+    env.DB.prepare("DELETE FROM mcp_codes WHERE user_id = ?").bind(user.id),
   ]);
   if (!purge) return;
   // All their objects in R2 in one query, then all their rows in one batch: per-thread deletes

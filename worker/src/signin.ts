@@ -91,7 +91,7 @@ export function clientSteps(host: string, last: string): string[] {
 
 // ---------- bytes ----------
 
-function b64url(bytes: Uint8Array): string {
+export function b64url(bytes: Uint8Array): string {
   return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
@@ -99,15 +99,17 @@ function unb64url(s: string): Uint8Array {
   return Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4)), (c) => c.charCodeAt(0));
 }
 
-function random(bytes: number): string {
+/** `bytes` random bytes, base64url. */
+export function random(bytes: number): string {
   return b64url(crypto.getRandomValues(new Uint8Array(bytes)));
 }
 
-async function sha256(s: string): Promise<Uint8Array> {
+export async function sha256(s: string): Promise<Uint8Array> {
   return new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)));
 }
 
-function json64(s: string): Record<string, unknown> | null {
+/** A JSON object, base64url-encoded; null for anything else. */
+export function json64(s: string): Record<string, unknown> | null {
   try {
     const v = JSON.parse(new TextDecoder().decode(unb64url(s)));
     return v && typeof v === "object" && !Array.isArray(v) ? v : null;
@@ -139,12 +141,12 @@ async function signingKey(env: Env): Promise<CryptoKey> {
 }
 
 /** `value.signature`, the signature over the purpose and the value, so one kind of cookie never passes for another. */
-async function sign(env: Env, purpose: string, value: string): Promise<string> {
+export async function sign(env: Env, purpose: string, value: string): Promise<string> {
   const mac = await crypto.subtle.sign("HMAC", await signingKey(env), new TextEncoder().encode(`${purpose}.${value}`));
   return `${value}.${b64url(new Uint8Array(mac))}`;
 }
 
-async function unsign(env: Env, purpose: string, signed: string): Promise<string | null> {
+export async function unsign(env: Env, purpose: string, signed: string): Promise<string | null> {
   const dot = signed.lastIndexOf(".");
   if (dot <= 0) return null;
   const value = signed.slice(0, dot);
@@ -347,9 +349,19 @@ interface Pending {
   nonce: string;
   verifier: string;
   exp: number;
+  /** Where to go once signed in (`safeNext`), else the app. */
+  next?: string;
 }
 
-const HEADERS = {
+/**
+ * A page of this host's that a sign-in may come back to: an app asking for the person's mail (src/oauth.ts), and nothing
+ * else, so a link can't make a sign-in end somewhere of someone else's choosing.
+ */
+export function safeNext(next: string | null | undefined): string | null {
+  return typeof next === "string" && next.length <= 2000 && /^\/oauth\/authorize(\?[^#\s\\]*)?$/.test(next) ? next : null;
+}
+
+export const HEADERS = {
   "x-content-type-options": "nosniff",
   "referrer-policy": "no-referrer",
   "cache-control": "no-store",
@@ -385,19 +397,20 @@ export async function handleAuth(req: Request, env: Env, url: URL, ctx?: Executi
 
 async function login(env: Env, url: URL): Promise<Response> {
   const name = url.searchParams.get("with");
+  const next = safeNext(url.searchParams.get("next")) ?? undefined;
   const config = await signInConfig(env);
   const on = enabled(config, env);
-  if (name !== "cloudflare" && name !== "google") return signInPage(env, { config });
-  if (!on[name]) return signInPage(env, { config, error: `Sign-in with ${PROVIDERS[name].label} isn't set up here.` }, 404);
+  if (name !== "cloudflare" && name !== "google") return signInPage(env, { config, next });
+  if (!on[name]) return signInPage(env, { config, next, error: `Sign-in with ${PROVIDERS[name].label} isn't set up here.` }, 404);
   const provider = PROVIDERS[name];
   let doc: Discovery;
   try {
     doc = await discover(provider);
   } catch (err) {
     console.error("sign-in discovery", err);
-    return signInPage(env, { config, error: `${provider.label} can't be reached just now. Try again in a moment.` }, 502);
+    return signInPage(env, { config, next, error: `${provider.label} can't be reached just now. Try again in a moment.` }, 502);
   }
-  const pending: Pending = { provider: name, state: random(16), nonce: random(16), verifier: random(32), exp: Math.floor(Date.now() / 1000) + PENDING_TTL_S };
+  const pending: Pending = { provider: name, state: random(16), nonce: random(16), verifier: random(32), exp: Math.floor(Date.now() / 1000) + PENDING_TTL_S, next };
   const to = new URL(doc.authorization_endpoint);
   const params: Record<string, string> = {
     response_type: "code",
@@ -498,12 +511,12 @@ async function callback(req: Request, env: Env, url: URL, ctx?: ExecutionContext
   }
   // A browser signed in already gets a new session in place of the old one.
   await endSession(req, env);
-  return redirect("/", [clear, await createSession(env, userId, name, identity)]);
+  return redirect(safeNext(pending.next) ?? "/", [clear, await createSession(env, userId, name, identity)]);
 }
 
 // ---------- the sign-in page ----------
 
-function esc(s: string): string {
+export function esc(s: string): string {
   return s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 }
 
@@ -512,7 +525,7 @@ export function signInPolicy(nonce: string): string {
   return ["default-src 'none'", `style-src 'nonce-${nonce}'`, "form-action 'none'", "base-uri 'none'", "frame-ancestors 'none'"].join("; ");
 }
 
-const STYLE = `
+export const STYLE = `
 :root{--bg:#1a1b26;--raised:#1f2335;--line:#2a2e42;--fg:#c0caf5;--muted:#737aa2;--accent:#7aa2f7;--accent-fg:#16161e;--bad:#f7768e;color-scheme:dark}
 @media (prefers-color-scheme:light){:root{--bg:#f6f6f8;--raised:#fff;--line:#d9dbe4;--fg:#343b58;--muted:#6b7091;--accent:#3d59a1;--accent-fg:#fff;--bad:#b0384b;color-scheme:light}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,sans-serif}
@@ -522,14 +535,15 @@ a.button.other{background:var(--raised);color:var(--fg);border:1px solid var(--l
 .note{border:1px solid var(--line);border-left:3px solid var(--bad);border-radius:6px;padding:.75rem 1rem;background:var(--raised)}`;
 
 /**
- * The sign-in page: a button for each sign-in that is set up. Never a 200, so the service worker never keeps it as
- * the app's page.
+ * The sign-in page: a button for each sign-in that is set up, each coming back to `next` when it is given. Never a
+ * 200, so the service worker never keeps it as the app's page.
  */
-export function signInPage(env: Env, { config, error }: { config: SignInConfig; error?: string }, status = 401): Response {
+export function signInPage(env: Env, { config, error, next }: { config: SignInConfig; error?: string; next?: string }, status = 401): Response {
   const on = enabled(config, env);
+  const back = safeNext(next) ? `&amp;next=${encodeURIComponent(next as string)}` : "";
   const buttons = [
-    on.cloudflare ? `<a class="button" href="/auth/login?with=cloudflare">Sign in with Cloudflare</a>` : "",
-    on.google ? `<a class="button${on.cloudflare ? " other" : ""}" href="/auth/login?with=google">Sign in with Google</a>` : "",
+    on.cloudflare ? `<a class="button" href="/auth/login?with=cloudflare${back}">Sign in with Cloudflare</a>` : "",
+    on.google ? `<a class="button${on.cloudflare ? " other" : ""}" href="/auth/login?with=google${back}">Sign in with Google</a>` : "",
   ].join("");
   const body = buttons
     ? `${buttons}<p class="muted">The admin signs in with their Cloudflare account${on.google ? "; everyone else with the Google account the admin let in" : ""}.</p>`

@@ -6,6 +6,8 @@
  */
 import { handleApi } from "./api";
 import { sendOverdue } from "./extras";
+import { handleMcp, MCP_PATH } from "./mcp";
+import { handleOAuth } from "./oauth";
 import { handleAuth, sessionFor, signInConfig, signInPage } from "./signin";
 import { error, json } from "./util";
 import { openWatcher } from "./watchers";
@@ -94,6 +96,10 @@ const CLI_ONLY = /^\/api\/(connect|machines|users|web\/(logins|signin))(\/|$)/;
 export async function handleWeb(req: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
   const url = new URL(req.url);
   const path = url.pathname;
+  // Agents through MCP, and the OAuth that lets them in (mcp.ts, oauth.ts): they carry tokens, not this browser's session.
+  if (path === MCP_PATH) return withHeaders(await handleMcp(req, env, url, ctx));
+  const oauth = await handleOAuth(req, env, url);
+  if (oauth) return oauth;
   const auth = await handleAuth(req, env, url, ctx);
   if (auth) return auth;
   const session = await sessionFor(req, env);
