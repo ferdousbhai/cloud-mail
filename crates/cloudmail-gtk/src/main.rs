@@ -9,7 +9,7 @@ use cloudmail_api as api;
 use cloudmail_api::config;
 
 use cloudmail_api::open::Link;
-use gtk::{gdk, gio, glib, glib::clone, prelude::*};
+use gtk::{gio, glib, glib::clone, prelude::*};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -25,36 +25,6 @@ fn main() -> glib::ExitCode {
     // A launcher entry or a `mailto:` default from before 0.8 names the old `.desktop` file; the app started some
     // other way puts that right too (the CLI does it as well).
     cloudmail_api::desktop::migrate_mimeapps();
-    // The command line's name, which X11 and GTK's logs use, and which `omui::name_window` makes each window's Wayland
-    // app id below.
-    glib::set_prgname(Some(NAME));
-    glib::set_application_name("Cloudmail");
-    // omui's look is its own whatever GTK theme the desktop names, and GTK_THEME would load one under it. This is
-    // what `omui::application` does first; the app builds its own application because it also opens mailto: links.
-    // SAFETY: nothing else is running yet that could be reading the environment.
-    unsafe { std::env::remove_var("GTK_THEME") };
-    let app = gtk::Application::builder()
-        .application_id(APP_ID)
-        .flags(gio::ApplicationFlags::HANDLES_OPEN)
-        .build();
-    // With OMUI_QA=1, omui drives the window the first activate or open shows (dev/qa.sh); before GTK starts, so what
-    // it logs from the start is counted.
-    #[cfg(feature = "qa")]
-    omui::qa::attach(&app);
-    app.connect_startup(|_| {
-        if let Some(display) = gdk::Display::default() {
-            omui::Theme::install(&display, include_str!("style.css"));
-            // As `omui::application` does: a selectable label is often the first focus stop, and GTK would select
-            // all of it as the window opens.
-            gtk::Settings::for_display(&display).set_gtk_label_select_on_focus(false);
-        }
-        // After GTK has started, as `omui::application` does: the language decides which way the windows read.
-        omui::Translator::install();
-    });
-    // Every window, the compose windows and dialogs too, tells the compositor it is `cloudmail` (the prgname above),
-    // so that the launcher, Hyprland's window rules and the icon all match it by the one name; GTK alone would give
-    // it the D-Bus id. `omui::application` does this for an app it builds, and this one builds its own for mailto:.
-    app.connect_window_added(|_, window| omui::name_window(window));
 
     // The main window, made at the first activate or open. The app can outlive it for a moment (a send still under
     // way holds the application), so being started again then makes a new window rather than showing a closed one.
@@ -68,10 +38,11 @@ fn main() -> glib::ExitCode {
         })
     };
 
-    app.connect_activate({
+    // An activation with no window of the app's makes the main window; omui brings forward the one there is.
+    let activate = {
         let ensure = ensure.clone();
-        move |app| ensure(app).present()
-    });
+        move |app: &gtk::Application| ensure(app).present()
+    };
 
     // What `cloudmail open <argument>` hands on (`cloudmail_api::open`): a `mailto:` link to write to, or a link of
     // Cloudmail's own for the Screener, a thread or a draft. Started again, the one process gets it here and shows it
@@ -90,9 +61,14 @@ fn main() -> glib::ExitCode {
             None => {}
         }
     };
-    app.connect_open({
+
+    // omui's application, handed links as well (`HANDLES_OPEN`): its look and language, scripted QA with OMUI_QA=1
+    // (dev/qa.sh), and `cloudmail` (NAME, the prgname) to the compositor for every window, the compose windows and
+    // dialogs too, so that the launcher, Hyprland's window rules and the icon match it by the one name; GTK alone
+    // would give a window of the application the D-Bus id.
+    let app = omui::application_opening(APP_ID, NAME, "Cloudmail", include_str!("style.css"), activate, {
         let show = show.clone();
-        move |app, files, _| {
+        move |app, files| {
             for file in files {
                 show(app, &file.uri());
             }
