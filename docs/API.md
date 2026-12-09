@@ -148,9 +148,9 @@ senders are blocked everywhere. Replying to / emailing someone approves them.
 | GET | `/api/drafts` | | `{ "drafts": [Draft] }` newest first (at most 200): messages written and not sent |
 | POST | `/api/drafts` | as `POST /api/send`, without `html`; nothing but a valid `from` is required. To forward: `forward_message_id` or `forward_thread_id`, and `time_zone` (IANA) for the quoted dates | `{ "ok": true, "draft": Draft }` – saves it and sends nothing. What could never be sent is refused now: a `from` that isn't yours, an address that isn't one, a `reply_to_message_id` that isn't yours (404), attachments past the limit (413). A forward's answer also has `"forwarded": { "messages", "attachments" }` (see "Forwarding") |
 | GET | `/api/drafts/:id` | | `{ "draft": Draft }` |
-| PATCH | `/api/drafts/:id` | any of `from`, `to`, `cc`, `bcc`, `subject`, `text`; `keep_attachments`: the IDs of its files that stay (absent: all); `attachments`: files to add | `{ "ok": true, "draft": Draft }` – only the fields given change |
+| PATCH | `/api/drafts/:id` | any of `from`, `to`, `cc`, `bcc`, `subject`, `text`; `keep_attachments`: the IDs of its files that stay (absent: all); `attachments`: files to add | `{ "ok": true, "draft": Draft }` – only the fields given change. A draft taken for sending (being sent, or kept after a send that may have gone) is a 409 and stays as it was: what is sent is what it was when taken |
 | POST | `/api/drafts/:id/send` | | as `POST /api/send` answers; the draft is then gone. It is taken for sending first, so a second send at the same moment, or while its undo window's send is under way, gets 409. A draft with no recipient is a 400 and stays, as does one the Email Service refused. If it was sent but the draft couldn't be removed, `warning` says so; and if the Email Service failed without saying whether it sent it (a 502 with `E_DELIVERY_FAILED`, `E_INTERNAL_SERVER_ERROR` or no code), it may have gone. Either way the draft stays, and sending it again is a 409 whose `error` (its `send_error`) says why, until it is deleted |
-| DELETE | `/api/drafts/:id` | | `{ "ok": true }` – gone for good, with its files |
+| DELETE | `/api/drafts/:id` | | `{ "ok": true }` – gone for good, with its files; while it is being sent, a 409 |
 | GET | `/api/attachments/:id` | | raw bytes with `Content-Type` and `Content-Disposition`; a draft's files too |
 | GET | `/api/messages/:id/raw` | | original `.eml` (`message/rfc822`) |
 | GET | `/api/identities` | | `{ "identities": [Address], "default": Address \| null }` – addresses you can send from (= mailboxes); `default` is null when there are none |
@@ -318,7 +318,7 @@ These endpoints are open to tokens as well (scoped to the caller like the rest):
 | POST | `/api/threads/:id/snooze` | `{ "until": <ms> \| null }` | `{ "ok": true }`; marks it read, and new mail in it brings it back |
 | GET | `/api/messages/:id/body` | `?images=1` | the message's HTML, cleaned (no scripts, handlers, forms, frames, `javascript:`), as `text/html` with `Content-Security-Policy: sandbox; default-src 'none'; img-src data:` (`https: http:` too with `images=1`) |
 | GET | `/api/attachments/:id/preview` | | the file inline, for png, jpeg, gif, webp, avif, bmp, pdf, plain text and CSV, under a sandbox CSP; other types 415 |
-| POST | `/api/drafts/:id/schedule` | `{ "delay": 0–30 }` (seconds) | `{ "ok": true, "send_at" }` – sends the draft after the delay (undo send) |
+| POST | `/api/drafts/:id/schedule` | `{ "delay": 0–30 }` (seconds) | `{ "ok": true, "send_at" }` – sends the draft after the delay (undo send); 409 once it is taken for sending |
 | GET | `/api/drafts/:id/schedule` | | `{ "state": "scheduled"\|"sending"\|"sent"\|"failed"\|"draft", "send_at", "error" }` (a sent draft is gone, so `sent`; `failed` with `error` is also a draft that may have gone and is not sent again, see `POST /api/drafts/:id/send`) |
 | DELETE | `/api/drafts/:id/schedule` | | `{ "ok": true }` – undo: the draft stays; 409 once it is being sent |
 | GET | `/api/web/session` | | in the browser only: `{ "user": { "name" }, "signed_in_with": "cloudflare"\|"google", "email": <the Google address> \| null }` |

@@ -242,7 +242,11 @@ async function schedule(env: Env, u: Caller, req: Request, id: string, ctx: Exec
   if (!Number.isFinite(delay) || delay < 0 || delay > MAX_SEND_DELAY_S) return error(`delay must be 0 to ${MAX_SEND_DELAY_S} seconds`);
   if (row.send_at === -1) return error(row.send_error ?? "it is already being sent", 409);
   const at = Date.now() + Math.round(delay * 1000);
-  await env.DB.prepare("UPDATE drafts SET send_at = ?, send_error = NULL WHERE id = ? AND user_id = ?").bind(at, id, u.id).run();
+  // Checked again as it is written: a send that took it meanwhile must not find it waiting to be sent a second time.
+  const set = await env.DB.prepare("UPDATE drafts SET send_at = ?, send_error = NULL WHERE id = ? AND user_id = ? AND (send_at IS NULL OR send_at > 0)")
+    .bind(at, id, u.id)
+    .run();
+  if (!set.meta.changes) return error("it is already being sent", 409);
   ctx.waitUntil(
     (async () => {
       await new Promise((r) => setTimeout(r, Math.max(0, at - Date.now())));

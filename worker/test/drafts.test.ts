@@ -288,6 +288,69 @@ test("a draft sent twice at once goes once", async () => {
   expect(sent).toHaveLength(1);
 });
 
+test("a draft being sent is not changed, deleted or scheduled until its send ends", async () => {
+  const made = await api<{ draft: Draft }>("POST", "/api/drafts", {
+    to: ["ann@example.net"],
+    subject: "As written",
+    text: "First go.",
+    attachments: [{ filename: "report.pdf", mime_type: "application/pdf", content: b64("pdf") }],
+  });
+  const draft = made.body.draft;
+  const file = `draft/${draft.attachments[0].id}`;
+  // The Email Service answers once the test lets it: the draft is taken and read, and on its way, until then.
+  const quick = env.EMAIL.send;
+  let answer!: () => void;
+  const answered = new Promise<void>((r) => {
+    answer = r;
+  });
+  let going!: () => void;
+  const onItsWay = new Promise<void>((r) => {
+    going = r;
+  });
+  (env.EMAIL as { send: unknown }).send = async (m: never) => {
+    going();
+    await answered;
+    return quick(m);
+  };
+  const sending = api("POST", `/api/drafts/${draft.id}/send`);
+  await onItsWay;
+
+  const edit = await api<{ error: string }>("PATCH", `/api/drafts/${draft.id}`, {
+    text: "Second go.",
+    keep_attachments: [],
+    attachments: [{ filename: "other.pdf", mime_type: "application/pdf", content: b64("other") }],
+  });
+  expect(edit.status).toBe(409);
+  expect(edit.body.error).toBe("it is being sent: wait until it has gone or failed");
+  const del = await api<{ error: string }>("DELETE", `/api/drafts/${draft.id}`);
+  expect(del.status).toBe(409);
+  expect(del.body.error).toBe("it is being sent: wait until it has gone or failed");
+  const ctx = { waitUntil: () => {}, passThroughOnException() {} } as unknown as ExecutionContext;
+  const scheduled = await handleApi(
+    new Request(`https://cloudmail.test.workers.dev/api/drafts/${draft.id}/schedule`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${OWNER}`, "content-type": "application/json" },
+      body: JSON.stringify({ delay: 0 }),
+    }),
+    env,
+    ctx,
+  );
+  expect(scheduled.status).toBe(409);
+  // The draft is as it was taken: its words, its file and the file's bytes. The refused edit's new file is gone again.
+  expect(db.query("SELECT text_body, send_at FROM drafts WHERE id = ?").get(draft.id)).toEqual({ text_body: "First go.", send_at: -1 });
+  expect(db.query("SELECT r2_key FROM draft_attachments").all()).toEqual([{ r2_key: file }]);
+  expect([...bucket.objects.keys()]).toEqual([file]);
+
+  answer();
+  expect((await sending).status).toBe(200);
+  expect(sent).toHaveLength(1);
+  expect(sent[0]).toMatchObject({ subject: "As written", text: "First go." });
+  // Sent, the draft is gone with its file; what is left is the Sent message's own copy.
+  expect(db.query("SELECT COUNT(*) AS n FROM drafts").get()).toEqual({ n: 0 });
+  expect(bucket.objects.has(file)).toBe(false);
+  expect(bucket.objects.size).toBe(1);
+});
+
 test("a draft the Email Service refused is a draft again; one it may have sent is never sent again", async () => {
   const works = env.EMAIL.send;
   let failure: { code: string; message: string } | null = { code: "E_SENDER_NOT_VERIFIED", message: "Sender address not allowed" };

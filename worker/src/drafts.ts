@@ -98,8 +98,21 @@ async function fields(env: Env, userId: string, body: DraftBody) {
   return out;
 }
 
-/** Stores new files in R2; the rows to insert for them. Removes what landed if one fails. */
-async function storeFiles(env: Env, draftId: string, files: OutgoingAttachment[]): Promise<D1PreparedStatement[]> {
+/**
+ * A draft no send has taken (`send_at` -1 is taken: being sent, or kept after a send that may have gone). What is sent
+ * is read from the draft after it is taken, so it is changed only while this holds, checked in the statement that
+ * changes it.
+ */
+const NOT_TAKEN = "(send_at IS NULL OR send_at > 0)";
+
+/** A draft its writer may delete: any but one being sent now. One kept after a send that may have gone says why. */
+const DELETABLE = "(send_at IS NOT -1 OR send_error IS NOT NULL)";
+
+/**
+ * Stores new files in R2: their keys, and the rows to insert for them, which insert nothing once a send has taken the
+ * draft. Removes what landed if one fails.
+ */
+async function storeFiles(env: Env, draftId: string, files: OutgoingAttachment[]): Promise<{ keys: string[]; inserts: D1PreparedStatement[] }> {
   const rows = files.map((f) => ({ id: newId("da"), f }));
   const settled = await Promise.allSettled(rows.map((r) => env.BUCKET.put(`draft/${r.id}`, r.f.bytes, { httpMetadata: { contentType: r.f.mimeType } })));
   const failed = settled.find((s) => s.status === "rejected");
@@ -107,16 +120,21 @@ async function storeFiles(env: Env, draftId: string, files: OutgoingAttachment[]
     await env.BUCKET.delete(rows.map((r) => `draft/${r.id}`)).catch(() => {});
     throw (failed as PromiseRejectedResult).reason;
   }
-  return rows.map((r) =>
-    env.DB.prepare("INSERT INTO draft_attachments (id, draft_id, filename, mime_type, size, r2_key) VALUES (?, ?, ?, ?, ?, ?)").bind(
-      r.id,
-      draftId,
-      r.f.filename,
-      r.f.mimeType,
-      r.f.bytes.length,
-      `draft/${r.id}`,
+  return {
+    keys: rows.map((r) => `draft/${r.id}`),
+    inserts: rows.map((r) =>
+      env.DB.prepare(
+        `INSERT INTO draft_attachments (id, draft_id, filename, mime_type, size, r2_key)
+         SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM drafts WHERE id = ? AND ${NOT_TAKEN})`,
+      ).bind(r.id, draftId, r.f.filename, r.f.mimeType, r.f.bytes.length, `draft/${r.id}`, draftId),
     ),
-  );
+  };
+}
+
+/** Why a draft can't be changed or deleted now: what its send said, or that it is being sent. */
+async function busy(env: Env, userId: string, id: string): Promise<Response> {
+  const row = await env.DB.prepare("SELECT send_error FROM drafts WHERE id = ? AND user_id = ?").bind(id, userId).first<{ send_error: string | null }>();
+  return row ? error(row.send_error ?? "it is being sent: wait until it has gone or failed", 409) : error("draft not found", 404);
 }
 
 async function remove(env: Env, id: string, files: FileRow[]): Promise<void> {
@@ -246,7 +264,7 @@ export async function drafts(env: Env, u: Caller, req: Request, path: string): P
     }
     const id = newId("d");
     const now = Date.now();
-    const inserts = await storeFiles(env, id, attachments);
+    const { inserts } = await storeFiles(env, id, attachments);
     await env.DB.batch([
       env.DB.prepare(
         `INSERT INTO drafts (id, user_id, from_address, to_json, cc_json, bcc_json, subject, text_body, reply_to_message_id, created_at, updated_at)
@@ -282,7 +300,13 @@ export async function drafts(env: Env, u: Caller, req: Request, path: string): P
   if (!draft) return missing();
   if (method === "GET") return json({ draft: view(draft.row, draft.files) });
   if (method === "DELETE") {
-    await remove(env, id, draft.files);
+    // Not while a send reads it; checked as it is deleted, so a send that takes it first keeps it whole.
+    const [, gone] = await env.DB.batch([
+      env.DB.prepare(`DELETE FROM draft_attachments WHERE draft_id IN (SELECT id FROM drafts WHERE id = ? AND user_id = ? AND ${DELETABLE})`).bind(id, u.id),
+      env.DB.prepare(`DELETE FROM drafts WHERE id = ? AND user_id = ? AND ${DELETABLE}`).bind(id, u.id),
+    ]);
+    if (!gone.meta.changes) return busy(env, u.id, id);
+    if (draft.files.length) await env.BUCKET.delete(draft.files.map((x) => x.r2_key)).catch(() => {});
     return json({ ok: true });
   }
   if (method !== "PATCH") return notAllowed();
@@ -309,7 +333,7 @@ export async function drafts(env: Env, u: Caller, req: Request, path: string): P
   if (large) return error(large, 413);
 
   const dropped = draft.files.filter((x) => !kept.includes(x));
-  const inserts = await storeFiles(env, id, added);
+  const { keys, inserts } = await storeFiles(env, id, added);
   const sets: string[] = ["updated_at = ?"];
   const binds: unknown[] = [Date.now()];
   const set = (column: string, value: unknown) => {
@@ -323,11 +347,18 @@ export async function drafts(env: Env, u: Caller, req: Request, path: string): P
   set("bcc_json", given.bcc && JSON.stringify(given.bcc));
   set("subject", given.subject);
   set("text_body", given.text);
-  await env.DB.batch([
-    env.DB.prepare(`UPDATE drafts SET ${sets.join(", ")} WHERE id = ? AND user_id = ?`).bind(...binds, id, u.id),
-    ...dropped.map((x) => env.DB.prepare("DELETE FROM draft_attachments WHERE id = ?").bind(x.id)),
+  // Every statement holds only while no send has taken the draft, so a send that took it meanwhile sends it as it was.
+  const [changed] = await env.DB.batch([
+    env.DB.prepare(`UPDATE drafts SET ${sets.join(", ")} WHERE id = ? AND user_id = ? AND ${NOT_TAKEN}`).bind(...binds, id, u.id),
+    ...dropped.map((x) =>
+      env.DB.prepare(`DELETE FROM draft_attachments WHERE id = ? AND draft_id IN (SELECT id FROM drafts WHERE id = ? AND ${NOT_TAKEN})`).bind(x.id, id),
+    ),
     ...inserts,
   ]);
+  if (!changed.meta.changes) {
+    if (keys.length) await env.BUCKET.delete(keys).catch(() => {});
+    return busy(env, u.id, id);
+  }
   if (dropped.length) await env.BUCKET.delete(dropped.map((x) => x.r2_key)).catch(() => {});
   const now = await find(env, u.id, id);
   return now ? json({ ok: true, draft: view(now.row, now.files) }) : missing();
