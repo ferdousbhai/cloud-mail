@@ -4,7 +4,7 @@ import { forwardDate } from "../src/forward";
 import { handleEmail } from "../src/ingest";
 import { NOTICE } from "../src/watchers";
 import type { FakeSocket } from "./runtime";
-import { d1, migrate, r2, request, watchers } from "./support";
+import { addMailbox, d1, migrate, r2, request, watchers } from "./support";
 
 let db: Database;
 let env: Env;
@@ -21,7 +21,7 @@ beforeEach(() => {
   db = new Database(":memory:");
   migrate(db);
   // Straight to the Inbox: no Screener in the way.
-  db.run(`INSERT INTO mailboxes (email, name, screen, position, created_at) VALUES ('${ME}', 'Me', 0, 0, 0)`);
+  addMailbox(db, ME, { name: "Me", screen: false });
   ns = watchers();
   bucket = r2();
   sent = [];

@@ -11,14 +11,14 @@ import { deflateSync } from "node:zlib";
 import { handleEmail } from "../src/ingest";
 import worker from "../src/index";
 import { accessTeam, AUD, TEAM } from "../test/access";
-import { d1, migrate, r2, request, watchers } from "../test/support";
+import { addMailbox, d1, migrate, r2, request, watchers } from "../test/support";
 
 const port = Number(process.argv[2] ?? 8788);
 const me = process.env.CLOUDMAIL_PREVIEW_AS ?? "alex@example.org";
 const db = new Database(":memory:");
 migrate(db);
-db.run("INSERT INTO mailboxes (email, name, screen, position, created_at) VALUES (?, 'Alex Rivera', 1, 0, 0)", [me]);
-db.run("INSERT INTO mailboxes (email, name, screen, position, created_at) VALUES ('support@example.org', 'Example Support', 0, 1, 0)");
+addMailbox(db, me, { name: "Alex Rivera" });
+addMailbox(db, "support@example.org", { name: "Example Support", screen: false, position: 1 });
 
 const team = await accessTeam();
 // The Durable Object's stand-in (test/runtime.ts, preloaded): notices go nowhere a browser can hear, so the page polls.

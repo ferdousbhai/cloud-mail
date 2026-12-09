@@ -1,7 +1,7 @@
-import PostalMime from "postal-mime";
+import PostalMime, { type Email } from "postal-mime";
 import { getDomain } from "tldts";
 import { deleteThread, type Folder, type NewAttachment, type NewMessage, senderStatus, setSenderStatus, storeMessage, type ThreadRef } from "./store";
-import { DEFAULT_SETTINGS, findMailbox, getSettings, type Mailbox, mailboxes } from "./mailboxes";
+import { DEFAULT_SETTINGS, findMailbox, getSettings, type Mailbox, mailboxes, memberIds } from "./mailboxes";
 import { OWNER } from "./users";
 import { notifyWatchers } from "./watchers";
 import { flattenAddresses, messageIdList, normalizeEmail, normalizeMessageId, toArrayBuffer } from "./util";
@@ -9,33 +9,48 @@ import { flattenAddresses, messageIdList, normalizeEmail, normalizeMessageId, to
 export async function handleEmail(message: ForwardableEmailMessage, env: Env): Promise<void> {
   const envelopeTo = normalizeEmail(message.to);
 
-  const allBoxes = await mailboxes(env, null).catch(() => [] as Mailbox[]);
-  // Whose mail this is: the recipient mailbox's user. An address routed here without a mailbox
-  // entry is the admin's.
-  const userId = findMailbox(allBoxes, envelopeTo)?.user_id ?? OWNER;
-  const boxes = allBoxes.filter((b) => b.user_id === userId);
-  const settings = await getSettings(env, userId).catch(() => ({ ...DEFAULT_SETTINGS }));
+  // Whose mail this is: every member of the recipient mailbox, each of whom keeps their own copy (with their own
+  // Screener decisions, labels and read state). An address routed here without a mailbox is the admin's.
+  const members = await memberIds(env, envelopeTo).catch(() => [] as string[]);
+  const userIds = members.length ? members : [OWNER];
 
-  // Optional copy to another (verified) address, e.g. during migration. Forward before touching raw.
-  if (settings.forward_to) {
+  // Optional copies to other (verified) addresses, e.g. during migration: each member's own. Forward before touching raw.
+  const targets = new Set<string>();
+  for (const userId of userIds) {
+    const settings = await getSettings(env, userId).catch(() => ({ ...DEFAULT_SETTINGS }));
+    if (settings.forward_to) targets.add(settings.forward_to);
+  }
+  for (const to of targets) {
     try {
-      await message.forward(settings.forward_to);
+      await message.forward(to);
     } catch (err) {
       console.error("forward failed", err);
     }
   }
 
   const raw = await new Response(message.raw).arrayBuffer();
+  let failed = false;
   try {
-    await ingest(raw, envelopeTo, normalizeEmail(message.from), userId, boxes, env);
-  } catch (err) {
-    // Never bounce mail because of a storage bug; keep the original for reprocessing.
-    console.error("ingest failed", err);
-    try {
-      await env.BUCKET.put(`failed/${Date.now()}-${crypto.randomUUID()}.eml`, raw);
-    } catch (putErr) {
-      console.error("could not keep the failed message either", putErr);
+    const parsed = await PostalMime.parse(raw, { attachmentEncoding: "arraybuffer" });
+    for (const userId of userIds) {
+      try {
+        await ingest(raw, parsed, envelopeTo, normalizeEmail(message.from), userId, await mailboxes(env, userId), env);
+      } catch (err) {
+        // One member's copy failing leaves the others theirs.
+        console.error("ingest failed", err);
+        failed = true;
+      }
     }
+  } catch (err) {
+    console.error("parse failed", err);
+    failed = true;
+  }
+  if (!failed) return;
+  // Never bounce mail because of a storage bug; keep the original for reprocessing.
+  try {
+    await env.BUCKET.put(`failed/${Date.now()}-${crypto.randomUUID()}.eml`, raw);
+  } catch (putErr) {
+    console.error("could not keep the failed message either", putErr);
   }
 }
 
@@ -132,13 +147,13 @@ export function isVerified(auth: AuthVerdict, fromEmail: string, envelopeFrom: s
 /** Stores one incoming message for `userId`, whose mailboxes are `boxes`. */
 async function ingest(
   raw: ArrayBuffer,
+  parsed: Email,
   envelopeTo: string,
   envelopeFrom: string,
   userId: string,
   boxes: Mailbox[],
   env: Env,
 ): Promise<void> {
-  const parsed = await PostalMime.parse(raw, { attachmentEncoding: "arraybuffer" });
   const messageId = normalizeMessageId(parsed.messageId);
 
   // One message can arrive several times: once per recipient mailbox (often concurrently), or

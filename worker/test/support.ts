@@ -37,6 +37,12 @@ export function migrate(db: Database, { from, until }: { from?: string; until?: 
   }
 }
 
+/** A mailbox, as `cloudmail mailbox add` makes it: one user's (the owner's unless said), at a place in their list. */
+export function addMailbox(db: Database, email: string, { name = "", screen = true, position = 0, user = "owner" } = {}) {
+  db.run("INSERT INTO mailboxes (email, name, screen, position, user_id, created_at) VALUES (?, ?, ?, ?, ?, 0)", [email, name, screen ? 1 : 0, position, user]);
+  db.run("INSERT INTO mailbox_members (email, user_id, position, created_at) VALUES (?, ?, ?, 0)", [email, user, position]);
+}
+
 /** D1 over an in-memory SQLite with the worker's migrations applied. */
 export function d1(db: Database) {
   const exec = (sql: string, args: unknown[]) => {

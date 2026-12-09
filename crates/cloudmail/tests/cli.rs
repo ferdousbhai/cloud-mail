@@ -573,6 +573,70 @@ fn reply_notes_are_set_per_mailbox_and_read_with_the_thread() {
 }
 
 #[test]
+fn mailboxes_are_shared_listed_with_their_members_and_unshared() {
+    let support = |members: &[&str]| json!({ "email": "support@example.org", "name": "Support", "screen": false, "position": 1, "user": members[0], "members": members });
+    let m = mock(move |r| match (r.method.as_str(), r.path.as_str()) {
+        ("POST", "/api/mailboxes/support%40example.org/members") => {
+            ok(json!({ "ok": true, "mailbox": support(&["owner", "sam"]) }))
+        }
+        ("DELETE", "/api/mailboxes/support%40example.org/members/sam") => {
+            ok(json!({ "ok": true, "mailbox": support(&["owner"]) }))
+        }
+        ("DELETE", "/api/mailboxes/support%40example.org/members/owner") => (
+            409,
+            json!({ "error": "owner is the last member of support@example.org; remove the mailbox instead" })
+                .to_string()
+                .into_bytes(),
+            "application/json",
+        ),
+        ("POST", "/api/mailboxes/old%40example.org/members") => (
+            404,
+            json!({ "error": "not found" }).to_string().into_bytes(),
+            "application/json",
+        ),
+        ("GET", "/api/mailboxes?all=1") => ok(json!({ "mailboxes": [
+            { "email": "me@example.org", "name": "Me", "screen": true, "position": 0, "user": "owner", "members": ["owner"] },
+            support(&["owner", "sam"]),
+        ] })),
+        _ => default_handler(r),
+    });
+
+    let v = json_out(&cloudmail(
+        &m,
+        &["mailbox", "share", "Support@Example.org", "sam"],
+        None,
+    ));
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["data"]["mailbox"]["members"], json!(["owner", "sam"]));
+    assert_eq!(v["summary"], "support@example.org is shared by owner, sam");
+    let shared = requests(&m).into_iter().find(|r| r.method == "POST").unwrap();
+    assert_eq!(shared.body, json!({ "user": "sam" }));
+
+    let o = cloudmail(&m, &["mailbox", "list", "--all", "--styled"], None);
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(text.contains("(shared: owner, sam)"), "{text}");
+    assert_eq!(text.lines().filter(|l| l.contains("shared")).count(), 1, "{text}");
+
+    let v = json_out(&cloudmail(
+        &m,
+        &["mailbox", "unshare", "support@example.org", "sam"],
+        None,
+    ));
+    assert_eq!(v["data"]["mailbox"]["members"], json!(["owner"]));
+    let o = cloudmail(&m, &["mailbox", "unshare", "support@example.org", "owner"], None);
+    assert_fails!(o, "usage");
+    assert!(
+        json_out(&o)["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("last member")
+    );
+    // A worker from before shared mailboxes says so.
+    let o = cloudmail(&m, &["mailbox", "share", "old@example.org", "sam"], None);
+    assert_eq!(json_out(&o)["error"]["code"], "worker_outdated");
+}
+
+#[test]
 fn users_are_invited_listed_and_revoked() {
     let m = mock(|r| match (r.method.as_str(), r.path.as_str()) {
         ("POST", "/api/users") => ok(json!({

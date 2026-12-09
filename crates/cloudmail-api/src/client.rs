@@ -483,16 +483,36 @@ impl Client {
 
     /// Creates or updates a mailbox.
     pub fn put_mailbox(&self, email: &str, update: &MailboxUpdate) -> Result<Mailbox> {
-        #[derive(serde::Deserialize)]
-        struct Put {
-            mailbox: Mailbox,
-        }
-        self.put::<Put>(&format!("/api/mailboxes/{}", Self::enc(email)), update)
+        self.put::<MailboxEnvelope>(&format!("/api/mailboxes/{}", Self::enc(email)), update)
             .map(|p| p.mailbox)
     }
 
     pub fn delete_mailbox(&self, email: &str) -> Result<()> {
         self.delete(&format!("/api/mailboxes/{}", Self::enc(email)))
+    }
+
+    /// Makes `user` a member of a mailbox too (admin): its mail comes to them as their own copy, and they may send
+    /// from it. The mailbox, with its members.
+    pub fn share_mailbox(&self, email: &str, user: &str) -> Result<Mailbox> {
+        self.post::<MailboxEnvelope>(
+            &format!("/api/mailboxes/{}/members", Self::enc(email)),
+            &serde_json::json!({ "user": user }),
+        )
+        .map(|p| p.mailbox)
+        .map_err(|e| plain_not_found(e, "share mailboxes"))
+    }
+
+    /// Takes `user` off a mailbox (admin); never its last member. The mailbox, with the members left.
+    pub fn unshare_mailbox(&self, email: &str, user: &str) -> Result<Mailbox> {
+        let path = format!("/api/mailboxes/{}/members/{}", Self::enc(email), Self::enc(user));
+        Self::decode::<MailboxEnvelope>(Self::finish(
+            self.agent
+                .delete(self.url(&path))
+                .header("Authorization", self.auth())
+                .call(),
+        )?)
+        .map(|p| p.mailbox)
+        .map_err(|e| plain_not_found(e, "share mailboxes"))
     }
 
     fn settings_path(user: Option<&str>) -> String {
@@ -631,6 +651,11 @@ pub fn check_limit(files: &[OutgoingAttachment]) -> Result<()> {
 #[derive(serde::Deserialize)]
 struct DraftEnvelope {
     draft: Draft,
+}
+
+#[derive(serde::Deserialize)]
+struct MailboxEnvelope {
+    mailbox: Mailbox,
 }
 
 #[derive(serde::Deserialize)]

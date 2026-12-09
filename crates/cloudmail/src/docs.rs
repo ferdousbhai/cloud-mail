@@ -263,6 +263,11 @@ pub const EXAMPLES: &[(&str, &[&str])] = &[
         ],
     ),
     ("mailbox remove", &["cloudmail mailbox remove old@example.com --yes"]),
+    ("mailbox share", &["cloudmail mailbox share support@example.com sam"]),
+    (
+        "mailbox unshare",
+        &["cloudmail mailbox unshare support@example.com sam"],
+    ),
     ("settings", &["cloudmail settings get"]),
     (
         "settings get",
@@ -758,6 +763,10 @@ people: its admin deployed it with `setup` and invites others, who `connect` wit
 - Folders: `screener`, `inbox`, `archive`, `blocked`. `sent` is a view of threads you wrote in; `all` = every folder but blocked.
 - Mailboxes are your own addresses. A screened mailbox sends first-time senders to the Screener; a
   direct one (`screen: false`, e.g. support@) delivers them to the Inbox.
+- A shared mailbox (`members` lists more than one user; the admin runs `mailbox share|unshare`) brings each member
+  their own copy of its mail, with their own Screener decisions, labels and read state, and any member may send
+  from it: the others then find that message in their copy of the thread (or in Sent). A new member gets mail from
+  then on, not what came before; one taken off keeps what they had.
 - The Screener lists senders (by email) waiting for a decision. Approving moves their threads to the
   Inbox; blocking hides them. Anyone you send mail to is approved automatically.
 - Only mail on domains you own, through your worker. HEY, Gmail and iCloud Mail are not covered: use
@@ -814,6 +823,12 @@ Invite someone (admin): create the user and mailboxes first, then route them, th
     cloudmail user list --json                             # connected: true once they've connected
     cloudmail user revoke sam --yes                        # sign them out (--purge deletes their mail)
     cloudmail user limit sam --per-hour 20 --per-day 100   # how much they may send (default 50 an hour, 300 a day)
+
+Share a mailbox (admin): everyone in it gets its mail as their own copy and may send from it:
+
+    cloudmail mailbox share support@example.com sam        # data.mailbox.members: ["owner", "sam"]
+    cloudmail mailbox list --all --json                    # each mailbox once, with its members
+    cloudmail mailbox unshare support@example.com sam      # refused for its last member
 
 Triage the Screener:
 

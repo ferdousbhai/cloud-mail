@@ -54,7 +54,8 @@ cloudmail / its app ─HTTPS + token─▶ Worker /api/* ─▶ Email Service (o
   subject, if the conversation is less than a week old and the sender is in it; mail from lists and machines never does.
 - **Privacy by default**: remote images and tracking pixels stay blocked until you ask for them.
 - **One admin, a few people.** Whoever deploys it is the admin and can invite others to read their
-  own mail on it; each person sees only their own mailboxes, Screener and settings.
+  own mail on it; each person sees only their own mailboxes, Screener and settings. A mailbox like `support@` can be
+  shared: each member gets their own copy of its mail and may answer from it.
 
 | Path | What |
 |---|---|
@@ -450,6 +451,10 @@ you: re-running `cloudmail setup` updates the worker for everyone.
   `cloudmail user limit sam --per-hour 20 --per-day 100` changes them (`0` stops their sending, `--reset` is
   the default again), and `cloudmail user limit owner …` is yours. A send over a limit is refused and says when
   sending works again; a message waiting out its undo window goes back to Drafts, saying why.
+- `cloudmail mailbox share support@yourdomain.com sam` shares a mailbox: sam gets their own copy of its mail from
+  then on (their own Screener decisions, labels and read state) and may send from it, and whatever one of you sends
+  from it shows in the others' copy of the thread. `cloudmail mailbox list --all` shows who shares each;
+  `cloudmail mailbox unshare support@yourdomain.com sam` takes sam off (what they have stays theirs).
 - They should know that, as the Cloudflare account's owner, you can read their mail in D1 and R2.
 
 In the app, **People** in the sidebar (shown only to you, the admin) does the same: lists who's on
@@ -501,8 +506,9 @@ What it doesn't do (yet), so you know before you move a domain:
   once encoded, which leaves about 3.5 MiB for attachments. Messages to at most 50 recipients.
 - **No import of existing mail.** Cloudmail starts from the mail that arrives after setup.
 - **A few people, not an organization.** You can invite someone to read their own mail on your
-  deployment ([Share it](#share-it-with-someone)), but you're the admin of their mail, and there are no
-  roles, groups or shared mailboxes.
+  deployment ([Share it](#share-it-with-someone)) and share a mailbox among several of you, but you're the admin of
+  their mail, and there are no roles or groups. A shared mailbox's new member gets its mail from then on, not what
+  came before.
 - **It's young.** The first release was on 29 September 2026.
 
 ## How it compares

@@ -219,6 +219,32 @@ pub fn mailbox(ctx: &Ctx, cmd: MailboxCommand) -> CliResult {
             }
             Ok(Response::new(&mailbox, format!("Updated {email}")))
         }
+        MailboxCommand::Share { email, user } => {
+            let email = email.trim().to_ascii_lowercase();
+            let mailbox = client.share_mailbox(&email, &user)?;
+            let web = crate::web::sync_after_users(ctx);
+            Ok(Response::new(
+                json!({ "mailbox": mailbox, "web": web }),
+                format!("{email} is shared by {}", mailbox.members.join(", ")),
+            )
+            .crumbs(vec![crumb(
+                "list",
+                "cloudmail mailbox list --all",
+                "See who shares which mailbox",
+            )]))
+        }
+        MailboxCommand::Unshare { email, user } => {
+            let email = email.trim().to_ascii_lowercase();
+            let mailbox = client.unshare_mailbox(&email, &user)?;
+            let web = crate::web::sync_after_users(ctx);
+            Ok(Response::new(
+                json!({ "mailbox": mailbox, "web": web }),
+                format!(
+                    "{user} no longer gets {email}'s mail; it is {}'s",
+                    mailbox.members.join(", ")
+                ),
+            ))
+        }
         MailboxCommand::Remove { email, yes } => {
             confirm(
                 yes,

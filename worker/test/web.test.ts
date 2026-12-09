@@ -6,7 +6,7 @@ import worker from "../src/index";
 import { type AccessTeam, accessTeam, AUD, TEAM } from "./access";
 import { NOTICE } from "../src/watchers";
 import type { FakeSocket } from "./runtime";
-import { d1, migrate, r2, request, watchers } from "./support";
+import { addMailbox, d1, migrate, r2, request, watchers } from "./support";
 
 const HOST = "mail.example.org";
 const OWNER_TOKEN = "owner-token";
@@ -36,7 +36,7 @@ beforeEach(() => {
   clearAccessKeys();
   db = new Database(":memory:");
   migrate(db);
-  db.run(`INSERT INTO mailboxes (email, name, screen, position, created_at) VALUES ('${ME}', 'Me', 1, 0, 0)`);
+  addMailbox(db, ME, { name: "Me" });
   sent = [];
   waits = [];
   ns = watchers();

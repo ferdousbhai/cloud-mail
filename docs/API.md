@@ -13,8 +13,14 @@ here as a SHA-256 hash): an invite adds one for the machine that redeems it, and
 machines of their own with `POST /api/machines`, the admin included, so the secret never has to be
 copied or rotated for a second computer. Every endpoint below
 answers for the token's user, and someone else's thread, message or attachment is a 404. Incoming mail
-belongs to the user of the mailbox it was sent to (the admin's when the address has no mailbox). Mail to
+belongs to the members of the mailbox it was sent to (the admin's when the address has no mailbox). Mail to
 two users is stored once for each, and a reply only joins its own user's threads.
+
+A mailbox can be shared: it has one member or several (`POST /api/mailboxes/:email/members`). Each member gets their
+own copy of its mail, with their own screening decisions, labels, stars and read state, and may send from it. A
+message one member sends from it is also kept in each other member's copy of the thread (found by the Message-IDs it
+refers to; else a thread of its own in their Archive), and its recipients are screened in for them unless they had
+decided on that sender. A new member gets the mail that comes after; one taken off keeps what they had.
 
 Tokens and invite codes are stored as SHA-256 hashes. An invite works once, for 7 days; redeeming it
 gives the user a new token and invalidates any earlier one. The admin can read every user's mail in
@@ -108,9 +114,10 @@ senders are blocked everywhere. Replying to / emailing someone approves them.
 
 // Mailbox – an address the worker receives and can send from. The first is the default From.
 // screen: true sends first-time senders to the Screener; false delivers straight to the Inbox.
-// user: whose mail it is. reply_notes: what a reply from it should follow (tone, signature, standard
-// answers), free text for whoever drafts one; "" when there are none.
-{ "email": "hi@example.com", "name": "Jane Doe", "screen": true, "position": 0, "user": "owner", "reply_notes": "" }
+// position: its place in your own list. user: whose list this is (in the admin's ?all=1 list, its first member).
+// members: everyone it belongs to, by name; more than one and it is shared. reply_notes: what a reply from it should
+// follow (tone, signature, standard answers), free text for whoever drafts one; "" when there are none.
+{ "email": "hi@example.com", "name": "Jane Doe", "screen": true, "position": 0, "user": "owner", "members": ["owner"], "reply_notes": "" }
 
 // PendingSender (screener): any non-blocked sender with threads waiting in the screener
 { "email": "new@person.com", "name": "New Person", "thread_count": 2, "last_subject": "Hi", "last_at": 1727600000000 }
@@ -146,16 +153,18 @@ senders are blocked everywhere. Replying to / emailing someone approves them.
 | GET | `/api/attachments/:id` | | raw bytes with `Content-Type` and `Content-Disposition`; a draft's files too |
 | GET | `/api/messages/:id/raw` | | original `.eml` (`message/rfc822`) |
 | GET | `/api/identities` | | `{ "identities": [Address], "default": Address \| null }` – addresses you can send from (= mailboxes); `default` is null when there are none |
-| GET | `/api/mailboxes` | `?all=1` (admin: everyone's) | `{ "mailboxes": [Mailbox] }` in display order |
-| PUT | `/api/mailboxes/:email` | `{ "name"?: string, "screen"?: bool, "position"?: int, "user"?: string, "reply_notes"?: string }` (notes trimmed, at most 10000 characters; `""` clears them) | `{ "ok": true, "mailbox": Mailbox }` – creates or updates. Only the admin creates mailboxes or gives one to a `user` (which moves the threads addressed to it); others can change their own |
-| DELETE | `/api/mailboxes/:email` | | `{ "ok": true }` (admin) |
+| GET | `/api/mailboxes` | `?all=1` (admin: everyone's, each once) | `{ "mailboxes": [Mailbox] }` in display order |
+| PUT | `/api/mailboxes/:email` | `{ "name"?: string, "screen"?: bool, "position"?: int, "user"?: string, "reply_notes"?: string }` (notes trimmed, at most 10000 characters; `""` clears them) | `{ "ok": true, "mailbox": Mailbox }` – creates or updates. Only the admin creates mailboxes or gives one to a `user` (which moves the threads addressed to it; a shared one is never given away: 409); others can change their own, and of a shared one only their `position` |
+| DELETE | `/api/mailboxes/:email` | | `{ "ok": true }` (admin) – for every member |
+| POST | `/api/mailboxes/:email/members` | `{ "user": "<name>" }` | admin: `{ "ok": true, "mailbox": Mailbox }` – shares it with that user too (again: no change); 404 for no such mailbox or user |
+| DELETE | `/api/mailboxes/:email/members/:user` | | admin: `{ "ok": true, "mailbox": Mailbox }` – takes them off it; 409 for its last member, 404 for someone who isn't one |
 | GET | `/api/settings` | `?user=<name>` (admin) | `{ "settings": { "forward_to": "", "send_per_hour": 50, "send_per_day": 300 } }` |
 | PATCH | `/api/settings` | `{ "forward_to": "me@elsewhere.com" }` (`""` turns forwarding off); `send_per_hour`, `send_per_day`: 0 to 100000, or `null` for the default (admin only, the admin's own included); `?user=<name>` (admin) | `{ "ok": true, "settings": {…} }` |
 | GET | `/api/watch` | WebSocket upgrade, with the token in `Authorization` as for every call | `101`: a socket on which the worker sends `{"event":"changed"}` the moment the caller's mail changes (a message stored for them, one they sent, a star or a label); it says nothing of what changed. See "Watching" below. Without an upgrade, 426; a worker from before it answers 404 |
 | GET | `/api/me` | | `{ "user": { "name", "role": "admin"\|"user" } }` |
 | GET | `/api/users` | | admin: `{ "users": [{ "name", "role", "mailboxes": [email], "connected", "invite_expires_at", "revoked", "created_at", "forward_to" }] }` |
 | POST | `/api/users` | `{ "name": "sam", "mailboxes"?: [email] }` | admin: `{ "ok": true, "user": { "name", "role", "mailboxes" }, "invite": Invite }` – creates the user, or for an existing one adds the mailboxes and issues a new invite (replacing any pending one, and letting a revoked user back in) |
-| DELETE | `/api/users/:name` | `?purge=1` | admin: `{ "ok": true, "purged": bool }` – signs them out; with purge also deletes their mail, decisions, settings, mailboxes and the user |
+| DELETE | `/api/users/:name` | `?purge=1` | admin: `{ "ok": true, "purged": bool }` – signs them out; with purge also deletes their mail, decisions, settings, mailboxes (a shared one stays its other members') and the user |
 | POST | `/api/connect` | `{ "code": "inv_…", "machine"?: "its hostname" }` (no token) | `{ "ok": true, "token": "cm_…", "user": { "name", "role" } }` – a new token for this machine; the user's other machines keep theirs. 403 if the invite is invalid, used or expired |
 | GET | `/api/machines` | | `{ "machines": [{ "id": "k_…", "name", "created_at", "current" }] }` – the machines signed in as you, oldest first; `current` is the one asking. Whoever signs in with the `API_TOKEN` secret isn't listed |
 | POST | `/api/machines` | | `{ "ok": true, "invite": Invite }` – a one-time link that signs another machine in as you (replacing any pending invite of yours) |

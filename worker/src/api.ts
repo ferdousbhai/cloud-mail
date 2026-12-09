@@ -3,18 +3,23 @@ import { extras } from "./extras";
 import { LABELLED, labels, withLabels } from "./labels";
 import { sendLimited } from "./limits";
 import {
+  allMailboxes,
   deleteMailbox,
   findMailbox,
   getSettings,
   isForwardTarget,
   mailboxes,
+  memberIds,
   replyNotes,
   SEND_LIMITS,
   type SettingsPatch,
+  shareMailbox,
+  unshareMailbox,
   updateSettings,
   upsertMailbox,
 } from "./mailboxes";
-import { deleteThread, senderStatus, setSenderStatus, storeMessage } from "./store";
+import { shareSent } from "./shared";
+import { deleteThread, type NewMessage, senderStatus, setSenderStatus, storeMessage } from "./store";
 import {
   authenticate,
   type Caller,
@@ -572,7 +577,7 @@ export async function deliver(env: Env, u: Caller, msg: Outgoing): Promise<Respo
   // The mail has gone out. Anything failing from here must not look like a failed send, or a
   // client would retry and send it twice.
   try {
-    const { id, threadId } = await storeMessage(env, {
+    const kept: NewMessage = {
       userId: u.id,
       outgoing: true,
       messageId: normalizeMessageId(result.messageId) ?? `<${result.messageId}>`,
@@ -592,7 +597,8 @@ export async function deliver(env: Env, u: Caller, msg: Outgoing): Promise<Respo
       threadId: original?.thread_id,
       // A new conversation you start isn't something to act on; replies bring it to the inbox.
       newThreadFolder: "archive",
-    });
+    };
+    const { id, threadId } = await storeMessage(env, kept);
     await env.DB.prepare("UPDATE threads SET unread = 0 WHERE id = ?").bind(threadId).run();
     // Your own reply moves the thread's activity too, as a watcher reading `since` would see.
     await notifyWatchers(env, u.id);
@@ -602,6 +608,8 @@ export async function deliver(env: Env, u: Caller, msg: Outgoing): Promise<Respo
       if (ids.some((i) => i.email === r.email)) continue;
       if ((await senderStatus(env, u.id, r.email)) !== "approved") await setSenderStatus(env, u.id, r.email, r.name || null, "approved");
     }
+    // From a shared mailbox, its other members keep it too.
+    await shareSent(env, u.id, kept, [...to, ...cc, ...bcc]);
 
     const [message] = await loadMessages(env, "id = ?", [id]);
     return json({ ok: true, thread_id: threadId, message });
@@ -793,9 +801,9 @@ export async function handleApi(req: Request, env: Env, ctx?: ExecutionContext, 
   }
 
   if (method === "GET" && path === "/api/mailboxes") {
-    // The admin can see who has which address.
+    // The admin can see every mailbox and who shares it.
     const all = u.admin && url.searchParams.get("all") === "1";
-    return json({ mailboxes: await mailboxes(env, all ? null : u.id) });
+    return json({ mailboxes: all ? await allMailboxes(env) : await mailboxes(env, u.id) });
   }
 
   if ((m = path.match(/^\/api\/mailboxes\/([^/]+)$/))) {
@@ -811,39 +819,61 @@ export async function handleApi(req: Request, env: Env, ctx?: ExecutionContext, 
       if (body.screen !== undefined && typeof body.screen !== "boolean") return error("screen must be a boolean");
       if (body.position !== undefined && !Number.isInteger(body.position)) return error("position must be an integer");
       if (body.user !== undefined && typeof body.user !== "string") return error("user must be a user name");
-      const existing = findMailbox(await mailboxes(env, null), email);
+      const members = await memberIds(env, email);
       let userId: string;
       if (!u.admin) {
-        // Anyone can rename or reorder their own addresses; adding or giving them away is the admin's.
-        if (body.user !== undefined || existing?.user_id !== u.id) return error("only the admin adds mailboxes or gives them to someone", 403);
+        // Anyone can rename or reorder their own addresses; adding or giving them away is the admin's, and so are a
+        // shared one's name, screening and reply notes, which are every member's.
+        if (body.user !== undefined || !members.includes(u.id)) return error("only the admin adds mailboxes or gives them to someone", 403);
+        if (members.length > 1 && (body.name !== undefined || body.screen !== undefined || body.reply_notes !== undefined)) {
+          return error("only the admin changes a shared mailbox's name, screening or reply notes", 403);
+        }
         userId = u.id;
       } else if (typeof body.user === "string") {
         const target = await userIdFor(env, body.user);
         if (target instanceof Response) return target;
         userId = target;
       } else {
-        userId = existing?.user_id ?? u.id;
+        // The admin's own place in the list when it is theirs too, else its first member's.
+        userId = members.includes(u.id) ? u.id : (members[0] ?? u.id);
       }
       // Mail to this address would be forwarded straight back here, forever.
       if (await isForwardTarget(env, email)) return error("this address is a forward_to target; change forward_to first");
-      const mailbox = await upsertMailbox(
-        env,
-        {
-          email,
-          userId,
-          name: body.name as string | undefined,
-          screen: body.screen as boolean | undefined,
-          position: body.position as number | undefined,
-          replyNotes: notes,
-        },
-        existing,
-      );
+      const mailbox = await upsertMailbox(env, {
+        email,
+        userId,
+        name: body.name as string | undefined,
+        screen: body.screen as boolean | undefined,
+        position: body.position as number | undefined,
+        replyNotes: notes,
+      });
+      if (!mailbox) return sharedElsewhere(env, email);
       return json({ ok: true, mailbox });
     }
     if (method === "DELETE") {
       if (!u.admin) return error("only the admin removes mailboxes", 403);
       return (await deleteMailbox(env, email)) ? json({ ok: true }) : error("not found", 404);
     }
+  }
+
+  // Sharing a mailbox: each member gets their own copy of its mail and may send from it.
+  if ((m = path.match(/^\/api\/mailboxes\/([^/]+)\/members(?:\/([^/]+))?$/))) {
+    if (!u.admin) return error("only the admin shares mailboxes", 403);
+    const email = normalizeEmail(safeDecode(m[1]));
+    let name: unknown = m[2] === undefined ? undefined : safeDecode(m[2]);
+    if (method === "POST" && m[2] === undefined) name = (await readJson<{ user?: unknown }>(req))?.user;
+    else if (method !== "DELETE" || m[2] === undefined) return error("not found", 404);
+    if (typeof name !== "string") return error("user must be a user name");
+    const userId = await userIdFor(env, name);
+    if (userId instanceof Response) return userId;
+    if (method === "POST") {
+      if (!(await shareMailbox(env, email, userId))) return error(`no mailbox ${email}`, 404);
+    } else {
+      const done = await unshareMailbox(env, email, userId);
+      if (done === "last") return error(`${name} is the last member of ${email}; remove the mailbox instead`, 409);
+      if (done === "not_member") return error(`${name} is not a member of ${email}`, 404);
+    }
+    return json({ ok: true, mailbox: findMailbox(await allMailboxes(env), email) });
   }
 
   if (path === "/api/settings") {
@@ -866,7 +896,7 @@ export async function handleApi(req: Request, env: Env, ctx?: ExecutionContext, 
         const forward_to = normalizeEmail(body.forward_to);
         if (forward_to && !EMAIL_RE.test(forward_to)) return error("forward_to must be an email address");
         // Forwarding to an address this worker receives would route straight back here, forever.
-        if (findMailbox(await mailboxes(env, null), forward_to)) return error("forward_to cannot be a mailbox here");
+        if ((await memberIds(env, forward_to)).length) return error("forward_to cannot be a mailbox here");
         patch.forward_to = forward_to;
       }
       // A limit on someone's sending is the admin's to set, their own included; null is the default again.
@@ -884,6 +914,12 @@ export async function handleApi(req: Request, env: Env, ctx?: ExecutionContext, 
   }
 
   return error("not found", 404);
+}
+
+/** The answer to giving away a mailbox that several users share. */
+async function sharedElsewhere(env: Env, email: string): Promise<Response> {
+  const shared = findMailbox(await allMailboxes(env), email);
+  return error(`${email} is shared by ${shared?.members.join(", ")}; \`cloudmail mailbox share\` and \`unshare\` change who has it`, 409);
 }
 
 /** A user's id by name, or the 404 to answer with. */
@@ -912,6 +948,9 @@ async function users(env: Env, req: Request, url: URL): Promise<Response> {
       if (existing?.id === OWNER) return error("that's you: `cloudmail machine add` connects another machine of yours");
       for (const e of list as string[]) {
         if (await isForwardTarget(env, e)) return error(`${normalizeEmail(e)} is a forward_to target; change forward_to first`);
+        // Giving them a mailbox others share would take it from those others: that is `mailbox share`.
+        const members = await memberIds(env, e);
+        if (members.length > 1 && !members.includes(existing?.id ?? "")) return sharedElsewhere(env, normalizeEmail(e));
       }
       const id = existing?.id ?? (await createUser(env, name));
       for (const e of list as string[]) await upsertMailbox(env, { email: e, userId: id });

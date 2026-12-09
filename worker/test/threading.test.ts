@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { beforeEach, expect, test } from "bun:test";
 import { handleEmail, isAutomated } from "../src/ingest";
 import { normalizeSubject } from "../src/store";
-import { d1, migrate, r2, request, watchers } from "./support";
+import { addMailbox, d1, migrate, r2, request, watchers } from "./support";
 
 // Replies whose In-Reply-To and References are gone (some clients and forwarders drop them) join the
 // conversation by its subject, the way Gmail threads them, but only a person's, and only a recent one's.
@@ -18,8 +18,8 @@ const DAY = 24 * 3_600_000;
 beforeEach(() => {
   db = new Database(":memory:");
   migrate(db);
-  db.run(`INSERT INTO mailboxes (email, name, screen, position, created_at) VALUES ('${ME}', 'Me', 1, 0, 0)`);
-  db.run(`INSERT INTO mailboxes (email, name, screen, position, created_at) VALUES ('${SUPPORT}', 'Support', 0, 1, 0)`);
+  addMailbox(db, ME, { name: "Me" });
+  addMailbox(db, SUPPORT, { name: "Support", screen: false, position: 1 });
   env = {
     DB: d1(db),
     BUCKET: r2(),

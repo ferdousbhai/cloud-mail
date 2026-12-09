@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { beforeEach, expect, test } from "bun:test";
 import { handleEmail } from "../src/ingest";
-import { d1, migrate, r2, request, watchers } from "./support";
+import { addMailbox, d1, migrate, r2, request, watchers } from "./support";
 
 const OWNER_TOKEN = "owner-token";
 const ME = "me@example.org";
@@ -13,8 +13,8 @@ let env: Env;
 beforeEach(() => {
   db = new Database(":memory:");
   migrate(db);
-  db.run(`INSERT INTO mailboxes (email, name, screen, position, created_at) VALUES ('${ME}', 'Me', 1, 0, 0)`);
-  db.run(`INSERT INTO mailboxes (email, name, screen, position, created_at) VALUES ('${SUPPORT}', 'Support', 0, 1, 0)`);
+  addMailbox(db, ME, { name: "Me" });
+  addMailbox(db, SUPPORT, { name: "Support", screen: false, position: 1 });
   env = {
     DB: d1(db),
     BUCKET: r2(),

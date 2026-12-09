@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { beforeEach, expect, test } from "bun:test";
 import { encodedSize } from "../src/api";
 import { textToHtml } from "../src/util";
-import { d1, migrate, r2, request, watchers } from "./support";
+import { addMailbox, d1, migrate, r2, request, watchers } from "./support";
 
 let db: Database;
 let bucket: ReturnType<typeof r2>;
@@ -13,7 +13,7 @@ let env: Env;
 beforeEach(() => {
   db = new Database(":memory:");
   migrate(db);
-  db.run("INSERT INTO mailboxes (email, name, screen, position, created_at) VALUES ('me@example.org', 'Me', 1, 0, 0)");
+  addMailbox(db, "me@example.org", { name: "Me" });
   bucket = r2();
   sent = [];
   sendError = null;

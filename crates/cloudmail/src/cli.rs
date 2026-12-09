@@ -720,7 +720,7 @@ pub struct RouteArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum MailboxCommand {
-    /// List your mailboxes in display order (the first is the default From)
+    /// List your mailboxes in display order (the first is the default From), and who shares each
     List {
         /// Everyone's mailboxes, with whose each is (admin)
         #[arg(long)]
@@ -762,6 +762,18 @@ pub enum MailboxCommand {
         email: String,
         #[arg(long, short = 'y')]
         yes: bool,
+    },
+    /// Share a mailbox with USER (admin): its mail comes to them too, as their own copy, and they may send from it
+    Share {
+        email: String,
+        /// A user from `cloudmail user list`
+        user: String,
+    },
+    /// Stop sharing a mailbox with USER (admin): what they have of it stays theirs; its last member stays
+    Unshare {
+        email: String,
+        /// A user from `cloudmail user list`
+        user: String,
     },
 }
 

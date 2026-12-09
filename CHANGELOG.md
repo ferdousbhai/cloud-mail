@@ -37,3 +37,12 @@ What changed since the last release, for its notes: the notes themselves are the
   `rate_limited`, with a hint. The worker gains a D1 migration (0011, an index on sent mail) and the settings
   `send_per_hour` and `send_per_day` (docs/API.md); run `cloudmail setup` to update it.
 
+- **Shared mailboxes.** The admin shares a mailbox with someone (`cloudmail mailbox share support@example.com sam`,
+  `mailbox unshare` to stop; `mailbox list` shows who shares each). Every member gets their own copy of its mail,
+  with their own Screener decisions, labels and read state, and may send from it; a message one of them sends from it
+  shows in the others' copy of the thread too, and new mail tells every member's `cloudmail watch` and browser. A new
+  member gets the mail that comes after; the last member can't be taken off. A shared mailbox's address no longer
+  signs in to the web client as anyone, since every member reads the codes sent to it. The worker needs updating
+  (`cloudmail setup` again), which adds the `mailbox_members` table (D1 migration 0013). A shared mailbox's reply
+  notes, like its name and screening, are the admin's to change.
+

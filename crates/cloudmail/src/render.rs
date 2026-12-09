@@ -315,8 +315,13 @@ pub fn mailboxes(list: &[Mailbox], owners: bool) -> String {
             } else {
                 dim("  (reply notes)")
             };
+            let shared = if m.members.len() > 1 {
+                dim(&format!("  (shared: {})", clean_line(&m.members.join(", "))))
+            } else {
+                String::new()
+            };
             format!(
-                "{}  {owner}{}  {}{default}{notes}",
+                "{}  {owner}{}  {}{default}{notes}{shared}",
                 pad(&clean_line(&m.email), w),
                 pad(kind, 8),
                 clean_line(&m.name)

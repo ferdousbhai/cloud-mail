@@ -260,22 +260,28 @@ async function schedule(env: Env, u: Caller, req: Request, id: string, ctx: Exec
 
 // ---------- who may sign in to the web client ----------
 
+/**
+ * Mailboxes whose address signs in as their one member. A shared mailbox's signs in as nobody: every member reads the
+ * one-time codes sent there.
+ */
+const OWN_MAILBOXES = "SELECT email, MIN(user_id) AS user_id FROM mailbox_members GROUP BY email HAVING COUNT(*) = 1";
+
 /** Every email that signs in as someone: their own mailboxes, and the sign-in addresses the admin gave them. */
 export async function webLogins(env: Env) {
   const rows = await env.DB.prepare(
     `SELECT l.email, u.name AS user, 'login' AS source FROM web_logins l JOIN users u ON u.id = l.user_id WHERE u.revoked_at IS NULL
-     UNION SELECT m.email, u.name, 'mailbox' FROM mailboxes m JOIN users u ON u.id = m.user_id WHERE u.revoked_at IS NULL
+     UNION SELECT m.email, u.name, 'mailbox' FROM (${OWN_MAILBOXES}) m JOIN users u ON u.id = m.user_id WHERE u.revoked_at IS NULL
        AND m.email NOT IN (SELECT email FROM web_logins)
      ORDER BY 2, 1`,
   ).all<{ email: string; user: string; source: string }>();
   return rows.results;
 }
 
-/** The user a verified sign-in email opens: one given to them, else whoever has that mailbox. */
+/** The user a verified sign-in email opens: one given to them, else the one member of that mailbox. */
 export async function userForLogin(env: Env, email: string): Promise<Caller | null> {
   const row = await env.DB.prepare(
     `SELECT id, name FROM users WHERE revoked_at IS NULL AND id = COALESCE(
-       (SELECT user_id FROM web_logins WHERE email = ?1), (SELECT user_id FROM mailboxes WHERE email = ?1))`,
+       (SELECT user_id FROM web_logins WHERE email = ?1), (SELECT user_id FROM (${OWN_MAILBOXES}) WHERE email = ?1))`,
   )
     .bind(normalizeEmail(email))
     .first<{ id: string; name: string }>();

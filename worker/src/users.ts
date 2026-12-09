@@ -1,4 +1,3 @@
-import { mailboxes } from "./mailboxes";
 import { newId, timingSafeEqual, toHex } from "./util";
 
 /** The admin: the API_TOKEN secret signs in as this user, who owns everything from before users existed. */
@@ -125,13 +124,13 @@ export async function listUsers(env: Env) {
       `SELECT u.*, COALESCE(s.value, '') AS forward_to, (SELECT COUNT(*) FROM tokens k WHERE k.user_id = u.id) AS machines FROM users u
        LEFT JOIN settings s ON s.user_id = u.id AND s.key = 'forward_to' ORDER BY u.created_at, u.name`,
     ).all<UserRow & { forward_to: string; machines: number }>(),
-    mailboxes(env, null),
+    env.DB.prepare("SELECT email, user_id FROM mailbox_members ORDER BY position, created_at, rowid").all<{ email: string; user_id: string }>(),
   ]);
   const now = Date.now();
   return rows.results.map((u) => ({
     name: u.name,
     role: u.role,
-    mailboxes: boxes.filter((b) => b.user_id === u.id).map((b) => b.email),
+    mailboxes: boxes.results.filter((b) => b.user_id === u.id).map((b) => b.email),
     // The owner can always sign in with the API_TOKEN secret.
     connected: u.id === OWNER || (u.machines > 0 && !u.revoked_at),
     machines: u.machines,
@@ -175,7 +174,12 @@ export async function revokeUser(env: Env, user: UserRow, purge: boolean): Promi
     env.DB.prepare("DELETE FROM drafts WHERE user_id = ?").bind(user.id),
     env.DB.prepare("DELETE FROM senders WHERE user_id = ?").bind(user.id),
     env.DB.prepare("DELETE FROM settings WHERE user_id = ?").bind(user.id),
-    env.DB.prepare("DELETE FROM mailboxes WHERE user_id = ?").bind(user.id),
+    // Their mailboxes go with them, except those someone else shares, which stay the others'.
+    env.DB.prepare(
+      `DELETE FROM mailboxes WHERE email IN (SELECT email FROM mailbox_members WHERE user_id = ?1)
+         AND NOT EXISTS (SELECT 1 FROM mailbox_members x WHERE x.email = mailboxes.email AND x.user_id != ?1)`,
+    ).bind(user.id),
+    env.DB.prepare("DELETE FROM mailbox_members WHERE user_id = ?").bind(user.id),
     env.DB.prepare("DELETE FROM web_logins WHERE user_id = ?").bind(user.id),
     env.DB.prepare("DELETE FROM users WHERE id = ?").bind(user.id),
   ]);

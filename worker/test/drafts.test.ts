@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { beforeEach, expect, test } from "bun:test";
-import { d1, migrate, r2, request, watchers } from "./support";
+import { addMailbox, d1, migrate, r2, request, watchers } from "./support";
 
 let db: Database;
 let bucket: ReturnType<typeof r2>;
@@ -12,8 +12,8 @@ const OWNER = "test-token";
 beforeEach(() => {
   db = new Database(":memory:");
   migrate(db);
-  db.run("INSERT INTO mailboxes (email, name, screen, position, created_at) VALUES ('me@example.org', 'Me', 1, 0, 0)");
-  db.run("INSERT INTO mailboxes (email, name, screen, position, created_at) VALUES ('work@example.org', 'Work', 1, 1, 0)");
+  addMailbox(db, "me@example.org", { name: "Me" });
+  addMailbox(db, "work@example.org", { name: "Work", position: 1 });
   bucket = r2();
   sent = [];
   env = {

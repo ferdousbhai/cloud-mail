@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { beforeEach, expect, test } from "bun:test";
 import { handleEmail } from "../src/ingest";
-import { d1, migrate, r2, request, watchers } from "./support";
+import { addMailbox, d1, migrate, r2, request, watchers } from "./support";
 
 let db: Database;
 let env: Env;
@@ -45,7 +45,7 @@ function withFile(text: string, filename: string, type: string) {
 beforeEach(async () => {
   db = new Database(":memory:");
   migrate(db);
-  db.run(`INSERT INTO mailboxes (email, name, screen, position, created_at) VALUES ('${ME}', 'Me', 1, 0, 0)`);
+  addMailbox(db, ME, { name: "Me" });
   env = {
     DB: d1(db),
     BUCKET: r2(),

@@ -112,6 +112,11 @@ again; the machines they already use stay signed in.
 every user's mail in D1/R2; users only see their own. `cloudmail user limit sam --per-hour N --per-day N` changes
 how much someone may send (50 an hour and 300 a day by default; `--reset` restores them).
 
+**Share a mailbox** (admin), e.g. support@ for a team: `cloudmail mailbox share support@a.com sam` gives sam their
+own copy of its mail (their own Screener, labels and read state) and lets them send from it; what one member sends
+from it shows in the others' copy of the thread. `cloudmail mailbox list --all --json` shows each mailbox's
+`members`; `cloudmail mailbox unshare support@a.com sam` takes sam off (never the last member).
+
 ## Use
 
 ```sh
@@ -192,6 +197,8 @@ draft in the composer); it reads nothing back.
 - `watch` hears of new mail the moment the worker stores it. A worker not updated since then is checked every
   `--interval` seconds (30 by default) instead, which `watch` says once on stderr; `cloudmail setup` updates it.
 - `raw` gives a received message's original .eml; a sent message has none.
+- A shared mailbox's new member gets its mail from then on, not what came before; one taken off keeps what they had
+  but gets nothing new. A mailbox shared with several users can't be given to one with `mailbox add --user`.
 - The web client's Imbox, The Feed, Paper Trail, Reply Later, Set Aside and snooze are kept by the worker but have
   no CLI commands yet: the CLI shows those threads in `inbox` as before.
 - A forward carries the message's text and its attached files, not its HTML layout or the pictures drawn inside

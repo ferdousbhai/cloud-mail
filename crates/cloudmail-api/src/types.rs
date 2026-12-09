@@ -221,11 +221,16 @@ pub struct Mailbox {
     /// true: first-time senders go to the Screener; false: straight to the Inbox.
     pub screen: bool,
     pub position: i64,
-    /// Whose mail it is (a user name; "owner" is the admin). Empty from a worker without users.
+    /// Whose mail it is (a user name; "owner" is the admin); in the admin's list of everyone's, its first member.
+    /// Empty from a worker without users.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub user: String,
     /// What a reply from this address should follow (tone, signature, standard answers); empty when there are none.
     pub reply_notes: String,
+    /// Everyone it belongs to (user names): more than one, and it is shared, each with their own copy of its mail.
+    /// Empty from a worker without shared mailboxes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
