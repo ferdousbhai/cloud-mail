@@ -40,6 +40,9 @@ What changed since the last release, for its notes: the notes themselves are the
   holds them comma-separated, and install.json keeps the others as `web.also`. Your OAuth clients list each host's
   redirect URL (`https://<host>/auth/callback`); `web enable` and `web status` say which.
 
+- The Deploy button's setup could not sign in with Cloudflare: it asked for the scope `workers-scripts.write`, which
+  Cloudflare calls `workers-scripts.edit`, and Cloudflare refused the whole request. It asks for the right one now.
+
 - The Deploy to Cloudflare page names the app and what it uses: `worker/package.json` gains a `cloudflare` block
   (label Cloudmail; Workers, D1, R2, Durable Objects, Email Routing and Email Sending).
 

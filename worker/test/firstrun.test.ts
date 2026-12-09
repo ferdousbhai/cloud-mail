@@ -163,6 +163,8 @@ test("sign-in goes to Cloudflare with PKCE, the state naming this Worker, and th
   expect(q.get("scope")).not.toContain("offline");
   // Who the person is (the web client's admin), and nothing of Cloudflare Access.
   expect(OAUTH.scopes).toContain("user-details.read");
+  // Deploying the Worker, by Cloudflare's name for it: workers-scripts.write is refused, and the whole sign-in with it.
+  expect(OAUTH.scopes).toContain("workers-scripts.edit");
   expect(OAUTH.scopes.filter((s) => s.startsWith("access-"))).toEqual([]);
   const state = q.get("state")!;
   expect(atob(state.split(".")[1].replace(/-/g, "+").replace(/_/g, "/"))).toBe(ORIGIN);

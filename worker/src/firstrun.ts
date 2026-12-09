@@ -39,7 +39,7 @@ export const OAUTH = {
    */
   scopes: [
     "account-settings.read",
-    "workers-scripts.write",
+    "workers-scripts.edit",
     "workers-routes.write",
     "zone.read",
     "zone-settings.write",
