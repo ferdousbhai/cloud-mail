@@ -12,7 +12,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - run: bash packaging/repo/test.sh
       - run: python3 packaging/repo/test_arch.py
       - run: for script in bin/arch-arm-image bin/build-package bin/release bin/verify-release; do bash -n "$script"; done
@@ -33,7 +33,7 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       # No cache: a run for a tag may read only that tag's caches and the default branch's, and this runs for tags
       # alone, so what one release saved (2.5 GB) the next never found.
       # The ARM image is imported only once its signature verifies against the Arch Linux ARM key this repository pins.
@@ -49,7 +49,7 @@ jobs:
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
           subject-path: target/packages/${{ matrix.arch }}/*.pkg.tar.zst
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: cloudmail-${{ matrix.arch }}
           path: |

@@ -44,10 +44,10 @@ jobs:
           pacman-key --populate archlinux
           pacman -Syu --needed --noconfirm base-devel rust git gtk4 webkitgtk-6.0 dbus python bun nodejs unzip ttf-dejavu
       # With its history, so that the commit main was at before a push is there to compare with.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
-      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         id: cache
         with:
           path: |
@@ -122,7 +122,7 @@ jobs:
           [[ $(tail -n 1 /tmp/check.log 2>/dev/null) != 'All checks passed.' ]] || echo "everything=true" >> "$GITHUB_OUTPUT"
       # Saved by a run that built everything alone: one that skipped the crates would save a cache without them, for
       # every later run to find and build them anew. And not for a tag, whose cache no other run may read.
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         if: steps.cache.outputs.cache-hit != 'true' && steps.said.outputs.everything == 'true' && github.ref_type != 'tag'
         with:
           path: |
