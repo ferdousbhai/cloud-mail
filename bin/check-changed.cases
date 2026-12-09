@@ -46,7 +46,7 @@ worker/src/api.ts worker/test/auth.test.ts docs/API.md  => worker
 Cargo.toml                                              => everything
 Cargo.lock                                              => everything
 rustfmt.toml                                            => everything
-worker/bun.lock                                         => everything
+worker/package-lock.json                                => everything
 crates/cloudmail/src/agent_skill.rs                     => everything
 crates/cloudmail-gtk/src/recall_client.rs               => everything
 bin/check                                               => everything
@@ -101,7 +101,7 @@ site/cloudmail-oauth.js                                 => worker
 crates/cloudmail-gtk/dev/qa.sh worker/src/store.ts      => qa worker
 AGENTS.md Cargo.lock                                    => everything
 worker/src/api.ts .github/workflows/check.yml           => everything
-worker/package.json worker/bun.lock                     => everything
+worker/package.json worker/package-lock.json            => everything
 
 # A path no rule covers is everything, alone or among others, and so is a file beside one that has a rule.
 web/index.html                                          => everything

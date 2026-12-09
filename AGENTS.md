@@ -30,7 +30,7 @@ bin/check --changed                         # only what the change can affect; .
 cargo fmt --all -- --check
 cargo clippy --locked -p cloudmail-api -p cloudmail --all-targets -- -D warnings   # add -p cloudmail-gtk with gtk4 + webkitgtk-6.0
 cargo test --locked -p cloudmail-api -p cloudmail
-cd worker && bun install --frozen-lockfile && bun test && bun run typecheck
+cd worker && npm ci && bun test && bun run typecheck
 ```
 
 `git config core.hooksPath .githooks` makes every branch push run `bin/check` first, and GitHub runs it on every
@@ -80,7 +80,7 @@ fast-forward. Don't open a pull request for the maintainer's own work; those are
   (`util::Opened`), since the window saves only what differs. `draft send` sends: no check runs it against a real
   account. Under `/api/drafts` the worker never answers a plain `not found`, which is how the client knows a worker
   from before drafts (`drafts_answer`).
-- The worker's committed lockfile is `bun.lock` (`package-lock.json` is ignored).
+- The worker's committed lockfile is `package-lock.json`, which `cloudmail setup` and `bin/check` install with `npm ci`.
 - Every worker query that touches mail, senders, mailboxes or settings is scoped by `user_id`; a new
   endpoint or query must be too (`worker/test/users.test.ts` checks isolation). Only the admin runs
   `setup`, manages users and adds or routes mailboxes; docs and messages for "not configured" offer

@@ -42,7 +42,7 @@ jobs:
           sed -i "/^\[options\]$/a DisableSandbox" /etc/pacman.conf
           pacman-key --init
           pacman-key --populate archlinux
-          pacman -Syu --needed --noconfirm base-devel rust git gtk4 webkitgtk-6.0 dbus python bun nodejs unzip ttf-dejavu
+          pacman -Syu --needed --noconfirm base-devel rust git gtk4 webkitgtk-6.0 dbus python bun nodejs npm unzip ttf-dejavu
       # With its history, so that the commit main was at before a push is there to compare with.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

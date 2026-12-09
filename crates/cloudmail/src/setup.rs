@@ -678,18 +678,17 @@ fn resolve_worker_dir_in(flag: Option<&Path>, local: &Path, packaged: &[&Path], 
         .hint("install the cloudmail package, run from a clone (git clone https://github.com/ferdousbhai/cloud-mail), or pass --worker-dir"))
 }
 
-/// Whether node_modules was installed after package.json last changed (a package upgrade
-/// refreshes package.json in the copied worker, so its dependencies must follow).
+/// Whether node_modules was installed after package.json and package-lock.json last changed (a package upgrade
+/// refreshes them in the copied worker, so its dependencies must follow).
 pub fn deps_current(dir: &Path) -> bool {
     let modified = |p: PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-    match (
-        modified(dir.join("node_modules/.package-lock.json")),
-        modified(dir.join("package.json")),
-    ) {
-        (Some(installed), Some(manifest)) => installed >= manifest,
-        (Some(_), None) => true,
-        _ => false,
-    }
+    let Some(installed) = modified(dir.join("node_modules/.package-lock.json")) else {
+        return false;
+    };
+    ["package.json", "package-lock.json"]
+        .into_iter()
+        .filter_map(|file| modified(dir.join(file)))
+        .all(|changed| installed >= changed)
 }
 
 fn copy_tree(from: &Path, to: &Path) -> CliResult<()> {
@@ -1130,10 +1129,7 @@ fn run_with_config(args: &SetupArgs, interactive: bool, existing_cfg: Option<con
     if deps_current(&dir) {
         w.record("install worker dependencies", "exists", None, None);
     } else {
-        w.run_program(
-            "install worker dependencies",
-            &["npm", "install", "--no-audit", "--no-fund"],
-        )?;
+        w.run_program("install worker dependencies", &["npm", "ci", "--no-audit", "--no-fund"])?;
     }
 
     // 2. login and account
@@ -1534,18 +1530,25 @@ mod tests {
     }
 
     #[test]
-    fn dependencies_reinstall_when_package_json_is_newer() {
+    fn dependencies_reinstall_when_package_json_or_its_lockfile_is_newer() {
         let dir = std::env::temp_dir().join(format!("cloudmail-deps-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("node_modules")).unwrap();
         assert!(!deps_current(&dir), "no install record yet");
         std::fs::write(dir.join("package.json"), "{}").unwrap();
+        std::fs::write(dir.join("package-lock.json"), "{}").unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
         std::fs::write(dir.join("node_modules/.package-lock.json"), "{}").unwrap();
         assert!(deps_current(&dir));
         std::thread::sleep(std::time::Duration::from_millis(20));
         std::fs::write(dir.join("package.json"), "{\"v\":2}").unwrap();
         assert!(!deps_current(&dir), "an upgraded package.json needs a reinstall");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(dir.join("node_modules/.package-lock.json"), "{}").unwrap();
+        assert!(deps_current(&dir));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(dir.join("package-lock.json"), "{\"v\":2}").unwrap();
+        assert!(!deps_current(&dir), "and so does an upgraded lockfile");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

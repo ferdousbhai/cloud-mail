@@ -41,7 +41,7 @@ site/*                                    worker   # the OAuth redirect page; wo
 Cargo.toml                                everything
 Cargo.lock                                everything
 rustfmt.toml                              everything
-worker/bun.lock                           everything
+worker/package-lock.json                  everything
 crates/cloudmail/src/agent_skill.rs       everything
 crates/cloudmail-gtk/src/recall_client.rs everything
 bin/check                                 everything

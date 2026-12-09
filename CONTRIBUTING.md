@@ -5,11 +5,11 @@ Thanks for taking a look. Issues and pull requests are welcome at
 
 ## Development
 
-You need Rust 1.89+ (1.95+ for the desktop app, `cloudmail-gtk`), Bun or Node.js, and for the desktop app GTK 4 and
-WebKitGTK 6.0.
+You need Rust 1.89+ (1.95+ for the desktop app, `cloudmail-gtk`), Bun and Node.js with npm, and for the desktop app
+GTK 4 and WebKitGTK 6.0.
 
 ```sh
-cd worker && bun install
+cd worker && npm ci
 bun run types                        # cf workers types, from cloudflare.config.ts
 bun test && bun run typecheck
 

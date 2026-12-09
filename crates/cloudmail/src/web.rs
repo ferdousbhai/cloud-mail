@@ -252,10 +252,7 @@ fn enable(ctx: &Ctx, given: &[String], cf: &CfArgs) -> CliResult {
 
     // 3. Deploy, which adds the custom domain and the worker that signs people in.
     if !setup::deps_current(&dir) {
-        w.run_program(
-            "install worker dependencies",
-            &["npm", "install", "--no-audit", "--no-fund"],
-        )?;
+        w.run_program("install worker dependencies", &["npm", "ci", "--no-audit", "--no-fund"])?;
     }
     w.mutate("deploy worker", &["deploy"], None)?;
 
