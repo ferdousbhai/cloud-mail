@@ -87,7 +87,7 @@ test("a thread is starred and unstarred, found by starred=1, and the watchers he
   expect(starred.body.refinements).toEqual(["starred"]);
   expect((await api<{ thread: Thread }>("GET", `/api/threads/${a}`)).body.thread.starred).toBe(true);
   // The web's piles carry it too.
-  expect((await api<{ threads: Thread[] }>("GET", "/api/views/imbox")).body.threads.find((t) => t.id === a)?.starred).toBe(true);
+  expect((await api<{ threads: Thread[] }>("GET", "/api/views/inbox")).body.threads.find((t) => t.id === a)?.starred).toBe(true);
 
   await api("POST", `/api/threads/${a}/star`, { starred: false });
   expect((await api<{ threads: Thread[] }>("GET", "/api/threads?starred=1")).body.threads).toEqual([]);

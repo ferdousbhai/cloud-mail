@@ -243,7 +243,7 @@ test("signed out, the page is the sign-in page: a button for each sign-in set up
   expect(html).toContain(`<style nonce="${nonce}">`);
   expect(csp).toBe(`default-src 'none'; style-src 'nonce-${nonce}'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'`);
   // Every path, the files and the API too.
-  for (const path of ["/app.js", "/feed", "/sw.js"]) expect((await web("GET", path)).status).toBe(401);
+  for (const path of ["/app.js", "/archive", "/sw.js"]) expect((await web("GET", path)).status).toBe(401);
   const api = await web("GET", "/api/threads");
   expect(api.status).toBe(401);
   expect(await api.json()).toEqual({ error: "sign in first" });

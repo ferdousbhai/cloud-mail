@@ -109,7 +109,7 @@ async function inviteSara() {
   expect((await request(env, OWNER_TOKEN, "PUT", `/api/web/logins/${encodeURIComponent(SARA)}`, { user: "sara" })).status).toBe(200);
 }
 
-type Threads = { threads: { id: string; subject: string; category: string; unread: boolean; snoozed_until: number | null }[] };
+type Threads = { threads: { id: string; subject: string; unread: boolean; snoozed_until: number | null }[] };
 
 // ---------- the page ----------
 
@@ -127,7 +127,7 @@ test("signed in, the page comes with a nonce'd CSP; signed out, nothing but the 
   // Another load, another nonce.
   expect((await web(ME, "GET", "/")).headers.get("content-security-policy")).not.toBe(csp);
   // Deep links are the app too; files are served from here.
-  expect((await web(ME, "GET", "/feed")).headers.get("content-type")).toContain("text/html");
+  expect((await web(ME, "GET", "/archive")).headers.get("content-type")).toContain("text/html");
   expect((await web(ME, "GET", "/app.js")).headers.get("content-type")).toContain("javascript");
   expect((await web(ME, "GET", "/sw.js")).status).toBe(200);
   // Signed out: the sign-in page, and the API answers 401.
@@ -198,7 +198,7 @@ test("in the browser nobody is the admin, and a page elsewhere can't post here",
 
 // ---------- HEY's piles and Gmail's snooze ----------
 
-test("approved senders' mail goes to the Imbox, The Feed or the Paper Trail", async () => {
+test("every approved sender's mail is in the Inbox: no Feed, no Paper Trail, no place per sender", async () => {
   for (const [from, subject] of [
     ["Ann <ann@a.example>", "Lunch?"],
     ["News <news@n.example>", "Weekly digest"],
@@ -208,36 +208,29 @@ test("approved senders' mail goes to the Imbox, The Feed or the Paper Trail", as
     const email = from.match(/<(.+)>/)![1];
     expect((await webJson(ME, "POST", `/api/senders/${encodeURIComponent(email)}`, { status: "approved" })).status).toBe(200);
   }
-  expect((await webJson(ME, "POST", "/api/senders/news%40n.example/category", { category: "feed" })).body).toEqual({ ok: true, category: "feed" });
-  expect((await webJson(ME, "POST", "/api/senders/receipts%40s.example/category", { category: "paper_trail" })).status).toBe(200);
-  expect((await webJson(ME, "POST", "/api/senders/receipts%40s.example/category", { category: "spam" })).status).toBe(400);
-
   const view = async (v: string) => (await webJson<Threads>(ME, "GET", `/api/views/${v}`)).body.threads.map((t) => t.subject);
-  expect(await view("imbox")).toEqual(["Lunch?"]);
-  expect(await view("feed")).toEqual(["Weekly digest"]);
-  expect(await view("paper_trail")).toEqual(["Your receipt"]);
-  expect((await webJson(ME, "GET", "/api/views/nope")).status).toBe(404);
-  // Mail that comes later follows its sender.
-  await deliver(ME, "News <news@n.example>", "Another digest");
-  expect(await view("feed")).toEqual(["Another digest", "Weekly digest"]);
-  expect((await webJson<{ counts: Record<string, number> }>(ME, "GET", "/api/views")).body.counts).toMatchObject({ imbox_unread: 1, feed_unread: 2, paper_trail_unread: 1 });
-  // Back to the Imbox.
-  await webJson(ME, "POST", "/api/senders/news%40n.example/category", { category: "imbox" });
-  expect(await view("feed")).toEqual([]);
-  // The CLI's Inbox still has all of them.
-  expect(((await (await request(env, OWNER_TOKEN, "GET", "/api/threads?folder=inbox")).json()) as Threads).threads).toHaveLength(4);
+  expect((await view("inbox")).sort()).toEqual(["Lunch?", "Weekly digest", "Your receipt"]);
+  for (const gone of ["imbox", "feed", "paper_trail", "nope"]) expect((await webJson(ME, "GET", `/api/views/${gone}`)).status).toBe(404);
+  expect((await webJson(ME, "POST", "/api/senders/news%40n.example/category", { category: "feed" })).status).toBe(404);
+  const counts = (await webJson<{ counts: Record<string, number> }>(ME, "GET", "/api/views")).body.counts;
+  expect(counts).toMatchObject({ inbox_unread: 3 });
+  expect(Object.keys(counts).filter((k) => /imbox|feed|paper/.test(k))).toEqual([]);
+  // The senders table keeps no place for anyone's mail.
+  expect(db.query("SELECT name FROM pragma_table_info('senders') WHERE name = 'category'").all()).toEqual([]);
+  // The same mail as the CLI's Inbox.
+  expect(((await (await request(env, OWNER_TOKEN, "GET", "/api/threads?folder=inbox")).json()) as Threads).threads).toHaveLength(3);
 });
 
-test("Reply Later and Set Aside take a thread out of the Imbox into a pile; snooze until a time, or new mail", async () => {
+test("Reply Later and Set Aside take a thread out of the Inbox into a pile; snooze until a time, or new mail", async () => {
   await deliver(ME, "Ann <ann@a.example>", "Question");
   await webJson(ME, "POST", "/api/senders/ann%40a.example", { status: "approved" });
-  const [t] = (await webJson<Threads>(ME, "GET", "/api/views/imbox")).body.threads;
+  const [t] = (await webJson<Threads>(ME, "GET", "/api/views/inbox")).body.threads;
   const view = async (v: string) => (await webJson<Threads>(ME, "GET", `/api/views/${v}`)).body.threads.map((x) => x.id);
 
   expect((await webJson(ME, "POST", `/api/threads/${t.id}/later`, { on: true })).status).toBe(200);
-  expect(await view("imbox")).toEqual([]);
+  expect(await view("inbox")).toEqual([]);
   expect(await view("reply_later")).toEqual([t.id]);
-  expect((await webJson(ME, "GET", `/api/threads/${t.id}/state`)).body).toEqual({ reply_later: true, set_aside: false, snoozed_until: null, category: "imbox" });
+  expect((await webJson(ME, "GET", `/api/threads/${t.id}/state`)).body).toEqual({ reply_later: true, set_aside: false, snoozed_until: null });
   await webJson(ME, "POST", `/api/threads/${t.id}/later`, { on: false });
   await webJson(ME, "POST", `/api/threads/${t.id}/aside`, { on: true });
   expect(await view("set_aside")).toEqual([t.id]);
@@ -247,18 +240,18 @@ test("Reply Later and Set Aside take a thread out of the Imbox into a pile; snoo
   const until = Date.now() + 3600_000;
   expect((await webJson(ME, "POST", `/api/threads/${t.id}/snooze`, { until: Date.now() - 1 })).status).toBe(400);
   expect((await webJson(ME, "POST", `/api/threads/${t.id}/snooze`, { until })).status).toBe(200);
-  expect(await view("imbox")).toEqual([]);
+  expect(await view("inbox")).toEqual([]);
   expect(await view("snoozed")).toEqual([t.id]);
   // Its time comes: back, at the top.
   db.run("UPDATE threads SET snoozed_until = ? WHERE id = ?", [Date.now() - 1000, t.id]);
-  const back = (await webJson<{ threads: { id: string; sort_at: number }[] }>(ME, "GET", "/api/views/imbox")).body.threads;
+  const back = (await webJson<{ threads: { id: string; sort_at: number }[] }>(ME, "GET", "/api/views/inbox")).body.threads;
   expect(back.map((x) => x.id)).toEqual([t.id]);
   // Or someone writes in it first.
   await webJson(ME, "POST", `/api/threads/${t.id}/snooze`, { until });
-  expect(await view("imbox")).toEqual([]);
+  expect(await view("inbox")).toEqual([]);
   await deliver(ME, "Ann <ann@a.example>", "Re: Question", "one more thing", { "In-Reply-To": "<none@x>" });
   db.run("UPDATE threads SET unread = 1 WHERE id = ?", [t.id]);
-  expect(await view("imbox")).toContain(t.id);
+  expect(await view("inbox")).toContain(t.id);
   expect(await view("snoozed")).toEqual([]);
 });
 
@@ -373,15 +366,15 @@ test("a timer the platform stopped is caught up by the next request; a send that
 test("in the browser a thread is starred, labelled and forwarded, the forward sent after the undo window", async () => {
   await deliver(ME, "Ann <ann@a.example>", "Trail map", "Route attached.");
   await webJson(ME, "POST", "/api/senders/ann%40a.example", { status: "approved" });
-  const [t] = (await webJson<Threads>(ME, "GET", "/api/views/imbox")).body.threads;
+  const [t] = (await webJson<Threads>(ME, "GET", "/api/views/inbox")).body.threads;
 
   expect((await webJson(ME, "POST", `/api/threads/${t.id}/star`, { starred: true })).status).toBe(200);
   expect((await webJson(ME, "POST", "/api/labels", { name: "Travel", color: "#1d76db" })).status).toBe(200);
   expect((await webJson(ME, "POST", `/api/threads/${t.id}/labels`, { add: ["Travel"] })).status).toBe(200);
-  // The Imbox shows both; the Starred view and the label's are searches.
-  const [inImbox] = (await webJson<{ threads: { starred: boolean; labels: { name: string }[] }[] }>(ME, "GET", "/api/views/imbox")).body.threads;
-  expect(inImbox.starred).toBe(true);
-  expect(inImbox.labels.map((l) => l.name)).toEqual(["Travel"]);
+  // The Inbox shows both; the Starred view and the label's are searches.
+  const [inInbox] = (await webJson<{ threads: { starred: boolean; labels: { name: string }[] }[] }>(ME, "GET", "/api/views/inbox")).body.threads;
+  expect(inInbox.starred).toBe(true);
+  expect(inInbox.labels.map((l) => l.name)).toEqual(["Travel"]);
   expect((await webJson<Threads>(ME, "GET", "/api/threads?starred=1")).body.threads.map((x) => x.id)).toEqual([t.id]);
   expect((await webJson<Threads>(ME, "GET", "/api/threads?label=Travel")).body.threads.map((x) => x.id)).toEqual([t.id]);
   // A page elsewhere can't change them.

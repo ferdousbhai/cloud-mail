@@ -197,7 +197,7 @@ test("a thread with a reply waiting in Drafts says so, wherever it is listed", a
 
   const marks = async () => {
     const lists = await Promise.all(
-      ["/api/threads?folder=inbox", "/api/threads?folder=all", "/api/threads?folder=sent", "/api/threads?q=plan", "/api/threads?subject=plan", "/api/views/imbox"].map(
+      ["/api/threads?folder=inbox", "/api/threads?folder=all", "/api/threads?folder=sent", "/api/threads?q=plan", "/api/threads?subject=plan", "/api/views/inbox"].map(
         async (path) => (await api<Listed>("GET", path)).body.threads.filter((t) => t.id === plan.body.thread_id).map((t) => t.has_draft),
       ),
     );

@@ -49,9 +49,7 @@ function fill(el, ...kids) {
 
 const PATHS = {
   logo: "M3 5h18v14H3z M3 6l9 7 9-7",
-  imbox: "M3 13h5l2 3h4l2-3h5 M5 5h14l2 8v6H3v-6z",
-  feed: "M4 11a9 9 0 0 1 9 9 M4 4a16 16 0 0 1 16 16 M5 19h.01",
-  paper: "M6 3h12v18l-3-2-3 2-3-2-3 2z M9 8h6 M9 12h6",
+  inbox: "M3 13h5l2 3h4l2-3h5 M5 5h14l2 8v6H3v-6z",
   screener: "M3 4h18l-7 8v6l-4 2v-8z",
   later: "M9 14 4 9l5-5 M4 9h11a5 5 0 0 1 0 10h-3",
   aside: "M6 3h12v18l-6-4-6 4z",
@@ -70,7 +68,6 @@ const PATHS = {
   clip: "M21 11l-9 9a5 5 0 0 1-7-7l9-9a3.5 3.5 0 0 1 5 5l-9 9a2 2 0 0 1-3-3l8-8",
   menu: "M4 6h16 M4 12h16 M4 18h16",
   x: "M6 6l12 12 M18 6 6 18",
-  place: "M3 12V3h9l9 9-9 9z M8 8h.01",
   download: "M12 3v12 M7 10l5 5 5-5 M5 21h14",
   eye: "M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z",
   keys: "M3 6h18v12H3z M7 10h.01 M11 10h.01 M15 10h.01 M8 14h8",
@@ -161,12 +158,10 @@ async function api(path, { method = "GET", body } = {}) {
 // ---------- state ----------
 
 /** @typedef {{id: string, name: string, color: string, threads?: number, unread?: number}} Label */
-/** @typedef {{id: string, subject: string, folder: string, snippet: string, from: {name: string, email: string}, to_address: string, message_count: number, unread: boolean, has_attachments: boolean, last_at: number, starred?: boolean, has_draft?: boolean, labels?: Label[], category?: string, reply_later?: boolean, set_aside?: boolean, snoozed_until?: number|null, sort_at?: number}} Thread */
+/** @typedef {{id: string, subject: string, folder: string, snippet: string, from: {name: string, email: string}, to_address: string, message_count: number, unread: boolean, has_attachments: boolean, last_at: number, starred?: boolean, has_draft?: boolean, labels?: Label[], reply_later?: boolean, set_aside?: boolean, snoozed_until?: number|null, sort_at?: number}} Thread */
 
 const VIEWS = {
-  imbox: { title: "Imbox", icon: "imbox", path: "/" },
-  feed: { title: "The Feed", icon: "feed", path: "/feed" },
-  paper_trail: { title: "Paper Trail", icon: "paper", path: "/paper-trail" },
+  inbox: { title: "Inbox", icon: "inbox", path: "/" },
   screener: { title: "The Screener", icon: "screener", path: "/screener" },
   reply_later: { title: "Reply Later", icon: "later", path: "/reply-later" },
   set_aside: { title: "Set Aside", icon: "aside", path: "/set-aside" },
@@ -179,10 +174,10 @@ const VIEWS = {
   search: { title: "Search", icon: "search", path: "/search" },
 };
 /** @typedef {keyof typeof VIEWS} ViewName */
-const PILES = ["imbox", "feed", "paper_trail", "reply_later", "set_aside", "snoozed"];
+const PILES = ["inbox", "reply_later", "set_aside", "snoozed"];
 
 const S = {
-  /** @type {ViewName} */ view: "imbox",
+  /** @type {ViewName} */ view: "inbox",
   query: "",
   /** @type {Thread[]} */ threads: [],
   /** @type {any[]} */ screener: [],
@@ -222,7 +217,7 @@ function layout() {
       if (e.key === "Escape") {
         els.search.value = "";
         els.search.blur();
-        if (S.view === "search") go("imbox");
+        if (S.view === "search") go("inbox");
       } else if (e.key === "Enter") {
         searchTyped(true);
         els.search.blur();
@@ -268,9 +263,7 @@ function renderSide() {
     els.side,
     h("div", { class: "brand" }, icon("logo"), "cloudmail"),
     h("button", { class: "compose-btn", onclick: () => openCompose({}), title: "Compose (c)" }, icon("compose"), "Compose"),
-    nav("imbox", c.imbox_unread, true),
-    nav("feed", c.feed_unread),
-    nav("paper_trail", c.paper_trail_unread),
+    nav("inbox", c.inbox_unread, true),
     h("div", { class: "sep" }),
     nav("screener", c.screener, true),
     nav("reply_later", c.reply_later),
@@ -314,7 +307,7 @@ function renderSide() {
       h("button", { class: "tool", onclick: signOut, title: "Sign out of Cloudmail in this browser" }, icon("signout"), h("span", { class: "label" }, "Sign out")),
     ),
   );
-  const unread = c.imbox_unread || 0;
+  const unread = c.inbox_unread || 0;
   document.title = `${unread ? `(${unread}) ` : ""}${viewTitle()} · Cloudmail`;
 }
 
@@ -364,7 +357,7 @@ function go(view, opts = {}) {
 
 function fromLocation() {
   const path = location.pathname.replace(/\/+$/, "") || "/";
-  const view = /** @type {ViewName} */ (Object.keys(VIEWS).find((v) => VIEWS[/** @type {ViewName} */ (v)].path === path) ?? "imbox");
+  const view = /** @type {ViewName} */ (Object.keys(VIEWS).find((v) => VIEWS[/** @type {ViewName} */ (v)].path === path) ?? "inbox");
   const params = new URLSearchParams(location.search);
   if (view === "search") els.search.value = params.get("q") ?? "";
   S.view = /** @type {any} */ (null);
@@ -487,7 +480,7 @@ function renderList() {
     if (!rows.length) rows = [empty("No drafts.", "What you write and don't send waits here.")];
   } else {
     const threads = S.threads;
-    if (S.view === "imbox") {
+    if (S.view === "inbox") {
       const fresh = threads.filter((t) => t.unread);
       const seen = threads.filter((t) => !t.unread);
       subtitle = `${fresh.length} new · ${seen.length}${S.hasMore ? "+" : ""} seen`;
@@ -507,8 +500,8 @@ function renderList() {
       }
       if (!threads.length && (S.view !== "search" || S.query.trim())) rows.push(empty(...EMPTY[S.view]));
     }
-    if (S.hasMore && S.view !== "imbox") rows.push(h("button", { class: "more", onclick: () => loadList(true) }, "Show more"));
-    if (S.hasMore && S.view === "imbox") rows.push(h("button", { class: "more", onclick: () => loadList(true) }, "Show older"));
+    if (S.hasMore && S.view !== "inbox") rows.push(h("button", { class: "more", onclick: () => loadList(true) }, "Show more"));
+    if (S.hasMore && S.view === "inbox") rows.push(h("button", { class: "more", onclick: () => loadList(true) }, "Show older"));
   }
   const current = S.view === "label" ? S.labels.find((l) => l.id === S.label) : null;
   fill(
@@ -532,8 +525,6 @@ const labelChip = (l) => h("span", { class: "tag label-tag" }, dot(l.color), l.n
 const EMPTY = {
   starred: ["Nothing starred.", "Star a thread (*) to keep it here, wherever it is."],
   label: ["Nothing with this label.", "Put labels on a thread with t."],
-  feed: ["Nothing in The Feed.", "Send a sender's newsletters here and read them when you like."],
-  paper_trail: ["No paper trail yet.", "Receipts and notifications you keep but needn't read go here."],
   reply_later: ["Nothing to reply to.", "Mark a thread Reply Later (l) to answer it when you're ready."],
   set_aside: ["Nothing set aside.", "Set something aside (s) to keep it at hand."],
   snoozed: ["Nothing snoozed.", "Snooze a thread (b) and it comes back when you said."],
@@ -574,9 +565,7 @@ function decideButtons(email) {
   return h(
     "div",
     { class: "decide" },
-    b("Yes: Imbox", "yes", () => decide(email, "approved", "imbox"), "Let them in (y)"),
-    b("Yes: The Feed", "", () => decide(email, "approved", "feed")),
-    b("Yes: Paper Trail", "", () => decide(email, "approved", "paper_trail")),
+    b("Yes", "yes", () => decide(email, "approved"), "Let them in (y)"),
     b("No", "no", () => decide(email, "blocked"), "Block them (n)"),
   );
 }
@@ -591,7 +580,7 @@ function searchTyped(now = false) {
     () => {
       const q = els.search.value.trim();
       if (!q) {
-        if (S.view === "search") go("imbox", { replace: true });
+        if (S.view === "search") go("inbox", { replace: true });
         return;
       }
       go("search", { q, replace: S.view === "search" });
@@ -653,8 +642,8 @@ function parseSearch(q) {
     } else if (key === "label") {
       params.set("label", value);
       summary.push(`label ${value}`);
-    } else if (key === "in" && ["inbox", "imbox", "archive", "sent"].includes(value)) {
-      params.set("in", value === "imbox" ? "inbox" : value);
+    } else if (key === "in" && ["inbox", "archive", "sent"].includes(value)) {
+      params.set("in", value);
       summary.push(`in ${value}`);
     } else if (!op && raw.startsWith('"')) {
       params.set("exact", value);
@@ -748,7 +737,6 @@ function renderThread() {
   if (!S.open) return;
   const { thread, messages, state } = S.open;
   const t = { ...thread, ...(S.threads.find((x) => x.id === thread.id) ?? {}), ...(state ?? {}) };
-  const mine = new Set(S.identities.map((i) => i.email));
   const allowed = S.images.has(thread.id);
   const remote = !allowed && messages.some((m) => m.html && REMOTE_RE.test(m.html));
   /** @param {keyof typeof PATHS} ic @param {string} label @param {(e?: any) => void} f @param {string} key @param {boolean} [on] @param {boolean} [labelled] */
@@ -767,7 +755,7 @@ function renderThread() {
     inScreener
       ? h("div", { class: "grow" }, decideButtons(thread.from.email))
       : [
-          thread.folder === "archive" ? tool("imbox", "Move to Imbox", () => act("inbox"), "i", undefined, true) : tool("archive", "Done", () => act("archive"), "e", undefined, true),
+          thread.folder === "archive" ? tool("inbox", "Move to Inbox", () => act("inbox"), "i", undefined, true) : tool("archive", "Done", () => act("archive"), "e", undefined, true),
           tool("later", "Reply later", () => act("later"), "l", !!t.reply_later),
           tool("aside", "Set aside", () => act("aside"), "s", !!t.set_aside),
           tool("snooze", "Snooze", (/** @type {any} */ e) => snoozeMenu(e?.currentTarget), "b", !!(t.snoozed_until && t.snoozed_until > Date.now())),
@@ -776,7 +764,6 @@ function renderThread() {
           tool("star", t.starred ? "Unstar" : "Star", () => act("star"), "*", !!t.starred),
           tool("label", "Labels", (/** @type {any} */ e) => labelMenu(e?.currentTarget), "t"),
           h("span", { class: "grow" }),
-          mine.has(thread.from.email) ? null : tool("place", `Goes to ${placeName(t.category)}`, (/** @type {any} */ e) => placeMenu(e?.currentTarget, thread.from.email), "p", undefined, true),
           tool("reply", "Reply", () => reply(false), "r", undefined, true),
           tool("replyAll", "Reply all", () => reply(true), "a"),
           tool("forward", "Forward", () => forward(false), "f"),
@@ -929,9 +916,6 @@ function loadImages() {
   renderThread();
 }
 
-/** @param {string|undefined} category */
-const placeName = (category) => ({ feed: "The Feed", paper_trail: "Paper Trail" })[category ?? ""] ?? "Imbox";
-
 // ---------- acting on mail ----------
 
 /** @param {string} id */
@@ -971,14 +955,14 @@ async function act(kind) {
       const folder = kind === "archive" ? "archive" : "inbox";
       await api(`/api/threads/${id}/move`, { method: "POST", body: { folder } });
       open.thread.folder = folder;
-      if (kind === "archive" && ["imbox", "reply_later", "set_aside"].includes(S.view)) dropFromList(id);
+      if (kind === "archive" && ["inbox", "reply_later", "set_aside"].includes(S.view)) dropFromList(id);
       else renderThread();
       if (kind === "archive") {
         undoable("Marked done.", async () => {
           await api(`/api/threads/${id}/move`, { method: "POST", body: { folder: "inbox" } });
           refresh();
         });
-      } else toast("Back in the Imbox.");
+      } else toast("Back in the Inbox.");
     } else if (kind === "later" || kind === "aside") {
       const field = kind === "later" ? "reply_later" : "set_aside";
       const on = !t[field];
@@ -986,7 +970,7 @@ async function act(kind) {
       open.state = { ...(open.state ?? {}), [field]: on };
       const row = S.threads.find((x) => x.id === id);
       if (row) row[field] = on;
-      const leaves = (on && S.view === "imbox") || (!on && S.view === field);
+      const leaves = (on && S.view === "inbox") || (!on && S.view === field);
       if (leaves) dropFromList(id);
       else renderThread();
       toast(on ? (kind === "later" ? "Moved to Reply Later." : "Set aside.") : kind === "later" ? "Removed from Reply Later." : "No longer set aside.");
@@ -1026,15 +1010,13 @@ async function act(kind) {
 /**
  * @param {string} email
  * @param {"approved"|"blocked"} status
- * @param {string} [category]
  */
-async function decide(email, status, category) {
+async function decide(email, status) {
   try {
     await api(`/api/senders/${encodeURIComponent(email)}`, { method: "POST", body: { status } });
-    if (status === "approved" && category && category !== "imbox") await api(`/api/senders/${encodeURIComponent(email)}/category`, { method: "POST", body: { category } });
     const i = S.screener.findIndex((s) => s.email === email);
     if (i >= 0) S.screener.splice(i, 1);
-    toast(status === "blocked" ? `Blocked ${email}.` : `${email} is in: their mail goes to ${placeName(category)}.`);
+    toast(status === "blocked" ? `Blocked ${email}.` : `${email} is in.`);
     if (S.view === "screener") {
       const next = S.screener[Math.min(Math.max(i, 0), S.screener.length - 1)];
       renderList();
@@ -1058,29 +1040,6 @@ async function selectSender(email) {
   } catch (e) {
     toast(e.message, { bad: true });
   }
-}
-
-/** @param {HTMLElement|null} anchor @param {string} email */
-function placeMenu(anchor, email) {
-  const current = S.open?.state?.category ?? "imbox";
-  menu(
-    anchor,
-    "Their mail goes to",
-    ["imbox", "feed", "paper_trail"].map((c) => ({
-      label: placeName(c),
-      hint: c === current ? "now" : "",
-      run: async () => {
-        try {
-          await api(`/api/senders/${encodeURIComponent(email)}/category`, { method: "POST", body: { category: c } });
-          if (S.open) S.open.state = { ...(S.open.state ?? {}), category: c };
-          toast(`${email}: from now on in ${placeName(c)}.`);
-          refresh();
-        } catch (e) {
-          toast(e.message, { bad: true });
-        }
-      },
-    })),
-  );
 }
 
 /** @param {HTMLElement|null} anchor */
@@ -1253,7 +1212,7 @@ function labelDialog(label) {
     try {
       await api(`/api/labels/${encodeURIComponent(label.id)}`, { method: "DELETE" });
       close();
-      if (S.view === "label" && S.label === label.id) go("imbox");
+      if (S.view === "label" && S.label === label.id) go("inbox");
       await loadCounts();
       refresh();
       toast(`Deleted ${label.name}.`);
@@ -1364,9 +1323,9 @@ function toast(text, opts = {}) {
 }
 
 const KEYS = [
-  ["Reading", [["j / k", "Next / previous"], ["Enter / o", "Open"], ["e", "Done (archive)"], ["i", "Move to Imbox"], ["#", "Delete"], ["u", "Toggle unread"], ["r", "Reply"], ["a", "Reply all"], ["c", "Compose"], ["y / n", "Screener: let in / block"], ["L", "Load remote images"], ["R", "Refresh"]]],
-  ["HEY and Gmail", [["l", "Reply Later"], ["s", "Set Aside"], ["b", "Snooze"], ["p", "Where this sender's mail goes"], ["*", "Star"], ["t", "Labels"], ["f", "Forward"], ["F", "Forward the whole thread"], ["z", "Undo"]]],
-  ["Boxes and search", [["1 2 3 4 5", "Screener · Imbox · Archive · Sent · Drafts"], ["6 7 8", "The Feed · Paper Trail · Starred"], ["/", "Search"], ["Esc", "Clear search, close"]]],
+  ["Reading", [["j / k", "Next / previous"], ["Enter / o", "Open"], ["e", "Done (archive)"], ["i", "Move to Inbox"], ["#", "Delete"], ["u", "Toggle unread"], ["r", "Reply"], ["a", "Reply all"], ["c", "Compose"], ["y / n", "Screener: let in / block"], ["L", "Load remote images"], ["R", "Refresh"]]],
+  ["HEY and Gmail", [["l", "Reply Later"], ["s", "Set Aside"], ["b", "Snooze"], ["*", "Star"], ["t", "Labels"], ["f", "Forward"], ["F", "Forward the whole thread"], ["z", "Undo"]]],
+  ["Boxes and search", [["1 2 3 4 5 6", "Screener · Inbox · Archive · Sent · Drafts · Starred"], ["/", "Search"], ["Esc", "Clear search, close"]]],
   ["Writing", [["Ctrl+Enter", "Send (you have 10 s to undo)"], ["Esc", "Close the draft (it's kept in Drafts)"]]],
 ];
 function showKeys() {
@@ -1835,7 +1794,7 @@ function onKey(e) {
   }
   if ((target instanceof Element && target.closest("input, textarea, select, [contenteditable]")) || e.ctrlKey || e.metaKey || e.altKey) return;
   if (document.querySelector(".scrim")) return;
-  const views = { 1: "screener", 2: "imbox", 3: "archive", 4: "sent", 5: "drafts", 6: "feed", 7: "paper_trail", 8: "starred" };
+  const views = { 1: "screener", 2: "inbox", 3: "archive", 4: "sent", 5: "drafts", 6: "starred" };
   /** @type {Record<string, () => void>} */
   const keys = {
     j: () => move(1),
@@ -1849,7 +1808,6 @@ function onKey(e) {
     l: () => act("later"),
     s: () => act("aside"),
     b: () => snoozeMenu(null),
-    p: () => S.open && placeMenu(null, S.open.thread.from.email),
     "*": () => act("star"),
     t: () => labelMenu(null),
     f: () => forward(false),
@@ -1859,7 +1817,7 @@ function onKey(e) {
     c: () => openCompose({}),
     y: () => {
       const email = S.view === "screener" ? S.selected : S.open?.thread.folder === "screener" ? S.open.thread.from.email : null;
-      if (email) decide(email, "approved", "imbox");
+      if (email) decide(email, "approved");
     },
     n: () => {
       const email = S.view === "screener" ? S.selected : S.open?.thread.folder === "screener" ? S.open.thread.from.email : null;

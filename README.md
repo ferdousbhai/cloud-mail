@@ -260,13 +260,13 @@ and `--attachment` (`any`, `images`, `pdfs`, `calendar_invites`, `documents`, `s
 an older one is left out of a refined search, and the summary says so.
 
 **Stars, labels and forwarding.** As in Gmail: a thread has a star or not, and any number of your own labels, each
-with a colour (`cloudmail label create|rename|color|delete`, `label apply|remove <label> <thread id>…`). Neither
-moves a thread: the Screener, Inbox and Archive (and the web client's Imbox, The Feed and Paper Trail) stay as they
-are, and `cloudmail starred` and `cloudmail label threads <label>` list them wherever they are. `cloudmail forward`
-sends a message on (a thread's latest, `--all` the whole thread, or one message by its `m_…` ID) with its attached
-files, quoted the way Gmail does (*Forwarded message*, From, Date, Subject, To, Cc) under your note, from the
-mailbox the thread came to (or `--from`); `--draft` keeps it as a draft instead. It carries the text and the files, not the HTML
-layout. All three need a worker updated since they were added (`cloudmail setup` again; until then they say so).
+with a colour (`cloudmail label create|rename|color|delete`, `label apply|remove <label> <thread id>…`). Neither moves
+a thread: the Screener, Inbox and Archive stay as they are, and `cloudmail starred` and `cloudmail label threads
+<label>` list them wherever they are. `cloudmail forward` sends a message on (a thread's latest, `--all` the whole
+thread, or one message by its `m_…` ID) with its attached files, quoted the way Gmail does (*Forwarded message*, From,
+Date, Subject, To, Cc) under your note, from the mailbox the thread came to (or `--from`); `--draft` keeps it as a
+draft instead. It carries the text and the files, not the HTML layout. All three need a worker updated since they were
+added (`cloudmail setup` again; until then they say so).
 
 **Drafts.** `cloudmail draft create` takes `compose`'s flags (or `--reply-to <thread id>` for a reply, addressed,
 quoted and threaded as `reply` does) and saves the message instead of sending it; `draft show`, `draft edit` (only
@@ -377,15 +377,14 @@ without a browser login, the token needs **Zone**: Workers Routes (Edit) for the
 
 What it has, from HEY and Gmail:
 
-- **The Screener** decides who reaches you, and where: *Yes* into the **Imbox**, **The Feed** (newsletters, read
-  like a paper) or the **Paper Trail** (receipts), or *No*. A sender's place can be changed from any thread.
-- The Imbox shows *New for you* above *Previously seen*. **Reply Later** and **Set Aside** piles sit under it;
+- **The Screener** decides who reaches you: *Yes* lets a sender into your **Inbox**, *No* keeps them out.
+- The Inbox shows *New for you* above *Previously seen*. **Reply Later** and **Set Aside** piles sit under it;
   **snooze** brings a thread back at a time you pick, or sooner when someone writes.
 - Threads that fold read messages away, search with Gmail's words (`from:`, `to:`, `subject:`, `has:attachment`,
   `before:`, `after:`, `older_than:7d`, `is:unread`, `is:starred`, `label:travel`, `in:sent`, `"a phrase"`, `-word`),
   and the desktop app's keys (`j`/`k`, `e` done, `r` reply, `a` reply all, `c` compose, `/` search, `?` for all of
   them).
-- Gmail's **stars** (`*`, and a *Starred* box, `8`), **labels** with colours (`t` puts them on a thread or makes a
+- Gmail's **stars** (`*`, and a *Starred* box, `6`), **labels** with colours (`t` puts them on a thread or makes a
   new one; each has its own box in the sidebar, where right-click or *Edit* renames, recolours or deletes it) and
   **Forward** (`f` the latest message, `F` the whole thread, with its files), sent with the same undo as any message.
   `s` and `l` stay Set Aside and Reply Later here, as in HEY; in the desktop app, which has neither, they are star and
@@ -520,12 +519,11 @@ page naming the app, the site it goes back to, whose mail it gets and what it ma
 connector added on claude.ai is in Claude's phone apps too. Anyone you gave the web client to (`cloudmail web allow`)
 connects their own mail the same way.
 
-Its tools list threads by folder (Imbox, The Feed, Paper Trail, Screener, Reply Later, Set Aside, Sent, Drafts,
-Archive, Starred) or label, search, read a thread with its mailbox's reply notes, mark read, archive or move back,
-star, label, put on a pile, screen senders in or out, and write, change, discard and send drafts (replies and forwards
-too) or send a new message. Sending counts against the person's sending limit. Nothing deletes mail (only a draft
-the agent discards), attachments are listed but not read or added, and nothing of the admin's (people, mailboxes,
-settings) is there.
+Its tools list threads by folder (Inbox, Screener, Reply Later, Set Aside, Sent, Drafts, Archive, Starred) or label,
+search, read a thread with its mailbox's reply notes, mark read, archive or move back, star, label, put on a pile,
+screen senders in or out, and write, change, discard and send drafts (replies and forwards too) or send a new message.
+Sending counts against the person's sending limit. Nothing deletes mail (only a draft the agent discards), attachments
+are listed but not read or added, and nothing of the admin's (people, mailboxes, settings) is there.
 
 ```sh
 cloudmail mcp list            # the apps you let in, when each last used your mail, and the URL to connect another

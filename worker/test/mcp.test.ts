@@ -139,7 +139,7 @@ test("a tool's arguments are checked against its schema, and a mistake is the to
   const missing = await tool(env, OWNER_TOKEN, "read_thread", {});
   expect(missing).toMatchObject({ isError: true, text: "thread_id is required" });
   expect((await tool(env, OWNER_TOKEN, "read_thread", { thread_id: t, extra: 1 })).text).toBe("unknown argument extra; this tool takes thread_id");
-  expect((await tool(env, OWNER_TOKEN, "list_threads", { folder: "spam" })).text).toStartWith("folder must be one of: imbox, feed");
+  expect((await tool(env, OWNER_TOKEN, "list_threads", { folder: "spam" })).text).toStartWith("folder must be one of: inbox, screener");
   expect((await tool(env, OWNER_TOKEN, "list_threads", { limit: 500 })).text).toBe("limit must be from 1 to 100");
   expect((await tool(env, OWNER_TOKEN, "create_draft", { to: "ann@example.net" })).text).toBe("to must be a list of strings");
   // An ID is an ID: never a path of its own.
@@ -161,9 +161,9 @@ test("a machine's token, the API_TOKEN or an OAuth access token opens one person
   expect((await mcp(env, "mcp_at_forged", rpc("ping"))).status).toBe(401);
 
   // A machine's token (as `cloudmail connect` gives one): sam's mail.
-  expect((await tool(env, s.token, "list_threads", { folder: "imbox" })).data.threads.map((t: { id: string }) => t.id)).toEqual([theirs]);
+  expect((await tool(env, s.token, "list_threads", { folder: "inbox" })).data.threads.map((t: { id: string }) => t.id)).toEqual([theirs]);
   // The admin's API_TOKEN: the admin's mail, and no admin powers through MCP.
-  expect((await tool(env, OWNER_TOKEN, "list_threads", { folder: "imbox" })).data.threads.map((t: { id: string }) => t.id)).toEqual([mine]);
+  expect((await tool(env, OWNER_TOKEN, "list_threads", { folder: "inbox" })).data.threads.map((t: { id: string }) => t.id)).toEqual([mine]);
   // An OAuth access token, from sam's browser saying yes.
   db.run("INSERT INTO web_logins (email, user_id, created_at) VALUES ('sam@gmail.example', ?, 0)", [s.id]);
   const app = await connect(env, await browser(env, s.id, "sam@gmail.example"));
@@ -187,10 +187,10 @@ test("threads are listed by folder and label, searched, and read with the mailbo
   const b = await deliver(ME, "Receipt 42", { extra: "Reply-To: Billing <billing@example.net>\r\n" });
   const html = await deliver(ME, "Newsletter", { from: "Weekly <weekly@example.net>", extra: "Content-Type: text/html\r\n", body: "<p>Big <b>news</b></p>" });
 
-  const imbox = (await tool(env, OWNER_TOKEN, "list_threads", {})).data;
-  expect(imbox.folder).toBe("imbox");
-  expect(imbox.threads.map((t: { id: string }) => t.id)).toEqual([html, b, a]);
-  expect(imbox.threads[2]).toEqual({
+  const inbox = (await tool(env, OWNER_TOKEN, "list_threads", {})).data;
+  expect(inbox.folder).toBe("inbox");
+  expect(inbox.threads.map((t: { id: string }) => t.id)).toEqual([html, b, a]);
+  expect(inbox.threads[2]).toEqual({
     id: a,
     subject: "Trail map",
     from: "Ann Lee <ann@example.net>",
@@ -202,9 +202,9 @@ test("threads are listed by folder and label, searched, and read with the mailbo
     unread: true,
   });
   // Pages: next_before when the page is full.
-  const first = (await tool(env, OWNER_TOKEN, "list_threads", { folder: "imbox", limit: 2 })).data;
+  const first = (await tool(env, OWNER_TOKEN, "list_threads", { folder: "inbox", limit: 2 })).data;
   expect(first.threads).toHaveLength(2);
-  const rest = (await tool(env, OWNER_TOKEN, "list_threads", { folder: "imbox", limit: 2, before: first.next_before })).data;
+  const rest = (await tool(env, OWNER_TOKEN, "list_threads", { folder: "inbox", limit: 2, before: first.next_before })).data;
   expect(rest.threads.map((t: { id: string }) => t.id)).toEqual([a]);
   expect(rest.next_before).toBeUndefined();
 
@@ -248,7 +248,7 @@ test("threads are listed by folder and label, searched, and read with the mailbo
   });
 });
 
-test("the Screener: approve into a category or block; a thread there moves only by its sender", async () => {
+test("the Screener: approve into the inbox or block; a thread there moves only by its sender", async () => {
   const waiting = await deliver(NEWS, "Issue 1", { from: "Paper <paper@example.net>" });
   const pest = await deliver(NEWS, "Buy now", { from: "Pest <pest@example.net>" });
   const screener = (await tool(env, OWNER_TOKEN, "list_threads", { folder: "screener" })).data;
@@ -259,16 +259,16 @@ test("the Screener: approve into a category or block; a thread there moves only 
   expect((await tool(env, OWNER_TOKEN, "move_thread", { thread_id: waiting, to: "archive" })).text).toBe(
     "this thread is in screener; approve or block its sender instead (screen_sender)",
   );
-  expect((await tool(env, OWNER_TOKEN, "screen_sender", { email: "paper@example.net", decision: "approve", category: "feed" })).data).toEqual({
+  expect((await tool(env, OWNER_TOKEN, "screen_sender", { email: "paper@example.net", decision: "approve" })).data).toEqual({
     email: "paper@example.net",
     decision: "approved",
-    category: "feed",
     moved: 1,
   });
-  expect((await tool(env, OWNER_TOKEN, "list_threads", { folder: "feed" })).data.threads.map((t: { id: string }) => t.id)).toEqual([waiting]);
+  expect((await tool(env, OWNER_TOKEN, "list_threads", { folder: "inbox" })).data.threads.map((t: { id: string }) => t.id)).toContain(waiting);
+  // No place per sender any more: the Feed and the Paper Trail are gone.
+  expect((await tool(env, OWNER_TOKEN, "screen_sender", { email: "paper@example.net", decision: "approve", category: "feed" })).text).toStartWith("unknown argument category");
   expect((await tool(env, OWNER_TOKEN, "screen_sender", { email: "Pest@Example.net", decision: "block" })).data).toEqual({ email: "pest@example.net", decision: "blocked", moved: 1 });
   expect((await tool(env, OWNER_TOKEN, "list_threads", { folder: "screener" })).data.threads).toEqual([]);
-  expect((await tool(env, OWNER_TOKEN, "screen_sender", { email: "pest@example.net", decision: "block", category: "feed" })).text).toBe("a category is only for approve");
   // Blocked is kept, not deleted: approving brings it back.
   expect(db.query("SELECT folder FROM threads WHERE id = ?").get(pest)).toEqual({ folder: "blocked" });
   expect((await tool(env, OWNER_TOKEN, "screen_sender", { email: "pest@example.net", decision: "approve" })).data.moved).toBe(1);

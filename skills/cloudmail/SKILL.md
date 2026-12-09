@@ -213,7 +213,7 @@ draft in the composer); it reads nothing back.
 - The MCP server (`https://<web host>/mcp`) needs the web client: an app signs in through it. It gives one person's
   mail and none of the admin's powers; it deletes no mail (only drafts), lists attachments without reading or adding
   them, and sends under the same sending limit.
-- The web client's Imbox, The Feed, Paper Trail, Reply Later, Set Aside and snooze are kept by the worker but have
-  no CLI commands yet: the CLI shows those threads in `inbox` as before.
+- The web client's Reply Later, Set Aside and snooze are kept by the worker but have no CLI commands yet: the CLI
+  shows those threads in `inbox` as before.
 - A forward carries the message's text and its attached files, not its HTML layout or the pictures drawn inside
   it. It is sent from the mailbox the thread came to (a message given by its ID: the first) unless `--from` says.

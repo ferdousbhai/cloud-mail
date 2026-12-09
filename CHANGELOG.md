@@ -5,6 +5,14 @@ What changed since the last release, for its notes: the notes themselves are the
 
 ## Unreleased
 
+- **The web client has one Inbox: the Imbox, The Feed and the Paper Trail are gone.** Mail from everyone you let in
+  is in the Inbox, as in the CLI and the desktop app; the Screener's *Yes* lets a sender in, with no place to choose,
+  and a thread no longer has a *Goes to* button (`p`). `2` opens the Inbox and `6` the Starred box, as in the desktop
+  app. For other clients: `GET /api/views/inbox` replaces `imbox`, `feed` and `paper_trail` (and `inbox_unread` the
+  three counts), `POST /api/senders/:email/category` is gone, and the MCP tools' `list_threads` takes `inbox` while
+  `screen_sender` takes no `category`. The worker gains a D1 migration (0017) that drops where each sender's mail went;
+  run `cloudmail setup` to update it.
+
 - Signing in to the web client with Cloudflare failed on Cloudflare's consent page ("authorization failed"): it
   asked for `openid` alone, and Cloudflare's own server fails to grant a sign-in that asks for no permission. It now
   asks for `openid` with *User Details Read*, the scope the OAuth client's steps already gave it; a client made with

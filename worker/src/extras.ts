@@ -1,6 +1,6 @@
 /**
- * What the web client added to the API, for every client: HEY's piles (the Imbox, The Feed, the Paper Trail, Reply
- * Later, Set Aside) and Gmail's snooze and undo send; a message's body as a page of its own, safe to frame; and an
+ * What the web client added to the API, for every client: its Inbox with HEY's piles (Reply Later, Set Aside) beside
+ * it, and Gmail's snooze and undo send; a message's body as a page of its own, safe to frame; and an
  * attachment shown rather than downloaded. The admin's list of who may sign in to the web client is here too.
  * Every query is scoped by the caller's user_id.
  */
@@ -11,15 +11,13 @@ import { CLIENT_ID_RE, signInConfig } from "./signin";
 import { findUser, type Caller, OWNER } from "./users";
 import { error, json, normalizeEmail, textToHtml } from "./util";
 
-const VIEWS = ["imbox", "feed", "paper_trail", "reply_later", "set_aside", "snoozed"] as const;
+const VIEWS = ["inbox", "reply_later", "set_aside", "snoozed"] as const;
 type View = (typeof VIEWS)[number];
-export const CATEGORIES = ["imbox", "feed", "paper_trail"] as const;
 
 /** The longest an undo-send window may be: a Worker may finish work for 30 s after it has answered. */
 export const MAX_SEND_DELAY_S = 30;
 
 interface PileRow extends ThreadRow {
-  category: string | null;
   reply_later: number;
   set_aside: number;
   snoozed_until: number | null;
@@ -29,7 +27,6 @@ interface PileRow extends ThreadRow {
 function pileSummary(t: PileRow) {
   return {
     ...threadSummary(t),
-    category: t.category ?? "imbox",
     reply_later: !!t.reply_later,
     set_aside: !!t.set_aside,
     snoozed_until: t.snoozed_until,
@@ -43,16 +40,11 @@ function pileSummary(t: PileRow) {
  * `?now` is bound twice, `?n` where each `snoozed` sits.
  */
 const SNOOZED = "(t.snoozed_until IS NOT NULL AND t.snoozed_until > ?1 AND t.unread = 0)";
-const CATEGORY = "COALESCE(s.category, 'imbox')";
 
 function viewWhere(view: View): string {
   switch (view) {
-    case "imbox":
-      return `t.folder = 'inbox' AND ${CATEGORY} = 'imbox' AND t.reply_later = 0 AND t.set_aside = 0 AND NOT ${SNOOZED}`;
-    case "feed":
-    case "paper_trail":
-      // Neither needs clearing out: what was read stays, archived or not.
-      return `t.folder IN ('inbox', 'archive') AND ${CATEGORY} = '${view}' AND t.reply_later = 0 AND t.set_aside = 0 AND NOT ${SNOOZED}`;
+    case "inbox":
+      return `t.folder = 'inbox' AND t.reply_later = 0 AND t.set_aside = 0 AND NOT ${SNOOZED}`;
     case "reply_later":
       return "t.folder != 'blocked' AND t.reply_later = 1";
     case "set_aside":
@@ -63,9 +55,9 @@ function viewWhere(view: View): string {
 }
 
 // A function, not a constant: api.ts imports this module, so its constants are not there yet when this one loads.
-const pileSelect = () => `SELECT ${THREAD_COLUMNS}, s.category, t.reply_later, t.set_aside, t.snoozed_until,
+const pileSelect = () => `SELECT ${THREAD_COLUMNS}, t.reply_later, t.set_aside, t.snoozed_until,
   MAX(t.last_at, CASE WHEN t.snoozed_until IS NOT NULL AND t.snoozed_until <= ?1 THEN t.snoozed_until ELSE 0 END) AS sort_at
-  FROM threads t LEFT JOIN senders s ON s.user_id = t.user_id AND s.email = t.sender_email`;
+  FROM threads t`;
 
 async function listView(env: Env, u: Caller, view: View, url: URL): Promise<Response> {
   const limit = Math.max(1, Math.min(Math.trunc(Number(url.searchParams.get("limit"))) || 50, 200));
@@ -81,10 +73,9 @@ async function listView(env: Env, u: Caller, view: View, url: URL): Promise<Resp
 
 async function viewCounts(env: Env, u: Caller): Promise<Response> {
   const count = (view: View, unread = false) =>
-    `(SELECT COUNT(*) FROM threads t LEFT JOIN senders s ON s.user_id = t.user_id AND s.email = t.sender_email
-      WHERE t.user_id = ?2 AND ${viewWhere(view)}${unread ? " AND t.unread = 1" : ""})`;
+    `(SELECT COUNT(*) FROM threads t WHERE t.user_id = ?2 AND ${viewWhere(view)}${unread ? " AND t.unread = 1" : ""})`;
   const row = await env.DB.prepare(
-    `SELECT ${count("imbox", true)} AS imbox_unread, ${count("feed", true)} AS feed_unread, ${count("paper_trail", true)} AS paper_trail_unread,
+    `SELECT ${count("inbox", true)} AS inbox_unread,
        ${count("reply_later")} AS reply_later, ${count("set_aside")} AS set_aside, ${count("snoozed")} AS snoozed,
        (SELECT COUNT(*) FROM senders s WHERE s.user_id = ?2 AND s.status != 'blocked'
           AND EXISTS (SELECT 1 FROM threads t WHERE t.user_id = ?2 AND t.sender_email = s.email AND t.folder = 'screener')) AS screener,
@@ -342,14 +333,11 @@ export async function extras(env: Env, u: Caller, req: Request, url: URL, ctx?: 
   }
 
   if (method === "GET" && (m = path.match(/^\/api\/threads\/([\w-]+)\/state$/))) {
-    const row = await env.DB.prepare(
-      `SELECT t.reply_later, t.set_aside, t.snoozed_until, s.category FROM threads t
-       LEFT JOIN senders s ON s.user_id = t.user_id AND s.email = t.sender_email WHERE t.id = ? AND t.user_id = ?`,
-    )
+    const row = await env.DB.prepare("SELECT reply_later, set_aside, snoozed_until FROM threads WHERE id = ? AND user_id = ?")
       .bind(m[1], u.id)
-      .first<{ reply_later: number; set_aside: number; snoozed_until: number | null; category: string | null }>();
+      .first<{ reply_later: number; set_aside: number; snoozed_until: number | null }>();
     if (!row) return error("not found", 404);
-    return json({ reply_later: !!row.reply_later, set_aside: !!row.set_aside, snoozed_until: row.snoozed_until, category: row.category ?? "imbox" });
+    return json({ reply_later: !!row.reply_later, set_aside: !!row.set_aside, snoozed_until: row.snoozed_until });
   }
   if (method === "POST" && (m = path.match(/^\/api\/threads\/([\w-]+)\/(later|aside|snooze)$/))) {
     const body = await readJson<{ on?: unknown; until?: unknown }>(req);
@@ -362,22 +350,6 @@ export async function extras(env: Env, u: Caller, req: Request, url: URL, ctx?: 
     }
     if (typeof body?.on !== "boolean") return error("on must be true or false");
     return setFlag(env, u, m[1], `${m[2] === "later" ? "reply_later" : "set_aside"} = ?`, [body.on ? 1 : 0]);
-  }
-
-  if (method === "POST" && (m = path.match(/^\/api\/senders\/([^/]+)\/category$/))) {
-    const email = decoded(m[1]);
-    if (!email.includes("@")) return error("invalid email address");
-    const body = await readJson<{ category?: unknown }>(req);
-    const category = body?.category;
-    if (typeof category !== "string" || !(CATEGORIES as readonly string[]).includes(category)) return error(`category must be one of: ${CATEGORIES.join(", ")}`);
-    // A sender never screened (mail to a direct mailbox) gets a row that decides nothing.
-    await env.DB.prepare(
-      `INSERT INTO senders (user_id, email, name, status, decided_at, created_at, category) VALUES (?, ?, NULL, 'pending', NULL, ?, ?)
-       ON CONFLICT (user_id, email) DO UPDATE SET category = excluded.category`,
-    )
-      .bind(u.id, email, Date.now(), category === "imbox" ? null : category)
-      .run();
-    return json({ ok: true, category });
   }
 
   if (method === "GET" && (m = path.match(/^\/api\/messages\/([\w-]+)\/body$/))) return messageBody(env, u, m[1], url.searchParams.get("images") === "1");

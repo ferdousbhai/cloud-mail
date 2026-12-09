@@ -90,22 +90,17 @@ async function mail(o: { from: string; to?: string; subject: string; text?: stri
 }
 
 const owner = (method: string, path: string, body?: unknown) => request(env, "preview-token", method, path, body);
-async function approve(email: string, category = "imbox") {
-  await owner("POST", `/api/senders/${encodeURIComponent(email)}`, { status: "approved" });
-  if (category !== "imbox") await owner("POST", `/api/senders/${encodeURIComponent(email)}/category`, { category });
-}
-
 // Senders let in before.
-for (const [email, category] of [
-  ["maya@chen.example", "imbox"],
-  ["sam@okafor.example", "imbox"],
-  ["ines@duarte.example", "imbox"],
-  ["news@fernhill.example", "feed"],
-  ["digest@rustweekly.example", "feed"],
-  ["billing@acme.example", "paper_trail"],
-  ["noreply@trains.example", "paper_trail"],
-] as const)
-  await approve(email, category);
+for (const email of [
+  "maya@chen.example",
+  "sam@okafor.example",
+  "ines@duarte.example",
+  "news@fernhill.example",
+  "digest@rustweekly.example",
+  "billing@acme.example",
+  "noreply@trains.example",
+])
+  await owner("POST", `/api/senders/${encodeURIComponent(email)}`, { status: "approved" });
 
 const dinner = await mail({ from: "Maya Chen <maya@chen.example>", subject: "Dinner on Friday?", text: "Hey! Are you free Friday? Thinking that new Lebanese place on Dale Street, around 7.\n\nMaya", hoursAgo: 30 });
 await owner("POST", "/api/send", { to: ["Maya Chen <maya@chen.example>"], subject: "Re: Dinner on Friday?", text: "Yes please! 7 works. Shall I book?", reply_to_message_id: (db.query("SELECT id FROM messages WHERE message_id = ?").get(dinner) as { id: string }).id });
@@ -126,7 +121,7 @@ db.run("UPDATE threads SET unread = 0 WHERE subject IN ('Re: invoice 2291', 'inv
 await mail({ from: "Ines Duarte <ines@duarte.example>", subject: "Quote for the kitchen", text: "Attached is the quote we discussed. Could you confirm by next week?", hoursAgo: 50 });
 db.run("UPDATE threads SET reply_later = 1, unread = 0 WHERE subject = 'Quote for the kitchen'");
 
-// The Feed and the Paper Trail.
+// Newsletters and receipts, in the Inbox like the rest.
 await mail({
   from: "Fernhill Press <news@fernhill.example>",
   subject: "Autumn catalogue",

@@ -310,13 +310,12 @@ These endpoints are open to tokens as well (scoped to the caller like the rest):
 
 | Method | Path | Body / query | Returns |
 |---|---|---|---|
-| GET | `/api/views` | | `{ "imbox_unread", "feed_unread", "paper_trail_unread", "reply_later", "set_aside", "snoozed", "screener", "drafts" }` |
-| GET | `/api/views/:view` | `imbox\|feed\|paper_trail\|reply_later\|set_aside\|snoozed`; `?before=<sort_at>&limit=50` | `{ "threads": [ThreadSummary + "category", "reply_later", "set_aside", "snoozed_until"] }`. Inbox threads by their sender's category (none is the Imbox); a snoozed thread is in `snoozed` until its time, then back where it was |
-| GET | `/api/threads/:id/state` | | `{ "category", "reply_later", "set_aside", "snoozed_until" }` |
+| GET | `/api/views` | | `{ "inbox_unread", "reply_later", "set_aside", "snoozed", "screener", "drafts" }` |
+| GET | `/api/views/:view` | `inbox\|reply_later\|set_aside\|snoozed`; `?before=<sort_at>&limit=50` | `{ "threads": [ThreadSummary + "reply_later", "set_aside", "snoozed_until"] }`. `inbox` is the Inbox less its piles and what is snoozed; a snoozed thread is in `snoozed` until its time, then back where it was |
+| GET | `/api/threads/:id/state` | | `{ "reply_later", "set_aside", "snoozed_until" }` |
 | POST | `/api/threads/:id/later` | `{ "on": bool }` | `{ "ok": true }` – Reply Later |
 | POST | `/api/threads/:id/aside` | `{ "on": bool }` | `{ "ok": true }` – Set Aside |
 | POST | `/api/threads/:id/snooze` | `{ "until": <ms> \| null }` | `{ "ok": true }`; marks it read, and new mail in it brings it back |
-| POST | `/api/senders/:email/category` | `{ "category": "imbox"\|"feed"\|"paper_trail" }` | `{ "ok": true }` – where an approved sender's mail goes |
 | GET | `/api/messages/:id/body` | `?images=1` | the message's HTML, cleaned (no scripts, handlers, forms, frames, `javascript:`), as `text/html` with `Content-Security-Policy: sandbox; default-src 'none'; img-src data:` (`https: http:` too with `images=1`) |
 | GET | `/api/attachments/:id/preview` | | the file inline, for png, jpeg, gif, webp, avif, bmp, pdf, plain text and CSV, under a sandbox CSP; other types 415 |
 | POST | `/api/drafts/:id/schedule` | `{ "delay": 0–30 }` (seconds) | `{ "ok": true, "send_at" }` – sends the draft after the delay (undo send) |
@@ -355,12 +354,12 @@ The tools are the API above, called as the caller (`handleApi`), their answers m
 
 | Tool | Does |
 |---|---|
-| `list_threads` | `folder`: `imbox`, `feed`, `paper_trail`, `screener`, `reply_later`, `set_aside`, `sent`, `drafts`, `archive`, `starred`; or `label`; `limit`, and `before` from the last page's `next_before` |
+| `list_threads` | `folder`: `inbox`, `screener`, `reply_later`, `set_aside`, `sent`, `drafts`, `archive`, `starred`; or `label`; `limit`, and `before` from the last page's `next_before` |
 | `search_mail` | `query`, `from`, `to`, `subject`, `phrase`, `any_of`, `none_of`, `since`, `until` (a day or an ISO time), `in`, `attachment`, `starred`, `label` |
 | `read_thread` | the messages as plain text (20,000 characters each at most), each sender's verification, attachments listed, and `reply_notes`; doesn't mark read |
 | `mark_read`, `move_thread`, `star_thread`, `set_pile`, `label_thread` | read or unread; archive or back to the inbox; star; Reply Later or Set Aside; labels on and off |
 | `list_labels`, `create_label`, `list_mailboxes` | labels with counts; a new label; the caller's addresses with their `reply_notes` |
-| `screen_sender` | `approve` (with a `category`: `imbox`, `feed`, `paper_trail`) or `block` |
+| `screen_sender` | `approve` (into the inbox) or `block` |
 | `list_drafts`, `read_draft`, `create_draft`, `update_draft`, `discard_draft` | drafts, as `/api/drafts` |
 | `draft_reply`, `draft_forward` | a reply as the CLI writes one (the latest incoming message, quoted, threaded, from the thread's mailbox; refused when the thread has a reply draft); a forward of a message or a thread |
 | `send_draft`, `send_message` | send, through `deliver()` under the caller's sending limit; over it the tool's error says when sending works again |
