@@ -85,6 +85,5 @@ bin/verify-release                        nothing
 install.sh                                nothing
 packaging/repo/*                          nothing
 packaging/aur/cloudmail/PKGBUILD          nothing
-packaging/aur/cloudmail/.SRCINFO          nothing
 packaging/test-check-links.sh             nothing
 packaging/archlinuxarm.asc                nothing  # bin/arch-arm-image's key; packaging/repo/test_arch.py checks both

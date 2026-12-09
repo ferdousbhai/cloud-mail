@@ -89,7 +89,6 @@ packaging/repo/install.sh                               => nothing
 packaging/repo/test_arch.py                             => nothing
 packaging/repo/add_signed_repo.sha256                   => nothing
 packaging/aur/cloudmail/PKGBUILD                        => nothing
-packaging/aur/cloudmail/.SRCINFO                        => nothing
 packaging/test-check-links.sh                           => nothing
 packaging/archlinuxarm.asc                              => nothing
 

@@ -17,7 +17,7 @@ optdepends=(
   'libnotify: new-mail notifications in the desktop app'
 )
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('SKIP')  # bin/release pins the tag archive's checksum when it builds
+sha256sums=('SKIP')  # bin/release-on-tag pins it in the omarchy-pkgs copy, bin/build-package in CI
 
 _srcdir() { echo "$srcdir/cloud-mail-$pkgver"; }
 
