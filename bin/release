@@ -83,6 +83,7 @@ download() { # name dir
   mkdir -p "$2" && unzip -q "$2.zip" -d "$2"
 }
 mkdir -p target
+rm -rf "$PWD"/target/release-repo-*  # only the latest run's folder is kept
 out=$(mktemp -d "$PWD/target/release-repo-$version.XXXXXX")
 mkdir "$out/assets"
 for arch in x86_64 aarch64; do
