@@ -110,6 +110,9 @@ pub enum Command {
     /// The web client: your mail in a browser at a host of yours, signing people in with Cloudflare or Google (admin)
     #[command(subcommand)]
     Web(WebCommand),
+    /// Apps you let use your mail through MCP (claude.ai's connectors, say): list them, or disconnect one
+    #[command(subcommand)]
+    Mcp(McpCommand),
     /// View or change worker settings (forwarding)
     #[command(subcommand)]
     Settings(SettingsCommand),
@@ -907,6 +910,18 @@ pub enum MachineCommand {
     List,
     /// Sign one machine out (its ID from `machine list`); the others stay signed in
     Remove {
+        id: String,
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum McpCommand {
+    /// List the apps you let use your mail through MCP, and the address to connect another
+    List,
+    /// Disconnect one (its ID from `mcp list`): its tokens stop working at once
+    Revoke {
         id: String,
         #[arg(long, short = 'y')]
         yes: bool,

@@ -330,6 +330,9 @@ pub const EXAMPLES: &[(&str, &[&str])] = &[
         &["cloudmail machine list", "cloudmail machine list --json"],
     ),
     ("machine remove", &["cloudmail machine remove k_1a2b3c --yes"]),
+    ("mcp", &["cloudmail mcp list"]),
+    ("mcp list", &["cloudmail mcp list", "cloudmail mcp list --json"]),
+    ("mcp revoke", &["cloudmail mcp revoke mc_1a2b3c4d5e6f7a8b9c0d --yes"]),
     (
         "web",
         &["cloudmail web enable mail.example.com", "cloudmail web status"],
@@ -458,6 +461,7 @@ pub const GROUPS: &[(&str, &[(&str, &str)])] = &[
             ("status", "Show configuration, worker health and mailbox counts"),
             ("connect", "Connect to a worker with an invite link"),
             ("machine", "Use your mail on another machine of yours"),
+            ("mcp", "Apps using your mail through MCP: list, disconnect"),
             ("user", "Invite, list, limit and revoke users (admin)"),
             (
                 "web",
@@ -823,6 +827,16 @@ The admin with no signed-in machine at hand runs `cloudmail setup` on the new on
 Cloudflare login it adds that machine's token and leaves the others working. `setup --force` is the
 one that rotates the worker's secret, signing the first machine out.
 
+Let an app without this command use your mail (claude.ai's custom connectors, a phone app) through MCP: once the
+admin has given the web client a host (`cloudmail web enable`), its URL is `https://<web host>/mcp`. The app asks
+the person to sign in to the web client and allow it; they see what it may do (read, organize, draft, send within
+their sending limit; never delete mail). An agent that runs cloudmail needs none of this.
+
+    cloudmail mcp list --json                       # data: {clients: [{id, name, site, connected_at, used_at}], url}
+    cloudmail mcp revoke <id> --yes                 # disconnect one: its tokens stop working at once
+
+`user revoke` disconnects all of a person's apps. A worker older than this cloudmail has no MCP: `worker_outdated`.
+
 Set up your own instance (admin only; one command; safe to re-run, and re-running also updates the worker):
 
     CLOUDFLARE_API_TOKEN=... cloudmail setup you@example.com support@example.com:direct --yes
@@ -941,7 +955,7 @@ spreadsheets|presentations|media|zip_files`, `--starred` and `--label <name>`. A
 ## Environment
 
 {ENVIRONMENT}
-Destructive commands (`thread delete`, `draft delete`, `label delete`, `mailbox remove`) need `--yes` when not on a terminal.
+Destructive commands (`thread delete`, `draft delete`, `label delete`, `mailbox remove`, `mcp revoke`) need `--yes` when not on a terminal.
 `cloudmail commands --json` lists every command, flag and example; `cloudmail skill install` installs
 a short agent skill for Claude Code, Codex and others.
 "#;

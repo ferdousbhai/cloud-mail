@@ -810,6 +810,69 @@ fn machines_are_added_listed_and_removed() {
 }
 
 #[test]
+fn apps_connected_through_mcp_are_listed_and_revoked() {
+    let m = mock(|r| match (r.method.as_str(), r.path.as_str()) {
+        ("GET", "/api/mcp/clients") => ok(json!({
+            "clients": [
+                { "id": "mc_1", "name": "Claude", "site": "claude.ai", "client_id": "mcp_client_a",
+                  "connected_at": 1_700_000_000_000i64, "used_at": 1_700_000_500_000i64 },
+                { "id": "mc_2", "name": "", "site": "com.example.app:", "client_id": "mcp_client_b",
+                  "connected_at": 1_700_000_100_000i64, "used_at": 1_700_000_100_000i64 },
+            ],
+            "url": "https://mail.example.com/mcp",
+        })),
+        ("DELETE", "/api/mcp/clients/mc_1") => ok(json!({ "ok": true })),
+        ("DELETE", _) => (
+            404,
+            br#"{"error":"no such connected app"}"#.to_vec(),
+            "application/json",
+        ),
+        _ => default_handler(r),
+    });
+
+    let v = json_out(&cloudmail(&m, &["mcp", "list"], None));
+    assert_eq!(v["summary"], "2 apps connected through MCP");
+    assert_eq!(v["data"]["url"], "https://mail.example.com/mcp");
+    assert_eq!(v["data"]["clients"][0]["site"], "claude.ai");
+    assert_eq!(v["data"]["clients"][1]["used_at"], 1_700_000_100_000i64);
+    let ids = String::from_utf8(cloudmail(&m, &["mcp", "list", "--ids-only"], None).stdout).unwrap();
+    assert_eq!(ids, "mc_1\nmc_2\n");
+
+    let o = cloudmail(&m, &["mcp", "revoke", "mc_1"], None);
+    assert_eq!(json_out(&o)["error"]["code"], "confirmation_required");
+    assert!(!requests(&m).iter().any(|r| r.method == "DELETE"));
+    let v = json_out(&cloudmail(&m, &["mcp", "revoke", "mc_1", "--yes"], None));
+    assert_eq!(v["summary"], "Disconnected app mc_1");
+    assert!(
+        requests(&m)
+            .iter()
+            .any(|r| r.method == "DELETE" && r.path == "/api/mcp/clients/mc_1")
+    );
+    // One that isn't there (or isn't yours) is named, not taken for an old worker.
+    let o = cloudmail(&m, &["mcp", "revoke", "mc_9", "--yes"], None);
+    assert_fails!(o, "not_found");
+    assert_eq!(json_out(&o)["error"]["message"], "no such connected app");
+
+    // None yet, on a worker whose web client has no host.
+    let empty = mock(|r| match r.path.as_str() {
+        "/api/mcp/clients" => ok(json!({ "clients": [], "url": null })),
+        _ => default_handler(r),
+    });
+    let o = cloudmail(&empty, &["mcp", "list"], None);
+    let v = json_out(&o);
+    assert_eq!(v["summary"], "No apps connected through MCP");
+    assert_eq!(v["data"]["clients"], json!([]));
+
+    // A worker from before MCP answers a plain "not found".
+    let old = mock(default_handler);
+    for args in [&["mcp", "list"][..], &["mcp", "revoke", "mc_1", "--yes"][..]] {
+        let o = cloudmail(&old, args, None);
+        assert_fails!(o, "unavailable");
+        assert_eq!(json_out(&o)["error"]["code"], "worker_outdated", "{args:?}");
+    }
+}
+
+#[test]
 fn setup_is_only_for_the_admin() {
     let m = mock(|r| match r.path.as_str() {
         "/api/me" => ok(json!({ "user": { "name": "sara", "role": "user" } })),

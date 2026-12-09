@@ -456,6 +456,70 @@ pub fn machine(ctx: &Ctx, cmd: MachineCommand) -> CliResult {
     }
 }
 
+pub fn mcp(ctx: &Ctx, cmd: McpCommand) -> CliResult {
+    let client = ctx.client()?;
+    match cmd {
+        McpCommand::List => {
+            let list = client.mcp_clients()?;
+            let w = list.clients.iter().map(|c| c.id.len()).max().unwrap_or(0);
+            let mut lines: Vec<String> = list
+                .clients
+                .iter()
+                .map(|c| {
+                    let name = if c.name.is_empty() { "(unnamed)" } else { &c.name };
+                    format!(
+                        "{}  {}  {}  {}",
+                        render::pad(&c.id, w),
+                        render::clean_line(name),
+                        render::clean_line(&c.site),
+                        dim(&format!(
+                            "since {}, last used {}",
+                            long_time(c.connected_at),
+                            long_time(c.used_at)
+                        ))
+                    )
+                })
+                .collect();
+            let connect = match &list.url {
+                Some(url) => format!("Connect an app with the URL {url}: it asks you to sign in and allow it."),
+                None => {
+                    "Apps connect through the web client's host: set one up first with `cloudmail web enable <host>`."
+                        .to_string()
+                }
+            };
+            if !lines.is_empty() {
+                lines.push(String::new());
+            }
+            lines.push(connect);
+            let ids = list.clients.iter().map(|c| c.id.clone()).collect();
+            let summary = if list.clients.is_empty() {
+                "No apps connected through MCP".to_string()
+            } else {
+                format!(
+                    "{} connected through MCP",
+                    crate::mail::plural(list.clients.len(), "app")
+                )
+            };
+            Ok(Response::new(&list, summary)
+                .human(lines.join("\n"))
+                .ids(ids)
+                .crumbs(vec![crumb(
+                    "revoke",
+                    "cloudmail mcp revoke <id> --yes",
+                    "Disconnect an app",
+                )]))
+        }
+        McpCommand::Revoke { id, yes } => {
+            confirm(
+                yes,
+                &format!("Disconnect app {id}? It can't use your mail again until you allow it anew."),
+            )?;
+            client.revoke_mcp_client(&id)?;
+            Ok(Response::new(json!({ "id": id }), format!("Disconnected app {id}")))
+        }
+    }
+}
+
 /// Splits an invite link into the worker's URL and the code.
 fn parse_invite(link: &str) -> Option<(&str, &str)> {
     let (url, code) = link.trim().split_once("/invite/")?;

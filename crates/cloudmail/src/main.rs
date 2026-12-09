@@ -168,6 +168,7 @@ fn dispatch(ctx: &Ctx, command: Option<Command>) -> CliResult {
         Command::Connect(a) => admin::connect(&a),
         Command::Open(a) => app::open(&a),
         Command::Machine(m) => admin::machine(ctx, m),
+        Command::Mcp(m) => admin::mcp(ctx, m),
         Command::Web(w) => web::web(ctx, w),
         Command::Config(c) => admin::config_cmd(c),
         Command::Setup(a) => setup::run(&a, ctx.interactive()),

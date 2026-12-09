@@ -311,6 +311,31 @@ pub struct Machine {
     pub current: bool,
 }
 
+/// An app you let use your mail through MCP (`cloudmail mcp list`).
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct McpClient {
+    /// What `cloudmail mcp revoke` takes.
+    pub id: String,
+    /// The name the app gave itself; anyone can give any.
+    pub name: String,
+    /// Where it was sent back when you let it in: a host, or an app's own scheme on a device.
+    pub site: String,
+    pub client_id: String,
+    pub connected_at: i64,
+    /// When it last used your mail, to ten minutes or so.
+    pub used_at: i64,
+}
+
+/// The apps connected through MCP, and the address another connects to.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct McpClients {
+    pub clients: Vec<McpClient>,
+    /// `https://<web host>/mcp`; none while the web client has no host.
+    pub url: Option<String>,
+}
+
 /// A one-time invite: `cloudmail connect <url>` on the invitee's machine.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]

@@ -589,6 +589,18 @@ impl Client {
         self.delete(&format!("/api/machines/{}", Self::enc(id)))
     }
 
+    /// The apps you let use your mail through MCP, and the address another connects to.
+    pub fn mcp_clients(&self) -> Result<McpClients> {
+        self.get("/api/mcp/clients")
+            .map_err(|e| plain_not_found(e, "serve your mail to apps through MCP"))
+    }
+
+    /// Disconnects an app you let in through MCP: its tokens stop working at once.
+    pub fn revoke_mcp_client(&self, id: &str) -> Result<()> {
+        self.delete(&format!("/api/mcp/clients/{}", Self::enc(id)))
+            .map_err(|e| plain_not_found(e, "serve your mail to apps through MCP"))
+    }
+
     /// Invites someone: a new user, or an existing one given these mailboxes too and a new link
     /// (for another machine of theirs, or to let a revoked user back in).
     pub fn invite_user(&self, name: &str, mailboxes: &[String]) -> Result<(User, Invite)> {
