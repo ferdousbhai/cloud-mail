@@ -2,11 +2,13 @@
 # dev/qa/restored.state is this run's state directory as it starts: the stand-in worker's draft d1, "Lake photos, at
 # last" from billing@example.org with lake-01.jpg, as its window was left: the subject emptied, From changed and the
 # file taken off. The kept draft says what the window first held, so what was taken out is a change like any other.
+# It was kept before the window showed Bcc, so it names none, though the draft in Drafts has Ana Ruiz there.
 
 # The window comes back as it was left: no subject, no file, the other address.
 {"do":"wait","role":"window","name":"Draft","visible":true}
 {"do":"wait","toasts":["Opened the draft kept from last time"]}
 {"do":"wait","role":"text-box","name":"To","text":"Mika Lindqvist <mika@example.com>"}
+{"do":"wait","role":"text-box","name":"Bcc","visible":false}
 {"do":"wait","role":"text-box","name":"Subject","text":""}
 {"do":"wait","role":"label","name":"Robin Vale <robin@example.org>","in":{"role":"combo-box","name":"From"},"visible":true}
 {"do":"wait","role":"button","name":"Remove lake-01.jpg","visible":false}
@@ -22,12 +24,14 @@
 {"do":"wait","role":"list-item","name":"Lake photos, at last","visible":false}
 {"do":"wait","role":"label","name":"1 draft","visible":true}
 
-# Nor its file, and it is from the address the window showed. dev/qa/restored.state-after: nothing is left on disk.
+# Nor its file, nor anyone in Bcc the window did not show, and it is from the address the window showed.
+# dev/qa/restored.state-after: nothing is left on disk.
 {"do":"key","keys":"j"}
 {"do":"wait","role":"list-item","name":"(no subject)","selected":true}
 {"do":"key","keys":"Return"}
 {"do":"wait","role":"window","name":"Draft","visible":true}
 {"do":"wait","role":"text-box","name":"Subject","text":""}
+{"do":"wait","role":"text-box","name":"Bcc","visible":false}
 {"do":"wait","role":"label","name":"Robin Vale <robin@example.org>","in":{"role":"combo-box","name":"From"},"visible":true}
 {"do":"wait","role":"button","name":"Remove lake-01.jpg","visible":false}
 {"do":"key","keys":"Escape"}

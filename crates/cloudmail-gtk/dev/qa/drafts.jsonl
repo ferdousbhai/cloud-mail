@@ -57,10 +57,12 @@
 {"do":"wait","role":"list-item","name":"Lake photos, at last","selected":true}
 {"do":"wait","role":"list-item","name":"Saturday, then","selected":false}
 
-# Enter opens the draft in a compose window, as it stands: its recipient, its address, its text and its file.
+# Enter opens the draft in a compose window, as it stands: its recipients, Bcc too (shown only for a message that has
+# it), its address, its text and its file.
 {"do":"key","keys":"Return"}
 {"do":"wait","role":"window","name":"Draft","visible":true}
 {"do":"wait","role":"text-box","name":"To","text":"Mika Lindqvist <mika@example.com>"}
+{"do":"wait","role":"text-box","name":"Bcc","text":"Ana Ruiz <ana@example.net>"}
 {"do":"wait","role":"text-box","name":"Subject","text":"Lake photos, at last"}
 {"do":"wait","role":"label","name":"Robin Vale <billing@example.org>","in":{"role":"combo-box","name":"From"},"visible":true}
 {"do":"wait","role":"button","name":"Remove lake-01.jpg","visible":true}
@@ -71,6 +73,9 @@
 {"do":"wait","role":"list-item","name":"Lake photos, at last","visible":true}
 {"do":"key","keys":"Return"}
 {"do":"wait","role":"window","name":"Draft","visible":true}
+{"do":"focus","role":"text-box","name":"Bcc"}
+{"do":"key","keys":"<Control>a"}
+{"do":"key","keys":"BackSpace"}
 {"do":"focus","role":"text-box","name":"Subject"}
 {"do":"key","keys":"End"}
 {"do":"type","text":"!"}
@@ -88,6 +93,7 @@
 {"do":"key","keys":"Return"}
 {"do":"wait","role":"window","name":"Draft","visible":true}
 {"do":"wait","role":"text-box","name":"Subject","text":"Lake photos, at last!"}
+{"do":"wait","role":"text-box","name":"Bcc","visible":false}
 {"do":"key","keys":"<Control>Return"}
 {"do":"wait","role":"window","name":"Draft","visible":false}
 {"do":"wait","toasts":["Sent"]}

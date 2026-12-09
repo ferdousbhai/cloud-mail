@@ -19,6 +19,9 @@ struct Compose {
     from_emails: RefCell<Vec<String>>,
     to: gtk::Entry,
     cc: gtk::Entry,
+    /// Shown when the message has Bcc, as everyone it goes to is: a draft written elsewhere (`cloudmail draft create
+    /// --bcc`) is sent only to whom the window shows, and the sender can take anyone off.
+    bcc: gtk::Entry,
     subject: gtk::Entry,
     body: gtk::TextView,
     /// What went wrong (a send, a write of the draft, a file), said again after a switch of language.
@@ -27,8 +30,8 @@ struct Compose {
     /// The files to send, each shown as a removable chip in `chips`.
     attachments: RefCell<Vec<OutgoingAttachment>>,
     chips: gtk::FlowBox,
-    /// To, Cc, Subject and body as the window opened, to tell whether anything was edited.
-    initial: RefCell<[String; 4]>,
+    /// To, Cc, Bcc, Subject and body as the window opened, to tell whether anything was edited.
+    initial: RefCell<[String; 5]>,
     reply_to_message_id: Option<String>,
     /// Where the draft is kept while it is being written, and under what name; none without a state directory.
     store: Option<drafts::Store>,
@@ -62,10 +65,11 @@ struct Compose {
     fresh: bool,
 }
 
-fn fields(c: &Compose) -> [String; 4] {
+fn fields(c: &Compose) -> [String; 5] {
     [
         c.to.text().to_string(),
         c.cc.text().to_string(),
+        c.bcc.text().to_string(),
         c.subject.text().to_string(),
         body_text(c),
     ]
@@ -123,7 +127,7 @@ fn open_with(ui: &Rc<Ui>, draft: Draft, fresh: bool) {
         .margin_start(14)
         .margin_end(14)
         .build();
-    let field = |row: i32, name: &'static str, widget: &gtk::Widget| {
+    let field = |row: i32, name: &'static str, widget: &gtk::Widget| -> gtk::Label {
         // The end of the caption meets its field, whichever way the language reads.
         let label = gtk::Label::builder().xalign(1.0).build();
         omui::i18n::bind(&label, move |label| label.set_label(&omui::i18n::translate(name)));
@@ -133,18 +137,26 @@ fn open_with(ui: &Rc<Ui>, draft: Draft, fresh: bool) {
         widget.update_relation(&[gtk::accessible::Relation::LabelledBy(&[label.upcast_ref()])]);
         widget.set_hexpand(true);
         grid.attach(widget, 1, row, 1, 1);
+        label
     };
 
     let from = gtk::DropDown::from_strings(&[]);
     let to = gtk::Entry::builder().text(&draft.to).build();
     omui::i18n::bind(&to, |to| to.set_placeholder_text(Some(&tr("name@example.com, …"))));
     let cc = gtk::Entry::builder().text(&draft.cc).build();
+    let bcc = gtk::Entry::builder().text(&draft.bcc).build();
     let subject = gtk::Entry::builder().text(&draft.subject).build();
     // The captions are translated where `field` binds them; these calls name them for the catalog test.
     field(0, caption("From"), from.upcast_ref());
     field(1, caption("To"), to.upcast_ref());
     field(2, caption("Cc"), cc.upcast_ref());
-    field(3, caption("Subject"), subject.upcast_ref());
+    // Bcc is shown when the message has it, so whoever it goes to is in the window; a message without it looks as
+    // it always did.
+    let bcc_caption = field(3, caption("Bcc"), bcc.upcast_ref());
+    let has_bcc = !draft.bcc.trim().is_empty();
+    bcc_caption.set_visible(has_bcc);
+    bcc.set_visible(has_bcc);
+    field(4, caption("Subject"), subject.upcast_ref());
 
     let body = gtk::TextView::builder()
         .wrap_mode(gtk::WrapMode::WordChar)
@@ -161,14 +173,14 @@ fn open_with(ui: &Rc<Ui>, draft: Draft, fresh: bool) {
         .visible(false)
         .build();
     chips.add_css_class("attachments");
-    grid.attach(&chips, 0, 4, 2, 1);
+    grid.attach(&chips, 0, 5, 2, 1);
     let scroller = gtk::ScrolledWindow::builder()
         .child(&body)
         .vexpand(true)
         .hexpand(true)
         .build();
     // In a frame the body is a field like the ones above it.
-    grid.attach(&gtk::Frame::builder().child(&scroller).build(), 0, 5, 2, 1);
+    grid.attach(&gtk::Frame::builder().child(&scroller).build(), 0, 6, 2, 1);
 
     let bottom = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let attach = gtk::Button::new();
@@ -185,7 +197,7 @@ fn open_with(ui: &Rc<Ui>, draft: Draft, fresh: bool) {
     bottom.append(&error.label);
     bottom.append(&hint);
     bottom.append(&send);
-    grid.attach(&bottom, 0, 6, 2, 1);
+    grid.attach(&bottom, 0, 7, 2, 1);
     window.set_child(Some(&grid));
     window.set_default_widget(Some(&send));
 
@@ -195,6 +207,7 @@ fn open_with(ui: &Rc<Ui>, draft: Draft, fresh: bool) {
         from_emails: Default::default(),
         to,
         cc,
+        bcc,
         subject,
         body,
         error,
@@ -280,7 +293,7 @@ fn open_with(ui: &Rc<Ui>, draft: Draft, fresh: bool) {
     });
 
     // Every edit reaches the draft on disk a moment later, so the app ending under the window loses little.
-    for entry in [&c.to, &c.cc, &c.subject] {
+    for entry in [&c.to, &c.cc, &c.bcc, &c.subject] {
         entry.connect_changed(clone!(
             #[weak]
             c,
@@ -453,7 +466,7 @@ fn request(c: &Compose) -> SendRequest {
         from: from_now(c),
         to: util::split_addresses(&c.to.text()),
         cc: util::split_addresses(&c.cc.text()),
-        bcc: Vec::new(),
+        bcc: util::split_addresses(&c.bcc.text()),
         subject: c.subject.text().to_string(),
         text: body_text(c),
         reply_to_message_id: c.reply_to_message_id.clone(),
@@ -461,8 +474,10 @@ fn request(c: &Compose) -> SendRequest {
     }
 }
 
-/// What the window changed of the draft it was opened from, and nothing else: a field left alone is not sent, so
-/// what the window does not show (Bcc) or shows otherwise than the worker keeps it stays as it is there.
+/// What the window changed of the draft it was opened from: a field left alone is not sent, so what the window shows
+/// otherwise than the worker keeps it stays as it is there. But for Bcc, always sent as the window shows it, the one
+/// list a recipient never sees: whatever the draft held (a draft kept on disk before the window showed Bcc, a change
+/// made elsewhere since), the message goes to no one the window did not show.
 fn changes(c: &Compose) -> DraftEdit {
     let now = fields(c);
     let was = c.initial.borrow();
@@ -471,9 +486,9 @@ fn changes(c: &Compose) -> DraftEdit {
         from: from_now(c).filter(|f| c.from_filled.borrow().as_ref() != Some(f)),
         to: changed(0).then(|| util::split_addresses(&now[0])),
         cc: changed(1).then(|| util::split_addresses(&now[1])),
-        bcc: None,
-        subject: changed(2).then(|| now[2].clone()),
-        text: changed(3).then(|| now[3].clone()),
+        bcc: Some(util::split_addresses(&now[2])),
+        subject: changed(3).then(|| now[3].clone()),
+        text: changed(4).then(|| now[4].clone()),
         keep: c
             .unkept
             .get()
@@ -612,10 +627,11 @@ fn send_failed_out_of_sight(c: &Rc<Compose>, ui: &Ui, error: &str) {
 
 /// The window's fields as a draft to keep.
 fn snapshot(c: &Compose) -> Draft {
-    let [to, cc, subject, body] = fields(c);
+    let [to, cc, bcc, subject, body] = fields(c);
     Draft {
         to,
         cc,
+        bcc,
         subject,
         body,
         reply_to_message_id: c.reply_to_message_id.clone(),
@@ -803,7 +819,7 @@ fn is_dirty(c: &Compose) -> bool {
 }
 
 /// Whether closing would lose something: an edited, non-empty field, or any attached file.
-fn dirty(now: &[String; 4], initial: &[String; 4], attachments: usize) -> bool {
+fn dirty(now: &[String; 5], initial: &[String; 5], attachments: usize) -> bool {
     attachments > 0
         || (now.iter().zip(initial.iter()).any(|(a, b)| a.trim() != b.trim())
             && now.iter().any(|f| !f.trim().is_empty()))
@@ -1066,8 +1082,8 @@ fn close_detail(saved: bool) -> String {
 mod tests {
     use super::*;
 
-    fn f(to: &str, body: &str) -> [String; 4] {
-        [to.into(), String::new(), String::new(), body.into()]
+    fn f(to: &str, body: &str) -> [String; 5] {
+        [to.into(), String::new(), String::new(), String::new(), body.into()]
     }
 
     #[test]

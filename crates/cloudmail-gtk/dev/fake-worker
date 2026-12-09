@@ -118,10 +118,11 @@ USERS = [
 
 
 MIKA = address("Mika Lindqvist", "mika@example.com")
-# Written and not sent: as `cloudmail draft create` leaves one, with a file.
+# Written and not sent: as `cloudmail draft create` leaves one, with a file and someone in Bcc.
 DRAFTS = [
     {
-        "id": "d1", "from": "billing@example.org", "to": [MIKA], "cc": [], "bcc": [], "subject": "Lake photos, at last",
+        "id": "d1", "from": "billing@example.org", "to": [MIKA], "cc": [], "bcc": [address("Ana Ruiz", "ana@example.net")],
+        "subject": "Lake photos, at last",
         "text": "Mika,\n\nAll forty are in the folder now.", "reply_to_message_id": None, "thread_id": None,
         "attachments": [{"id": "da1", "filename": "lake-01.jpg", "mime_type": "image/jpeg", "size": 48_213, "inline": False}],
         "updated_at": NOW - 2 * HOUR,

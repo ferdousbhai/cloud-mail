@@ -25,3 +25,7 @@ What changed since the last release, for its notes: the notes themselves are the
   but is not sent again: a send says why, and its writer deletes it. A draft the Email Service refused outright is a
   draft again, and a refused message gives its place in the sending limits back for every documented refusal, not
   only for a message too large or with too many files.
+- App: a message with Bcc shows it in its compose window, and the sender can take anyone off. A draft written
+  elsewhere with Bcc (`cloudmail draft create --bcc`, an agent) opened in the app used to be sent to its Bcc unseen;
+  now a change to a draft in Drafts always carries the Bcc the window shows, so it goes to no one the window did not
+  show, a draft kept on this computer by an earlier version included.

@@ -38,6 +38,7 @@ where
 pub struct Draft {
     pub to: String,
     pub cc: String,
+    pub bcc: String,
     pub subject: String,
     pub body: String,
     pub reply_to_message_id: Option<String>,
@@ -58,8 +59,8 @@ pub struct Draft {
 /// look untouched, and the draft would be sent with what they had taken out.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Opened {
-    /// To, Cc, Subject and the text.
-    pub fields: [String; 4],
+    /// To, Cc, Bcc, Subject and the text.
+    pub fields: [String; 5],
     pub from: Option<String>,
     /// One of the draft's files was taken off it in the window; `Draft::files` are those left.
     pub unkept: bool,
@@ -71,6 +72,7 @@ impl Draft {
         Self {
             to: format_addresses(&d.to),
             cc: format_addresses(&d.cc),
+            bcc: format_addresses(&d.bcc),
             subject: d.subject.clone(),
             body: d.text.clone(),
             reply_to_message_id: d.reply_to_message_id.clone(),
@@ -108,6 +110,7 @@ pub fn parse_mailto(uri: &str) -> Draft {
                 }
             }
             "cc" => draft.cc = v,
+            "bcc" => draft.bcc = v,
             "subject" => draft.subject = v,
             "body" => draft.body = v,
             _ => {}
@@ -164,6 +167,7 @@ mod tests {
             from: "Robin Vale <billing@example.org>".into(),
             to: vec![who(Some("Mika"), "mika@example.com"), who(None, "sam@example.com")],
             cc: vec![who(None, "ines@example.net")],
+            bcc: vec![who(Some("Ana"), "ana@example.net")],
             subject: "Lake photos".into(),
             text: "All forty.".into(),
             attachments: vec![cloudmail_api::Attachment {
@@ -176,6 +180,7 @@ mod tests {
         let d = Draft::from_saved(&saved);
         assert_eq!(d.to, "Mika <mika@example.com>, sam@example.com");
         assert_eq!(d.cc, "ines@example.net");
+        assert_eq!(d.bcc, "Ana <ana@example.net>", "shown, as everyone it goes to is");
         assert_eq!((d.subject.as_str(), d.body.as_str()), ("Lake photos", "All forty."));
         assert_eq!(d.from.as_deref(), Some("billing@example.org"));
         assert_eq!(d.remote.as_deref(), Some("d_r1"));
@@ -186,12 +191,13 @@ mod tests {
 
     #[test]
     fn parses_mailto() {
-        let d = parse_mailto("mailto:foo@bar.com?subject=Hello%20there&cc=x@y.z&body=Hi%20you");
+        let d = parse_mailto("mailto:foo@bar.com?subject=Hello%20there&cc=x@y.z&bcc=w@y.z&body=Hi%20you");
         assert_eq!(parse_mailto("mailto:a+tag@b.com").to, "a+tag@b.com");
         assert_eq!(parse_mailto("mailto:///a@b.com?subject=x").to, "a@b.com");
         assert_eq!(d.to, "foo@bar.com");
         assert_eq!(d.subject, "Hello there");
         assert_eq!(d.cc, "x@y.z");
+        assert_eq!(d.bcc, "w@y.z");
         assert_eq!(d.body, "Hi you");
     }
 }

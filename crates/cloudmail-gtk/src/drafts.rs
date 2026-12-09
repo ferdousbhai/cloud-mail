@@ -48,6 +48,7 @@ impl Store {
         let mut json = serde_json::json!({
             "to": draft.to,
             "cc": draft.cc,
+            "bcc": draft.bcc,
             "subject": draft.subject,
             "body": draft.body,
             "from": draft.from,
@@ -55,9 +56,9 @@ impl Store {
             "remote": draft.remote,
         });
         if let Some(opened) = &draft.opened {
-            let [to, cc, subject, body] = &opened.fields;
+            let [to, cc, bcc, subject, body] = &opened.fields;
             json["opened"] = serde_json::json!({
-                "to": to, "cc": cc, "subject": subject, "body": body, "from": opened.from, "unkept": opened.unkept,
+                "to": to, "cc": cc, "bcc": bcc, "subject": subject, "body": body, "from": opened.from, "unkept": opened.unkept,
             });
             json["files"] = serde_json::json!(draft.files);
         }
@@ -90,7 +91,7 @@ impl Store {
                 let opened = json.get("opened").filter(|o| o.is_object()).map(|o| {
                     let text = |key: &str| o.get(key).and_then(|v| v.as_str()).map(str::to_owned);
                     Opened {
-                        fields: ["to", "cc", "subject", "body"].map(|key| text(key).unwrap_or_default()),
+                        fields: ["to", "cc", "bcc", "subject", "body"].map(|key| text(key).unwrap_or_default()),
                         from: text("from"),
                         unkept: o.get("unkept").and_then(|v| v.as_bool()).unwrap_or(false),
                     }
@@ -102,6 +103,9 @@ impl Store {
                 Some(Draft {
                     to: text("to")?,
                     cc: text("cc")?,
+                    // Kept since the window shows Bcc; a draft kept before has none here, and the window then sends
+                    // the change with none (compose.rs, `changes`).
+                    bcc: text("bcc").unwrap_or_default(),
                     subject: text("subject")?,
                     body: text("body")?,
                     from: text("from"),
@@ -168,12 +172,14 @@ mod tests {
                 fields: [
                     "sam@example.com".into(),
                     "ines@example.net".into(),
+                    "ana@example.net".into(),
                     "Lake".into(),
                     "Line one".into(),
                 ],
                 from: Some("me@example.org".into()),
                 unkept: true,
             }),
+            bcc: "ana@example.net".into(),
             ..draft("sam@example.com", "Line one\n\n> quoted “text”")
         };
         store.save(&second, &draft("ines@example.net", "later")).unwrap();
@@ -187,6 +193,8 @@ mod tests {
         assert_eq!(loaded.len(), 2);
         assert_eq!(loaded[0].id.as_deref(), Some(first.as_str()));
         assert_eq!(loaded[0].to, "sam@example.com");
+        assert_eq!(loaded[0].bcc, "ana@example.net");
+        assert_eq!(loaded[1].bcc, "");
         assert_eq!(loaded[0].body, "Line one\n\n> quoted “text”");
         assert_eq!(loaded[0].subject, "Lake photos");
         assert_eq!(loaded[0].reply_to_message_id.as_deref(), Some("m2"));
@@ -209,6 +217,22 @@ mod tests {
         assert_eq!(store.load().len(), 1);
         store.remove(&second).unwrap();
         assert!(store.load().is_empty());
+    }
+
+    #[test]
+    fn a_draft_kept_before_bcc_was_shown_opens_with_none() {
+        let dir = TestDir::new("before-bcc");
+        let store = Store::at(dir.0.join("drafts"));
+        std::fs::create_dir_all(dir.0.join("drafts")).unwrap();
+        let old = r#"{"to":"a@b.c","cc":"","subject":"s","body":"b","remote":"d_1","opened":{"to":"a@b.c","cc":"","subject":"s","body":"b"}}"#;
+        std::fs::write(dir.0.join("drafts").join("a.json"), old).unwrap();
+        let loaded = store.load();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].bcc, "");
+        assert_eq!(
+            loaded[0].opened.as_ref().unwrap().fields,
+            ["a@b.c", "", "", "s", "b"].map(String::from)
+        );
     }
 
     #[test]
