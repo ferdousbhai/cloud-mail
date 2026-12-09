@@ -849,11 +849,14 @@ pub struct CfArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum WebCommand {
-    /// Serve the web client at HOST (e.g. mail.example.com), which signs people in itself, and deploy the worker; takes
-    /// away the Cloudflare Access application and policy an older cloudmail put in front of it
+    /// Serve the web client at HOST (e.g. mail.example.com), and at any more hosts given after it, which signs people
+    /// in itself, and deploy the worker; takes away the Cloudflare Access application and policy an older cloudmail put
+    /// in front of it
     Enable {
-        /// The host, on a domain in your Cloudflare account
-        host: String,
+        /// The hosts, on domains in your Cloudflare account: the first is the web client's address, the others answer
+        /// too (each replaces what `web enable` gave before)
+        #[arg(required = true, num_args = 1..)]
+        hosts: Vec<String>,
         #[command(flatten)]
         cf: CfArgs,
     },

@@ -6,9 +6,10 @@ import { bindings, defineConfig, exports } from "cf/config";
 // One Cloudmail install: its worker, D1 database, R2 bucket and Cloudflare account. `cloudmail setup`
 // creates them and writes their names and IDs to install.json (not committed). Without install.json
 // (a checkout, CI) these defaults stand in, which is enough for `cf workers types`. D1 migrations
-// apply to the remote database. `web` is the web client's host, written by `cloudmail web enable`; without it the web
-// client is off. (Who signs in there is the Worker's own business, kept in D1: src/signin.ts.)
-type Web = { host: string };
+// apply to the remote database. `web` is the web client's host, and `also` any more it answers at, written by
+// `cloudmail web enable`; without it the web client is off. (Who signs in there is the Worker's own business, kept
+// in D1: src/signin.ts.)
+type Web = { host: string; also?: string[] };
 type Install = { name: string; accountId?: string; database: { name: string; id?: string }; bucket: string; web?: Web };
 const defaults: Install = { name: "cloudmail", database: { name: "cloudmail" }, bucket: "cloudmail" };
 
@@ -21,6 +22,7 @@ function install(): Install {
 }
 
 const { name, accountId, database, bucket, web } = install();
+const webHosts = web ? [web.host, ...(web.also ?? [])] : [];
 
 export default defineConfig({
 	accountId,
@@ -31,8 +33,8 @@ export default defineConfig({
 		// This API uses workers.dev as its primary endpoint, but old versions must not remain public.
 		workersDev: true,
 		previewUrls: false,
-		// The web client's host, served by this Worker, which signs people in itself.
-		domains: web ? [web.host] : undefined,
+		// The web client's hosts, served by this Worker, which signs people in itself.
+		domains: web ? webHosts : undefined,
 		// Invitation credentials occur in paths, including metadata attached to error logs.
 		observability: { enabled: false, redactQueryString: true, logs: { enabled: false, invocationLogs: false }, traces: { enabled: false } },
 		env: {
@@ -40,8 +42,8 @@ export default defineConfig({
 			DB: bindings.d1(database),
 			BUCKET: bindings.r2({ name: bucket }),
 			EMAIL: bindings.sendEmail({}),
-			// The web client (src/web.ts): its host. Empty is off.
-			WEB_HOST: bindings.text<string>(web?.host ?? ""),
+			// The web client (src/web.ts): its hosts, the first and then any others, comma-separated. Empty is off.
+			WEB_HOST: bindings.text<string>(webHosts.join(",")),
 			// Secrets: API_TOKEN, set by `cloudmail setup` (cf workers secrets update) after the first
 			// deploy, and GOOGLE_CLIENT_SECRET, set by `cloudmail web google`. Not declared here: cf deploy
 			// keeps a Worker's existing secrets.

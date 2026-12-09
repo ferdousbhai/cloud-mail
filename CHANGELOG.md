@@ -25,6 +25,11 @@ What changed since the last release, for its notes: the notes themselves are the
   `cloudmail web enable <host>` and `cloudmail web cloudflare --client-id <ID>`. Until then the web client shows a
   sign-in page that says sign-in isn't set up.
 
+- The web client answers at more than one host: `cloudmail web enable mail.example.com mails.example.com` serves it
+  at both (the first is its address; each run replaces the hosts the last gave). The worker's `WEB_HOST` setting
+  holds them comma-separated, and install.json keeps the others as `web.also`. Your OAuth clients list each host's
+  redirect URL (`https://<host>/auth/callback`); `web enable` and `web status` say which.
+
 - The Deploy to Cloudflare page names the app and what it uses: `worker/package.json` gains a `cloudflare` block
   (label Cloudmail; Workers, D1, R2, Durable Objects, Email Routing and Email Sending).
 

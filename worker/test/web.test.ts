@@ -144,6 +144,16 @@ test("the API on the workers.dev host is the bearer-token API it was", async () 
   expect((await worker.fetch(new Request(`https://${HOST}/`), env, ctx)).status).toBe(404);
 });
 
+test("every host web enable gave serves the web client; any other host does not", async () => {
+  env = { ...env, WEB_HOST: `${HOST}, Mails.Example.org` } as Env;
+  for (const host of [HOST, "mails.example.org"]) {
+    const res = await worker.fetch(new Request(`https://${host}/`), env, ctx);
+    expect(res.status).toBe(401);
+    expect(await res.text()).toContain("Sign in with Cloudflare");
+  }
+  expect((await worker.fetch(new Request("https://other.example.org/"), env, ctx)).status).toBe(404);
+});
+
 test("a signed-in user's session opens their own mail, and only that", async () => {
   await inviteSara();
   await deliver(ME, "Ann <ann@a.example>", "For me");

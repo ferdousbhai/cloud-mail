@@ -273,8 +273,8 @@ account, also for another user's forwarding).
 
 ## Web client
 
-`cloudmail web enable` serves the web client (`worker/web/`, `worker/src/web.ts`) on the host in the worker's
-`WEB_HOST` setting. The worker signs people in itself (`worker/src/signin.ts`), with OpenID Connect's authorization
+`cloudmail web enable` serves the web client (`worker/web/`, `worker/src/web.ts`) on the hosts in the worker's
+`WEB_HOST` setting (comma-separated; the first is its address). The worker signs people in itself (`worker/src/signin.ts`), with OpenID Connect's authorization
 code flow, PKCE (S256), a `state` and a `nonce`:
 
 - `GET /auth/login?with=cloudflare|google` sends the browser to the provider, keeping the state, nonce and PKCE

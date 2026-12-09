@@ -2387,6 +2387,43 @@ fn web_enable_takes_access_away_and_says_how_to_make_the_oauth_client() {
         "{text}"
     );
     assert!(text.contains("cloudmail web cloudflare --client-id"), "{text}");
+
+    // More hosts: the first is the address, the rest are kept as `also`, and each needs its redirect URL.
+    let v = json_out(&cloudmail(
+        &m,
+        &[
+            "web",
+            "enable",
+            "mail.example.org",
+            "https://Mails.Example.org/",
+            "mail.example.org",
+            "--cf",
+            cf,
+            "--worker-dir",
+            &wd,
+        ],
+        None,
+    ));
+    assert_eq!(v["ok"], true, "{v}");
+    let install: Value = serde_json::from_str(&read(&dir, "install.json")).unwrap();
+    assert_eq!(
+        install["web"],
+        json!({ "host": "mail.example.org", "also": ["mails.example.org"] })
+    );
+    assert!(
+        v["data"]["next"].as_array().unwrap().iter().any(|s| s
+            == "Redirect URLs, one for each host: https://mail.example.org/auth/callback, https://mails.example.org/auth/callback"),
+        "{v}"
+    );
+    // One host again: the other is dropped.
+    let v = json_out(&cloudmail(
+        &m,
+        &["web", "enable", "mail.example.org", "--cf", cf, "--worker-dir", &wd],
+        None,
+    ));
+    assert_eq!(v["ok"], true, "{v}");
+    let install: Value = serde_json::from_str(&read(&dir, "install.json")).unwrap();
+    assert_eq!(install["web"], json!({ "host": "mail.example.org" }));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

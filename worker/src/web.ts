@@ -1,5 +1,5 @@
 /**
- * The web client, served at the host `cloudmail web enable` gave it (WEB_HOST, e.g. mail.example.com). The Worker signs
+ * The web client, served at the hosts `cloudmail web enable` gave it (WEB_HOST, e.g. mail.example.com). The Worker signs
  * people in itself (signin.ts): every request there, page or API, needs a session, which opens one user's mail, never
  * the admin's powers; without one a page is the sign-in page and the API answers 401. The page runs only its own
  * script, under a nonce-based Content-Security-Policy; nothing comes from anywhere else.
@@ -17,24 +17,33 @@ import manifest from "../web/manifest.webmanifest?raw";
 import serviceWorker from "../web/sw.js?raw";
 
 /**
- * The web client's host: from cloudflare.config.ts (`cloudmail web enable` writes it to install.json), or else from the
- * WEB_ACCESS secret the browser's first-run setup sets (firstrun.ts; JSON, `{host}`, named when Cloudflare Access stood
- * in front of the web client). Null: off.
+ * The web client's hosts: from cloudflare.config.ts (`cloudmail web enable` writes them to install.json; WEB_HOST, the
+ * first and then any others, comma-separated), or else from the WEB_ACCESS secret the browser's first-run setup sets
+ * (firstrun.ts; JSON, `{host}`, named when Cloudflare Access stood in front of the web client). `host` is the first.
+ * Null: off.
  */
-export function webSettings(env: Env): { host: string } | null {
-  if (env.WEB_HOST) return { host: env.WEB_HOST.toLowerCase() };
+export function webSettings(env: Env): { host: string; hosts: string[] } | null {
+  const hosts = (env.WEB_HOST ?? "")
+    .split(",")
+    .map((h) => h.trim().toLowerCase())
+    .filter(Boolean);
+  if (hosts.length) return { host: hosts[0], hosts };
   try {
     const w = env.WEB_ACCESS ? JSON.parse(env.WEB_ACCESS) : null;
-    return typeof w?.host === "string" && w.host ? { host: w.host.toLowerCase() } : null;
+    if (typeof w?.host === "string" && w.host) {
+      const host = w.host.toLowerCase();
+      return { host, hosts: [host] };
+    }
+    return null;
   } catch {
     return null;
   }
 }
 
-/** Whether a request is for the web client: it came to the web client's host. */
+/** Whether a request is for the web client: it came to one of the web client's hosts. */
 export function isWebRequest(req: Request, env: Env): boolean {
   const web = webSettings(env);
-  return !!web && new URL(req.url).hostname === web.host;
+  return !!web && web.hosts.includes(new URL(req.url).hostname);
 }
 
 const FILES: Record<string, { body: string; type: string }> = {

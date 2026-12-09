@@ -342,6 +342,7 @@ people in itself: you with your Cloudflare account, everyone else with a Google 
 ```sh
 cloudmail web enable mail.yourdomain.com --dry-run   # what it would do
 cloudmail web enable mail.yourdomain.com             # serves it there, deploys the worker, says how to sign in
+cloudmail web enable mail.yourdomain.com mails.yourdomain.com   # at more than one host: the first is its address
 cloudmail web cloudflare --client-id <ID>            # you sign in with Cloudflare, through your own OAuth client
 cloudmail web google --client-id <ID> < secret.txt   # optional: others sign in with Google
 cloudmail web allow sam@gmail.com sam                # that Google account opens sam's mail
@@ -352,7 +353,7 @@ cloudmail web status                                 # the host, how people sign
 (no API makes one): *Manage Account* → *OAuth clients* → *Create client*, with response types *Code* and *ID Token*,
 grant type *Authorization Code*, token endpoint authentication *None (PKCE)*, redirect URL
 `https://mail.yourdomain.com/auth/callback` and any one read scope, such as *User Details Read*. `web enable` prints
-these steps until it's done. `cloudmail web cloudflare --client-id <ID>` then records it, and records the Cloudflare
+these steps until it's done; with more than one host, the client lists each host's redirect URL. `cloudmail web cloudflare --client-id <ID>` then records it, and records the Cloudflare
 user `cf` is signed in as (from Cloudflare's `/user`): an id token from that client whose subject is anyone else is
 refused, the page says which user it was, and the worker logs it. A client made in the dashboard is private to your
 account: only its members can sign in through it at all.

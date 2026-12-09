@@ -338,6 +338,7 @@ pub const EXAMPLES: &[(&str, &[&str])] = &[
         "web enable",
         &[
             "cloudmail web enable mail.example.com",
+            "cloudmail web enable mail.example.com mails.example.com",
             "cloudmail web enable mail.example.com --dry-run --json",
         ],
     ),

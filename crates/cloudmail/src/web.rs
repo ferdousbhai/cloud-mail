@@ -22,7 +22,7 @@ const GOOGLE_SECRET: &str = "GOOGLE_CLIENT_SECRET";
 
 pub fn web(ctx: &Ctx, cmd: WebCommand) -> CliResult {
     match cmd {
-        WebCommand::Enable { host, cf } => enable(ctx, &host, &cf),
+        WebCommand::Enable { hosts, cf } => enable(ctx, &hosts, &cf),
         WebCommand::Status { cf } => status(ctx, &cf),
         WebCommand::Cloudflare { client_id, user_id, cf } => cloudflare(ctx, &client_id, user_id.as_deref(), &cf),
         WebCommand::Google { client_id, remove, cf } => google(ctx, client_id.as_deref().filter(|_| !remove), &cf),
@@ -56,15 +56,25 @@ pub fn web(ctx: &Ctx, cmd: WebCommand) -> CliResult {
 
 /// The steps that make the OAuth client the admin signs in with, in their Cloudflare account (no API makes one: the
 /// dashboard does). The worker's first-run page says the same (worker/src/signin.ts, clientSteps).
-pub fn client_steps(host: &str) -> Vec<String> {
+pub fn client_steps(hosts: &[String]) -> Vec<String> {
+    let urls = redirects(hosts);
     vec![
         "In the Cloudflare dashboard, open Manage Account → OAuth clients → Create client.".into(),
         "Response types: Code and ID Token. Grant type: Authorization Code. Token endpoint authentication: None (PKCE)."
             .into(),
-        format!("Redirect URL: https://{host}/auth/callback"),
+        if urls.len() == 1 {
+            format!("Redirect URL: {}", urls[0])
+        } else {
+            format!("Redirect URLs, one for each host: {}", urls.join(", "))
+        },
         "Scopes: any one read scope, such as User Details Read (sign-in asks for none of them).".into(),
         "Create it, then run `cloudmail web cloudflare --client-id <its client ID>`.".into(),
     ]
+}
+
+/// The address each host's sign-in comes back to.
+fn redirects(hosts: &[String]) -> Vec<String> {
+    hosts.iter().map(|h| format!("https://{h}/auth/callback")).collect()
 }
 
 fn numbered(lines: &[String]) -> String {
@@ -184,30 +194,49 @@ fn remove_access(w: &mut Cf, hosts: &[&str], old: Option<&WebInstall>) -> CliRes
     Ok(removed)
 }
 
-fn enable(ctx: &Ctx, host: &str, cf: &CfArgs) -> CliResult {
-    let host = host
+/// A host name as given (`https://Mail.Example.com/` too), lowercased; or why it isn't one.
+fn host_name(given: &str) -> CliResult<String> {
+    let host = given
         .trim()
         .trim_start_matches("https://")
         .trim_end_matches('/')
         .to_ascii_lowercase();
-    if host.is_empty() || host.contains(['/', ' ', ':']) || !host.contains('.') {
+    if host.is_empty() || host.contains(['/', ' ', ':', ',']) || !host.contains('.') {
         return Err(CliError::usage(format!("{host:?} is not a host name")).hint("e.g. mail.example.com"));
     }
+    Ok(host)
+}
+
+fn enable(ctx: &Ctx, given: &[String], cf: &CfArgs) -> CliResult {
+    let mut all: Vec<String> = Vec::new();
+    for g in given {
+        let h = host_name(g)?;
+        if !all.contains(&h) {
+            all.push(h);
+        }
+    }
+    let host = all[0].clone();
+    let also: Vec<String> = all[1..].to_vec();
     let client = ctx.client()?;
     let (dir, mut install) = read_install(cf)?;
     let mut w = runner(cf, dir.clone(), Some(&install), ctx.interactive());
 
     // 1. Nothing in front of the host any more: the worker signs people in itself.
     let previous = install.web.clone();
-    let mut hosts = vec![host.as_str()];
-    if let Some(p) = previous.as_ref().filter(|p| p.host != host) {
-        hosts.push(&p.host);
+    let mut hosts: Vec<&str> = all.iter().map(String::as_str).collect();
+    if let Some(p) = previous.as_ref() {
+        for h in std::iter::once(&p.host).chain(&p.also) {
+            if !hosts.contains(&h.as_str()) {
+                hosts.push(h);
+            }
+        }
     }
     let removed = remove_access(&mut w, &hosts, previous.as_ref())?;
 
-    // 2. install.json, which cloudflare.config.ts reads: the host, as a custom domain.
+    // 2. install.json, which cloudflare.config.ts reads: the hosts, as custom domains.
     let web = WebInstall {
         host: host.clone(),
+        also: also.clone(),
         app_id: String::new(),
         policy_id: String::new(),
     };
@@ -238,10 +267,21 @@ fn enable(ctx: &Ctx, host: &str, cf: &CfArgs) -> CliResult {
     };
 
     let url = format!("https://{host}/");
-    let summary = if cf.dry_run {
-        format!("Would serve the web client at {url}")
+    let also_text = if also.is_empty() {
+        String::new()
     } else {
-        format!("Web client at {url}")
+        format!(
+            " (and {})",
+            also.iter()
+                .map(|h| format!("https://{h}/"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    let summary = if cf.dry_run {
+        format!("Would serve the web client at {url}{also_text}")
+    } else {
+        format!("Web client at {url}{also_text}")
     };
     let mut human = format!("{summary}, signing people in itself.");
     if !removed.is_empty() {
@@ -251,7 +291,7 @@ fn enable(ctx: &Ctx, host: &str, cf: &CfArgs) -> CliResult {
         ));
     }
     let next = if signin.cloudflare.is_none() {
-        let steps = client_steps(&host);
+        let steps = client_steps(&all);
         human.push_str(&format!(
             "\n\nYou sign in with your Cloudflare account, through an OAuth client you make in it:\n\n{}",
             numbered(&steps)
@@ -259,6 +299,12 @@ fn enable(ctx: &Ctx, host: &str, cf: &CfArgs) -> CliResult {
         steps
     } else {
         human.push_str("\n\nYou sign in with your Cloudflare account; `cloudmail web status` shows how.");
+        if !also.is_empty() {
+            human.push_str(&format!(
+                "\nYour OAuth client must list each host's redirect URL: {}.",
+                redirects(&all).join(", ")
+            ));
+        }
         Vec::new()
     };
     if signin.google.is_none() {
@@ -279,15 +325,28 @@ fn status(ctx: &Ctx, cf: &CfArgs) -> CliResult {
     let install = setup::resolve_worker_dir(cf.worker_dir.as_deref())
         .ok()
         .and_then(|d| setup::read_install(&d));
-    let host = install.as_ref().and_then(|i| i.web.as_ref()).map(|w| w.host.clone());
+    let web = install.as_ref().and_then(|i| i.web.as_ref());
+    let host = web.map(|w| w.host.clone());
+    let hosts: Vec<String> = web
+        .map(|w| std::iter::once(w.host.clone()).chain(w.also.iter().cloned()).collect())
+        .unwrap_or_default();
     let signin = client.web_signin()?;
     let logins = client.web_logins()?;
     let place = match &host {
-        Some(h) => format!("https://{h}/"),
+        Some(_) => hosts
+            .iter()
+            .map(|h| format!("https://{h}/"))
+            .collect::<Vec<_>>()
+            .join("\n"),
         None => {
             "The web client's host isn't recorded on this machine: `cloudmail web enable mail.<your domain>` serves it."
                 .into()
         }
+    };
+    let steps_hosts = if hosts.is_empty() {
+        vec!["<host>".to_string()]
+    } else {
+        hosts.clone()
     };
     let cloudflare = match &signin.cloudflare {
         Some(c) => format!(
@@ -296,7 +355,7 @@ fn status(ctx: &Ctx, cf: &CfArgs) -> CliResult {
         ),
         None => format!(
             "Cloudflare  off: nobody signs in as the admin yet.\n{}",
-            numbered(&client_steps(host.as_deref().unwrap_or("<host>")))
+            numbered(&client_steps(&steps_hosts))
         ),
     };
     let google = match &signin.google {
@@ -323,7 +382,11 @@ fn status(ctx: &Ctx, cf: &CfArgs) -> CliResult {
         ),
         None => format!("{} Google accounts sign in to the web client", logins.len()),
     };
-    Ok(Response::new(json!({ "host": host, "signin": signin, "logins": logins }), summary).human(human))
+    Ok(Response::new(
+        json!({ "host": host, "hosts": hosts, "signin": signin, "logins": logins }),
+        summary,
+    )
+    .human(human))
 }
 
 fn cloudflare(ctx: &Ctx, client_id: &str, user_id: Option<&str>, cf: &CfArgs) -> CliResult {
@@ -500,11 +563,23 @@ mod tests {
 
     #[test]
     fn the_client_steps_name_the_callback_and_pkce_without_a_secret() {
-        let steps = client_steps("mail.example.org").join("\n");
+        let steps = client_steps(&["mail.example.org".into()]).join("\n");
         assert!(steps.contains("Redirect URL: https://mail.example.org/auth/callback"));
+        let both = client_steps(&["mail.example.org".into(), "mails.example.org".into()]).join("\n");
+        assert!(both.contains(
+            "Redirect URLs, one for each host: https://mail.example.org/auth/callback, https://mails.example.org/auth/callback"
+        ));
         assert!(steps.contains("Code and ID Token"));
         assert!(steps.contains("None (PKCE)"));
         assert!(steps.contains("cloudmail web cloudflare --client-id"));
+    }
+
+    #[test]
+    fn a_host_is_a_bare_lowercase_name() {
+        assert_eq!(host_name(" https://Mail.Example.org/ ").unwrap(), "mail.example.org");
+        assert!(host_name("mail").is_err());
+        assert!(host_name("a.example.org,b.example.org").is_err());
+        assert!(host_name("mail.example.org:8080").is_err());
     }
 
     #[test]

@@ -64,6 +64,9 @@ pub struct Install {
 #[serde(rename_all = "camelCase")]
 pub struct WebInstall {
     pub host: String,
+    /// More hosts the web client answers at, beside `host` (`cloudmail web enable mail.example.com mails.example.com`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<String>,
     /// The Cloudflare Access application and policy an older cloudmail put in front of the host; `web enable`
     /// deletes them, and they are no longer written.
     #[serde(default, skip_serializing_if = "String::is_empty")]
