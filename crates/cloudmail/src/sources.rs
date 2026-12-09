@@ -51,9 +51,36 @@ fn say_to<'a>(file: &Path, how: How, threads: impl IntoIterator<Item = &'a Threa
         return;
     }
     // Added to, never rewritten: other commands of the same turn say theirs in the same file.
-    if let Ok(mut file) = std::fs::OpenOptions::new().append(true).create(true).open(file) {
+    if let Ok(mut file) = private_append(file) {
         let _ = file.write_all(lines.as_bytes());
     }
+}
+
+/// `path` opened to add to: made, mode 0600, when it is not there; else only a regular file of this user's that no one
+/// else may read or write, for the lines are the owner's own words (subjects, senders, first lines). A link there is
+/// not followed, and a pipe neither opened (with no reader it would wait) nor written. As iCloud for Omarchy's.
+fn private_append(path: &Path) -> std::io::Result<std::fs::File> {
+    use rustix::fs::{Mode, OFlags};
+    use std::os::unix::fs::MetadataExt;
+    let private = |meta: &std::fs::Metadata| {
+        meta.file_type().is_file() && meta.uid() == rustix::process::geteuid().as_raw() && meta.mode() & 0o077 == 0
+    };
+    let refused = || std::io::Error::other(format!("{} is not a file of this user's alone", path.display()));
+    // Before it is opened: a device is never opened at all.
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if !private(&meta) => return Err(refused()),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let flags =
+        OFlags::WRONLY | OFlags::APPEND | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = std::fs::File::from(rustix::fs::open(path, flags, Mode::RUSR | Mode::WUSR)?);
+    // And what was opened, which may have been put there since.
+    if !private(&file.metadata()?) {
+        return Err(refused());
+    }
+    Ok(file)
 }
 
 /// Say the drafts a command showed: each as a thread would be, from "Draft to <whom>".
@@ -88,6 +115,44 @@ pub fn say<'a>(how: How, threads: impl IntoIterator<Item = &'a ThreadSummary>) {
 mod tests {
     use super::*;
     use cloudmail_api::Address;
+
+    #[test]
+    fn the_file_is_the_user_s_alone_and_nothing_else_is_written() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("cloudmail-private-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.as_path();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        // Made by the first command: the user's alone, whatever the umask; then added to.
+        let file = dir.join("sources.jsonl");
+        private_append(&file).unwrap();
+        assert_eq!(mode(&file), 0o600);
+        assert!(private_append(&file).is_ok());
+        // One others may read is not opened.
+        let open = dir.join("open.jsonl");
+        std::fs::write(&open, "").unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(private_append(&open).is_err());
+        // Nor a link, to a file of the user's alone or to none.
+        let link = dir.join("link.jsonl");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(private_append(&link).is_err());
+        let dangling = dir.join("dangling.jsonl");
+        std::os::unix::fs::symlink(dir.join("made.jsonl"), &dangling).unwrap();
+        assert!(private_append(&dangling).is_err());
+        assert!(!dir.join("made.jsonl").exists(), "a link to nothing makes nothing");
+        // Nor a pipe, which with no reader would hold the command.
+        let fifo = dir.join("fifo.jsonl");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(private_append(&fifo).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn each_thread_a_command_showed_is_a_line_added_to_the_file() {

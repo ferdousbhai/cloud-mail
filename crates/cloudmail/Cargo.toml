@@ -20,6 +20,8 @@ dirs.workspace = true
 clap = { version = "4", features = ["derive", "wrap_help", "env"] }
 # SHA-256, for the token `setup` gives a second machine; already built for ureq's TLS.
 ring = "0.17"
+# The sources file opened without following a link, for this user alone; already built for zbus.
+rustix = { version = "1", features = ["fs", "process"] }
 
 [dev-dependencies]
 base64.workspace = true

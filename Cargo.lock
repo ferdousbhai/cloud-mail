@@ -380,6 +380,7 @@ dependencies = [
  "cloudmail-api",
  "dirs",
  "ring",
+ "rustix",
  "serde",
  "serde_json",
  "tungstenite",
