@@ -102,6 +102,8 @@ fast-forward. Don't open a pull request for the maintainer's own work; those are
   mail, and `CLOUDMAIL_SCRIPT` (`src/ui/devscript.rs`) puts it in a scene: for themes and the compositor's picture.
 - The app's flows are checked by omui's scripted QA: `dev/qa.sh <app built with --features qa> dev/qa/*.jsonl` runs
   them against the same made-up mail on a hidden broadway display (bin/check does), and any GLib warning fails it.
+  It runs each script by omui's own `dev/qa.sh`, of the omui Cargo.lock pins, and adds only Cloudmail's part: the
+  stand-in worker and what the app starts with and leaves.
   Release builds and the PKGBUILD's `check()` leave the feature off (`check()` runs the app's unit tests only).
   A `<script>.args` beside a script is what the app is started with, a line an argument (`dev/qa/open.args`: the link
   `cloudmail open <id>` hands it), and a running app is asked with the action `app.open-link`, since the hidden display
@@ -109,7 +111,7 @@ fast-forward. Don't open a pull request for the maintainer's own work; those are
   A `<script>.state` directory beside a script is the state directory the app starts with, and `<script>.state-after`
   lists the files that must be left in it. A QA build carries the few Danish strings of `dev/qa/da.json`, which omui's
   `{"do":"language","code":"da"}` switches to, and a script answers the file chooser with omui's `picker` (a failure,
-  or `attachment.txt`, which dev/qa.sh copies to where the app runs).
+  or `attachment.txt`, which omui reads beside the script: `dev/qa/attachment.txt`).
 - `worker/install.json` (written by `cloudmail setup`) holds a user's names and IDs and isn't
   committed; `worker/cloudflare.config.ts` reads it.
 - Inbound mail that can't be parsed or stored is never bounced; it's kept in R2 under `failed/`.

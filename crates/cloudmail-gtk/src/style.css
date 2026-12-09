@@ -2,18 +2,16 @@
    variables, so every rule follows the Omarchy theme and Hyprland's rounding. A rule with a side in it has its mirror
    under :dir(rtl), for the languages that read right to left. */
 
-/* Nerd Font glyphs, for the icons omui does not bundle yet (ui/mod.rs `Icon`): drawn like the icons beside them. */
-label.glyph { min-width: 16px; }
-button.glyph { font-size: 1.15em; }
-.sidebar-row .glyph { color: @om_dim_text; }
-.sidebar-row:selected .glyph, .sidebar-footer .glyph { color: @om_accent; }
-
 /* ---- sidebar ---- */
 .sidebar { padding: 10px 0; }
 .sidebar .brand { font-weight: 650; padding: 4px 18px 14px; }
 .sidebar .brand image { color: @om_accent; }
 .sidebar button.compose { margin: 0 12px 12px; padding: 5px 10px; }
 .sidebar-row { margin: 1px 8px; }
+.sidebar-row image { color: @om_dim_text; }
+.sidebar-row:selected image { color: @om_accent; }
+/* A label's dot stands where a box above it has its icon. */
+.sidebar-row .label-dot { min-width: 16px; }
 .sidebar-row .badge { border-radius: var(--om-radius-small); }
 .sidebar .hint { padding: 6px 18px 4px; }
 .sidebar .label-head { padding: 10px 10px 2px 18px; }
@@ -23,7 +21,7 @@ button.glyph { font-size: 1.15em; }
 /* ---- thread list ---- */
 .mail-search { margin: 10px 12px 4px; }
 .column-title { font-weight: 650; padding: 12px 14px 4px; }
-.column-title image, .column-title .glyph { color: @om_dim_text; }
+.column-title image { color: @om_dim_text; }
 .column-sub { color: @om_dim_text; font-size: 0.9em; padding: 0 14px 8px; }
 .trouble { color: @om_danger; font-size: 0.9em; padding: 0 14px 8px; }
 /* A mail list: full-width rows ruled off from each other, the open one marked on the edge where reading starts. */

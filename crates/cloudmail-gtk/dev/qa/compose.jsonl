@@ -61,7 +61,7 @@
 {"do":"click","role":"button","name":"Attach…"}
 {"do":"wait","role":"label","name":"Couldn't open the file chooser: No file chooser is available on this desktop.","visible":true}
 
-# Answered with dev/qa/attachment.txt (dev/qa.sh puts a copy where the app runs), the file is a chip and the reason
+# Answered with dev/qa/attachment.txt (omui reads a picker's file beside the script), the file is a chip and the reason
 # above goes. Closing then asks about the attachment too.
 {"do":"picker","files":["attachment.txt"]}
 {"do":"click","role":"button","name":"Attach…"}

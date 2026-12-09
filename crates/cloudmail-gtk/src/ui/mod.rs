@@ -170,16 +170,17 @@ impl View {
         }
     }
 
-    fn icon(self) -> Icon {
+    /// The box's icon, one of omui's.
+    fn icon(self) -> &'static str {
         match self {
-            View::Screener => Icon::Glyph("\u{f0b0}"),
-            View::Inbox => INBOX,
-            View::Archive => ARCHIVE,
-            View::Sent => Icon::Glyph("\u{f1d8}"),
-            View::Drafts => Icon::Glyph("\u{f044}"),
-            View::Starred => STAR,
-            View::Label => Icon::Glyph("\u{f02b}"),
-            View::Search => Icon::Om(name::SEARCH),
+            View::Screener => name::FILTER,
+            View::Inbox => name::INBOX,
+            View::Archive => name::ARCHIVE,
+            View::Sent => name::SEND,
+            View::Drafts => name::COMPOSE,
+            View::Starred => name::STARRED,
+            View::Label => name::TAG,
+            View::Search => name::SEARCH,
         }
     }
 }
@@ -339,40 +340,9 @@ pub(super) fn bind_title(window: &gtk::Window, text: &'static str) {
     });
 }
 
-/// An icon of omui's, or the Nerd Font glyph the app drew before omui for the ones omui does not bundle yet.
-#[derive(Clone, Copy)]
-enum Icon {
-    Om(&'static str),
-    Glyph(&'static str),
-}
-
-const INBOX: Icon = Icon::Glyph("\u{f01c}");
-const ARCHIVE: Icon = Icon::Glyph("\u{f187}");
-const STAR: Icon = Icon::Om(name::STARRED);
-
-impl Icon {
-    fn widget(self) -> gtk::Widget {
-        match self {
-            Icon::Om(name) => omui::icon(name).upcast(),
-            Icon::Glyph(glyph) => gtk::Label::builder()
-                .label(glyph)
-                .css_classes(["glyph"])
-                .accessible_role(gtk::AccessibleRole::Presentation)
-                .build()
-                .upcast(),
-        }
-    }
-}
-
-/// A borderless button showing `icon`; `tooltip`, translated and followed, is also its accessible name.
-fn tip_button(icon: Icon, tooltip: &'static str) -> gtk::Button {
-    let button = match icon {
-        Icon::Om(name) => omui::icon_button(name, ""),
-        Icon::Glyph(glyph) => gtk::Button::builder()
-            .label(glyph)
-            .css_classes(["header-action", "glyph"])
-            .build(),
-    };
+/// A borderless button showing omui's `icon`; `tooltip`, translated and followed, is also its accessible name.
+fn tip_button(icon: &'static str, tooltip: &'static str) -> gtk::Button {
+    let button = omui::icon_button(icon, "");
     bind_tooltip_text(button.upcast_ref(), tooltip);
     button
 }
@@ -423,9 +393,9 @@ pub(crate) fn ask_destructive(
 }
 
 /// A sidebar button with an icon and a label, which the caller names; the label is hidden when the window is narrow.
-fn sidebar_button(icon: Icon, wide_only: &mut Vec<gtk::Widget>) -> (gtk::Button, gtk::Label) {
+fn sidebar_button(icon: &'static str, wide_only: &mut Vec<gtk::Widget>) -> (gtk::Button, gtk::Label) {
     let content = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    content.append(&icon.widget());
+    content.append(&omui::icon(icon));
     let label = gtk::Label::builder().xalign(0.0).build();
     content.append(&label);
     wide_only.push(label.clone().upcast());
@@ -499,7 +469,7 @@ impl Ui {
         let nav_views = View::NAV.to_vec();
         for (i, view) in nav_views.iter().enumerate() {
             let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-            row_box.append(&view.icon().widget());
+            row_box.append(&omui::icon(view.icon()));
             let name = gtk::Label::builder().xalign(0.0).hexpand(true).build();
             let view = *view;
             omui::i18n::bind(&name, move |name| name.set_label(&view.title()));
@@ -532,7 +502,7 @@ impl Ui {
         label_title.add_css_class("caption");
         label_head.append(&label_title);
         wide_only.push(label_title.upcast());
-        let manage_btn = tip_button(Icon::Om(name::EDIT), "Manage labels");
+        let manage_btn = tip_button(name::EDIT, "Manage labels");
         label_head.append(&manage_btn);
         label_section.append(&label_head);
         let label_nav = gtk::ListBox::new();
@@ -552,7 +522,7 @@ impl Ui {
             .build();
         sidebar.append(&label_scroll);
         // Shown once the worker says you're its admin.
-        let (people_btn, people_label) = sidebar_button(Icon::Om(name::USERS), &mut wide_only);
+        let (people_btn, people_label) = sidebar_button(name::USERS, &mut wide_only);
         omui::i18n::bind_label(&people_label, "People");
         omui::i18n::bind_tooltip(&people_btn, "Who else reads their mail on your worker; invite someone");
         people_btn.set_visible(false);
@@ -628,15 +598,15 @@ impl Ui {
         // An empty spacer that pushes the buttons to the end and carries the subject as its tooltip.
         let reader_subject = gtk::Label::builder().hexpand(true).build();
         bar.append(&reader_subject);
-        let reply_btn = tip_button(Icon::Glyph("\u{f112}"), "Reply (r)");
-        let reply_all_btn = tip_button(Icon::Glyph("\u{f122}"), "Reply all (a)");
-        let forward_btn = tip_button(Icon::Glyph("\u{f064}"), "Forward (f)");
-        let star_btn = tip_button(Icon::Om(name::STAR), "Star (s)");
-        let unstar_btn = tip_button(STAR, "Unstar (s)");
-        let labels_btn = tip_button(Icon::Glyph("\u{f02c}"), "Labels (l)");
-        let archive_btn = tip_button(ARCHIVE, "Archive (e)");
-        let inbox_btn = tip_button(INBOX, "Move to Inbox (i)");
-        let delete_btn = tip_button(Icon::Om(name::DELETE), "Delete (#)");
+        let reply_btn = tip_button(name::REPLY, "Reply (r)");
+        let reply_all_btn = tip_button(name::REPLY_ALL, "Reply all (a)");
+        let forward_btn = tip_button(name::MAIL_FORWARD, "Forward (f)");
+        let star_btn = tip_button(name::STAR, "Star (s)");
+        let unstar_btn = tip_button(name::STARRED, "Unstar (s)");
+        let labels_btn = tip_button(name::TAGS, "Labels (l)");
+        let archive_btn = tip_button(name::ARCHIVE, "Archive (e)");
+        let inbox_btn = tip_button(name::INBOX, "Move to Inbox (i)");
+        let delete_btn = tip_button(name::DELETE, "Delete (#)");
         // What is used less is in a menu at the end, so the bar fits the reader at its narrowest.
         let more = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let forward_all_btn = menu_item("Forward the whole conversation (F)");
@@ -1233,10 +1203,10 @@ impl Ui {
 
     // ---- views & lists ---------------------------------------------------
 
-    fn set_title(&self, icon: Option<Icon>, title: impl Fn() -> String + 'static) {
+    fn set_title(&self, icon: Option<&'static str>, title: impl Fn() -> String + 'static) {
         omui::clear(&self.title_icon);
         if let Some(icon) = icon {
-            self.title_icon.append(&icon.widget());
+            self.title_icon.append(&omui::icon(icon));
         }
         self.title.set(title);
     }
@@ -2657,9 +2627,7 @@ impl Ui {
         self.label_nav.remove_all();
         for l in &labels {
             let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-            let dot = rows::color_dot(&l.color);
-            dot.add_css_class("glyph");
-            row_box.append(&dot);
+            row_box.append(&rows::color_dot(&l.color));
             let name = gtk::Label::builder()
                 .label(&l.name)
                 .xalign(0.0)

@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-# omui's dev/qa.sh for Cloudmail: runs the app, built with feature `qa`, through QA scripts (the protocol is in omui's
-# README) against dev/fake-worker's made-up mail, on a broadway display of its own with a private HOME and XDG
-# directories and no session bus. No window opens anywhere visible, nothing of the desktop this is run from is read,
-# and no real account is reached. Prints each command with its answer; fails when a command fails or GLib logs a
-# warning or a critical. Each script gets a fresh app and worker, so one script's moves are not the next one's mail.
+# Cloudmail's QA: runs the app, built with feature `qa`, through QA scripts against dev/fake-worker's made-up mail,
+# each by omui's dev/qa.sh, the one beside the omui Cargo.lock pins (the protocol is in omui's README): a broadway
+# display of its own, a private HOME and XDG directories and no session bus. No window opens anywhere visible, nothing
+# of the desktop this is run from is read, and no real account is reached. Prints each command with its answer; fails
+# when a command fails or GLib logs a warning or a critical. Each script gets a fresh app and worker, so one script's
+# moves are not the next one's mail.
 # A directory `<script>.state` beside `<script>.jsonl` is what the app finds in its state directory as it starts (a
 # draft kept from an earlier run), and a file `<script>.state-after` lists the files that must be there once it has
 # quit, one path a line, sorted, with N for each run of digits: a draft's name is the time it was made.
@@ -13,33 +14,40 @@ set -Eeuo pipefail
 #
 #   dev/qa.sh <app-binary> <script.jsonl>...
 # There is no desktop portal on the hidden display: a script answers the file chooser itself (omui's `picker`), with
-# a failure or with `attachment.txt`, a copy of dev/qa/attachment.txt put in the directory the app runs in.
+# a failure or with `attachment.txt`, which omui reads beside the script, dev/qa/attachment.txt.
 #
 #   CLOUDMAIL_QA_SHOTS=<dir>   where a script's `shot` paths are written (default: a scratch directory, removed)
 #   CLOUDMAIL_QA_JOBS=4        how many scripts run at once (default: half the processors)
 #   OMUI_QA_TIMEOUT=120        seconds before one script's run is stopped
+#   OMUI_QA_BACKTRACE=1        the app runs under gdb, which prints the backtrace of every thread of an app that crashes
 (( $# >= 2 )) || { echo "usage: dev/qa.sh <app-binary> <script.jsonl>..." >&2; exit 2; }
 app=$(realpath -- "$1")
 shift
 here=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-command -v gtk4-broadwayd >/dev/null || { echo "qa: gtk4-broadwayd is required" >&2; exit 1; }
+command -v python3 >/dev/null || { echo "qa: python3 is required (dev/fake-worker)" >&2; exit 1; }
+# rustup's cargo is often not on PATH. The packages a build has fetched: the runner is the pinned omui's own.
+cargo=${CARGO:-$(command -v cargo || echo "$HOME/.cargo/bin/cargo")}
+omui=$("$cargo" metadata --manifest-path "$here/../Cargo.toml" --locked --format-version 1 \
+    --filter-platform "$("$cargo" -vV | sed -n 's/^host: //p')" |
+  python3 -I -c 'import json, sys; print(next(p["manifest_path"] for p in json.load(sys.stdin)["packages"] if p["name"] == "omui"))')
+omui_qa=${omui%/*}/dev/qa.sh
+[[ -x $omui_qa ]] || { echo "qa: omui's runner is not at $omui_qa" >&2; exit 1; }
 
 root=""
 shots=""
 shots_root=""
 out=""
-broadway_pid=""
 worker_pid=""
-app_pid=""
+qa_pid=""
 runs=()
 stop() {
-  # Only what this script started.
+  # Only what this script started: omui's runner stops its app and display as it ends.
   local pid
-  for pid in "$app_pid" "$worker_pid" "$broadway_pid"; do
+  for pid in "$qa_pid" "$worker_pid"; do
     [[ -z $pid ]] || kill -TERM "$pid" 2>/dev/null || true
     [[ -z $pid ]] || wait "$pid" 2>/dev/null || true
   done
-  app_pid="" worker_pid="" broadway_pid=""
+  qa_pid="" worker_pid=""
   [[ -z $root ]] || rm -rf -- "$root"
   root=""
 }
@@ -48,7 +56,6 @@ finish() {
   local pid
   for pid in "${runs[@]}"; do kill -TERM "$pid" 2>/dev/null || true; done
   wait
-  [[ -z $shots ]] || rm -f -- "$shots/attachment.txt"
   [[ -z $out ]] || rm -rf -- "$out"
   [[ -z $shots_root ]] || rm -rf -- "$shots_root"
 }
@@ -62,35 +69,19 @@ else
   shots_root=$(mktemp -d /tmp/cloudmail-qa-shots.XXXXXX)
   shots=$shots_root
 fi
-# What a script's `picker` names by its bare name is found where the app runs; removed again as this ends.
-cp -- "$here/qa/attachment.txt" "$shots/attachment.txt"
 out=$(mktemp -d /tmp/cloudmail-qa-out.XXXXXX)
 
 run() {
-  local script=$1 index=$2
+  local script=$1
+  # The root omui's runner makes the app's home and XDG directories in (OMUI_QA_ROOT): seeded here, read once it ends.
   root=$(mktemp -d /tmp/cloudmail-qa.XXXXXX)
-  mkdir -p "$root"/{home,config,state,data,cache,runtime}
-  chmod 700 "$root/runtime"
+  mkdir -p "$root/state"
   local seed=${script%.jsonl}.state after=${script%.jsonl}.state-after
   [[ ! -d $seed ]] || cp -r -- "$seed/." "$root/state/"
 
   # What the app is started with, as `cloudmail open <id>` starts it.
   local args=()
   [[ ! -f ${script%.jsonl}.args ]] || mapfile -t args < "${script%.jsonl}.args"
-
-  # A display number and input port from this script's PID and the script's place, so that neither two runs at once
-  # nor two scripts one after the other share one. broadwayd listens on that port on 127.0.0.1 alone, where omui sends
-  # key presses as broadway's web page would.
-  local display=$(( 100 + ($$ * 8 + index) % 800 ))
-  local port=$(( 8080 + display ))
-  XDG_RUNTIME_DIR=$root/runtime gtk4-broadwayd --address 127.0.0.1 --port "$port" ":$display" \
-    >"$root/broadwayd.log" 2>&1 &
-  broadway_pid=$!
-  for _ in {1..50}; do
-    [[ -S $root/runtime/broadway$((display + 1)).socket ]] && break
-    kill -0 "$broadway_pid" 2>/dev/null || { cat "$root/broadwayd.log" >&2; return 1; }
-    sleep 0.1
-  done
 
   python3 "$here/fake-worker" "$root/port" &
   worker_pid=$!
@@ -100,33 +91,20 @@ run() {
   done
   [[ -s $root/port ]] || { echo "qa: the stand-in worker did not start" >&2; return 1; }
 
-  # The worker and its token come from the environment, so neither a config file nor a keyring is looked for. In the
-  # background, waited for: bash runs a trap only once the foreground command ends, and `timeout` puts the app in a
-  # process group Ctrl-C does not reach.
+  # The worker and its token come from the environment, so neither a config file nor a keyring is looked for. The app
+  # runs in the shots directory, where a `shot`'s path is written. In the background, waited for, so that a signal to
+  # this script stops the run at once.
   # Broadway has no OpenGL, and WebKit's DMA-BUF renderer warns that it fell back without it, which would fail the run;
   # WebKit's other renderer draws the same message without asking for OpenGL.
   local status=0
-  (
-    cd "$shots"
-    exec env -u WAYLAND_DISPLAY -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS -u GTK_THEME -u CLOUDMAIL_SCRIPT \
-      HOME="$root/home" XDG_CONFIG_HOME="$root/config" XDG_STATE_HOME="$root/state" XDG_DATA_HOME="$root/data" \
-      XDG_CACHE_HOME="$root/cache" XDG_RUNTIME_DIR="$root/runtime" \
-      CLOUDMAIL_API_URL="http://127.0.0.1:$(< "$root/port")" CLOUDMAIL_API_TOKEN=qa \
-      WEBKIT_DISABLE_DMABUF_RENDERER=1 GDK_BACKEND=broadway BROADWAY_DISPLAY=":$display" \
-      OMUI_QA=1 OMUI_QA_INPUT="127.0.0.1:$port" OMUI_QA_FD=3 \
-      timeout "${OMUI_QA_TIMEOUT:-120}" "$app" "${args[@]}" <"$script" 3>"$root/answers"
-  ) &
-  app_pid=$!
-  wait "$app_pid" || status=$?
-  app_pid=""
-  # The display going away ends the app with no answer; what it said is why.
-  kill -0 "$broadway_pid" 2>/dev/null || { echo "qa: broadwayd exited:" >&2; cat "$root/broadwayd.log" >&2; }
-
-  # Each command beside its answer; `quit`'s answer, or the failure that ended the run, comes last.
   echo "qa: $script"
-  grep -Ev '^[[:space:]]*(#|$)' "$script" | awk -v answers="$root/answers" '
-    { if ((getline answer < answers) > 0) { print "> " $0; print "< " answer } else { print "> " $0 " (not run)" } }
-    END { while ((getline answer < answers) > 0) print "< " answer }'
+  env -C "$shots" -u CLOUDMAIL_SCRIPT \
+    CLOUDMAIL_API_URL="http://127.0.0.1:$(< "$root/port")" CLOUDMAIL_API_TOKEN=qa WEBKIT_DISABLE_DMABUF_RENDERER=1 \
+    OMUI_QA_ROOT="$root" "$omui_qa" "$app" "$script" "${args[@]}" &
+  qa_pid=$!
+  wait "$qa_pid" || status=$?
+  qa_pid=""
+
   if (( status == 0 )) && [[ -f $after ]]; then
     diff <(cd "$root/state" && find . -type f | sed -E 's|^\./||; s/[0-9]+/N/g' | LC_ALL=C sort) "$after" \
       || { echo "qa: the state directory's files (<) are not those $after lists (>)" >&2; status=1; }
@@ -146,9 +124,9 @@ for script in "$@"; do
     trap 'exit 130' INT
     trap 'exit 143' TERM
     status=0
-    run "$(realpath -- "$script")" "$index" || status=$?
+    run "$(realpath -- "$script")" || status=$?
     stop
-    if (( status == 0 )); then echo "qa: passed"; else echo "qa: failed with status $status"; fi
+    (( status == 0 )) || echo "qa: ${script##*/} failed with status $status"
     echo "$status" > "$out/$index.status"
   ) >"$out/$index" 2>&1 &
   runs+=($!)
