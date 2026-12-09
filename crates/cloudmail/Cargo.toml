@@ -25,5 +25,5 @@ rustix = { version = "1", features = ["fs", "process"] }
 
 [dev-dependencies]
 base64.workspace = true
-zbus = "5"
+zbus.workspace = true
 tungstenite.workspace = true

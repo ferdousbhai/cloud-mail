@@ -19,4 +19,6 @@ base64.workspace = true
 tungstenite.workspace = true
 rustls.workspace = true
 webpki-roots.workspace = true
-zbus = "5"
+zbus.workspace = true
+# Stream, to wait on a keyring prompt's signal; already built for zbus.
+futures-core = "0.3"

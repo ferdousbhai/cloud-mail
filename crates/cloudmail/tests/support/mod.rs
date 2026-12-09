@@ -10,8 +10,8 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
-use zbus::object_server::ObjectServer;
-use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value as ZValue};
+use zbus::object_server::{ObjectServer, SignalEmitter};
+use zbus::{OwnedObjectPath, OwnedVariant, Variant};
 
 // ---------- the bus ----------
 
@@ -19,7 +19,7 @@ use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value as ZValue};
 pub struct Bus {
     child: Child,
     pub address: String,
-    conns: Vec<zbus::blocking::Connection>,
+    conns: Vec<zbus::Connection>,
 }
 
 impl Drop for Bus {
@@ -65,16 +65,15 @@ impl Bus {
         }
     }
 
+    /// Serves `name` on the bus. Once `block_on` returns, zbus's helper thread answers for the connection, while the
+    /// test waits on the command it runs.
     fn serve(
         &mut self,
         name: &str,
-        build: impl FnOnce(zbus::blocking::connection::Builder<'static>) -> zbus::blocking::connection::Builder<'static>,
+        build: impl FnOnce(zbus::connection::Builder<'static>) -> zbus::connection::Builder<'static>,
     ) {
-        let builder = zbus::blocking::connection::Builder::address(self.address.as_str())
-            .unwrap()
-            .name(name.to_string())
-            .unwrap();
-        self.conns.push(build(builder).build().unwrap());
+        let builder = zbus::connection::Builder::address(self.address.as_str()).name(name.to_string());
+        self.conns.push(zbus::block_on(build(builder).build()).unwrap());
     }
 }
 
@@ -100,12 +99,16 @@ struct SecretService;
 
 #[zbus::interface(name = "org.freedesktop.Secret.Service")]
 impl SecretService {
-    fn open_session(&self, algorithm: String, _input: OwnedValue) -> zbus::fdo::Result<(OwnedValue, OwnedObjectPath)> {
+    fn open_session(
+        &self,
+        algorithm: String,
+        _input: OwnedVariant,
+    ) -> zbus::fdo::Result<(OwnedVariant, OwnedObjectPath)> {
         if algorithm != "plain" {
             return Err(zbus::fdo::Error::NotSupported(algorithm));
         }
         Ok((
-            OwnedValue::try_from(ZValue::from("")).unwrap(),
+            OwnedVariant::try_from(Variant::from("")).unwrap(),
             opath("/org/freedesktop/secrets/session/s1"),
         ))
     }
@@ -135,7 +138,7 @@ impl Collection {
 
     async fn create_item(
         &self,
-        properties: HashMap<String, OwnedValue>,
+        properties: HashMap<String, OwnedVariant>,
         secret: (OwnedObjectPath, Vec<u8>, Vec<u8>, String),
         replace: bool,
         #[zbus(object_server)] server: &ObjectServer,
@@ -143,13 +146,14 @@ impl Collection {
         let label = String::try_from(properties["org.freedesktop.Secret.Item.Label"].clone()).unwrap();
         let attributes =
             HashMap::<String, String>::try_from(properties["org.freedesktop.Secret.Item.Attributes"].clone()).unwrap();
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let path = {
             let mut items = self.0.lock().unwrap();
             if replace {
                 items.retain(|s| s.attributes != attributes);
             }
-            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
-            let path = format!("{LOGIN}/i{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
+            let path = format!("{LOGIN}/i{n}");
             assert!(!label.is_empty(), "items are labelled for the keyring's own UI");
             items.push(Secret {
                 path: path.clone(),
@@ -162,13 +166,34 @@ impl Collection {
             .at(path.as_str(), Item(self.0.clone(), path.clone()))
             .await
             .unwrap();
-        (opath(&path), opath("/"))
+        // The item comes through a prompt, as the specification allows, so that the tests wait on one.
+        let prompt = format!("{SECRETS}/prompt/p{n}");
+        server.at(prompt.as_str(), Prompt(opath(&path))).await.unwrap();
+        (opath("/"), opath(&prompt))
     }
 
     #[zbus(property)]
     fn locked(&self) -> bool {
         false
     }
+}
+
+/// A prompt answered at once: `Prompt` sends `Completed` with the item it was made for.
+struct Prompt(OwnedObjectPath);
+
+#[zbus::interface(name = "org.freedesktop.Secret.Prompt")]
+impl Prompt {
+    async fn prompt(
+        &self,
+        _window_id: String,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> zbus::fdo::Result<()> {
+        Self::completed(&emitter, false, Variant::from(self.0.clone())).await?;
+        Ok(())
+    }
+
+    #[zbus(signal)]
+    async fn completed(emitter: &SignalEmitter<'_>, dismissed: bool, result: Variant<'_>) -> zbus::Result<()>;
 }
 
 struct Item(Keyring, String);
@@ -216,11 +241,9 @@ pub fn keyring(bus: &mut Bus, items: &[(&str, &str)]) -> Keyring {
     bus.serve("org.freedesktop.secrets", move |mut b| {
         b = b
             .serve_at(SECRETS, SecretService)
-            .unwrap()
-            .serve_at(LOGIN, Collection(s.clone()))
-            .unwrap();
+            .serve_at(LOGIN, Collection(s.clone()));
         for p in seeded {
-            b = b.serve_at(p.clone(), Item(s.clone(), p)).unwrap();
+            b = b.serve_at(p.clone(), Item(s.clone(), p));
         }
         b
     });

@@ -3,19 +3,21 @@
 //! can't be reached, commands that need a secret fail and say so.
 //!
 //! Items carry the attributes `application=cloudmail` and `secret=<name>` (e.g. `api_token`), in
-//! the default collection. The client keeps one bus connection and one "plain" session, since the
-//! secret only crosses the local session bus, as every other call's arguments do.
+//! the default collection. Each call opens one bus connection and one "plain" session, since the
+//! secret only crosses the local session bus, as every other call's arguments do, and runs its D-Bus
+//! work in one `zbus::block_on`, which drives that connection on the calling thread.
 //!
 //! A secret is stored as standard base64. GNOME Keyring's unencrypted keyring file writes a text
 //! secret as it is but reads it back unescaped, so a `\` or a newline in one comes back changed,
 //! or not at all, once the file is read again (gnome-keyring#158).
 
 use std::collections::HashMap;
+use std::pin::pin;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use zbus::blocking::Connection;
-use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+use futures_core::Stream;
+use zbus::{Connection, OwnedObjectPath, OwnedVariant, Variant};
 
 use crate::error::{Error, ErrorKind, Result};
 
@@ -75,161 +77,181 @@ struct Open {
 }
 
 impl Open {
-    fn new() -> zbus::Result<Open> {
-        let bus = Connection::session()?;
-        let (_, session): (OwnedValue, OwnedObjectPath) = bus
+    async fn new() -> zbus::Result<Open> {
+        let bus = Connection::session().await?;
+        let (_, session): (OwnedVariant, OwnedObjectPath) = bus
             .call_method(
                 Some(BUS_NAME),
                 SERVICE_PATH,
                 Some(SERVICE),
                 "OpenSession",
-                &("plain", Value::from("")),
-            )?
+                &("plain", Variant::from("")),
+            )
+            .await?
             .body()
             .deserialize()?;
         Ok(Open { bus, session })
     }
 
-    fn call<R>(
+    async fn call<R>(
         &self,
         path: &str,
         interface: &str,
         method: &str,
-        body: &(impl serde::Serialize + zbus::zvariant::DynamicType),
+        body: &(impl serde::Serialize + zbus::DynamicType),
     ) -> zbus::Result<R>
     where
-        R: for<'d> serde::Deserialize<'d> + zbus::zvariant::Type,
+        R: for<'d> serde::Deserialize<'d> + zbus::Type,
     {
         self.bus
-            .call_method(Some(BUS_NAME), path, Some(interface), method, body)?
+            .call_method(Some(BUS_NAME), path, Some(interface), method, body)
+            .await?
             .body()
             .deserialize()
     }
 
-    fn locked(&self, path: &str, interface: &str) -> zbus::Result<bool> {
-        let value: OwnedValue = self.call(path, "org.freedesktop.DBus.Properties", "Get", &(interface, "Locked"))?;
-        Ok(bool::try_from(value)?)
+    async fn locked(&self, path: &str, interface: &str) -> zbus::Result<bool> {
+        let value: OwnedVariant = self
+            .call(path, "org.freedesktop.DBus.Properties", "Get", &(interface, "Locked"))
+            .await?;
+        bool::try_from(value)
     }
 
     /// Runs the prompt at `path` ("/": none) and waits for its `Completed`.
-    fn prompt(&self, path: &OwnedObjectPath) -> zbus::Result<Option<OwnedValue>> {
+    async fn prompt(&self, path: &OwnedObjectPath) -> zbus::Result<Option<OwnedVariant>> {
         if path.as_str() == "/" {
             return Ok(None);
         }
-        let prompt = zbus::blocking::proxy::Builder::<zbus::blocking::Proxy<'_>>::new(&self.bus)
-            .destination(BUS_NAME)?
-            .path(path.as_str())?
-            .interface(PROMPT)?
+        let prompt = zbus::proxy::Builder::<zbus::Proxy<'_>>::new(&self.bus)
+            .destination(BUS_NAME)
+            .path(path.as_str())
+            .interface(PROMPT)
             .cache_properties(zbus::proxy::CacheProperties::No)
-            .build()?;
+            .build()
+            .await?;
         // Listening before asking: the answer can come at once.
-        let mut completed = prompt.receive_signal("Completed")?;
-        prompt.call_method("Prompt", &("",))?;
-        let message = completed
-            .next()
+        let mut completed = pin!(prompt.receive_signal("Completed").await?);
+        prompt.call_method("Prompt", &("",)).await?;
+        let message = std::future::poll_fn(|cx| completed.as_mut().poll_next(cx))
+            .await
             .ok_or_else(|| failure("the keyring prompt went away"))?;
-        let (dismissed, result): (bool, OwnedValue) = message.body().deserialize()?;
+        let (dismissed, result): (bool, OwnedVariant) = message.body().deserialize()?;
         if dismissed {
             return Err(failure("the keyring prompt was dismissed"));
         }
         Ok(Some(result))
     }
 
-    fn unlock(&self, path: &OwnedObjectPath) -> zbus::Result<()> {
+    async fn unlock(&self, path: &OwnedObjectPath) -> zbus::Result<()> {
         let (_, prompt): (Vec<OwnedObjectPath>, OwnedObjectPath) =
-            self.call(SERVICE_PATH, SERVICE, "Unlock", &(vec![path],))?;
-        self.prompt(&prompt)?;
+            self.call(SERVICE_PATH, SERVICE, "Unlock", &(vec![path],)).await?;
+        self.prompt(&prompt).await?;
         Ok(())
     }
 
     /// The collection with the `default` alias, made if there is none.
-    fn default_collection(&self) -> zbus::Result<OwnedObjectPath> {
-        let path: OwnedObjectPath = self.call(SERVICE_PATH, SERVICE, "ReadAlias", &(DEFAULT_ALIAS,))?;
+    async fn default_collection(&self) -> zbus::Result<OwnedObjectPath> {
+        let path: OwnedObjectPath = self.call(SERVICE_PATH, SERVICE, "ReadAlias", &(DEFAULT_ALIAS,)).await?;
         if path.as_str() != "/" {
             return Ok(path);
         }
-        let properties = HashMap::from([("org.freedesktop.Secret.Collection.Label", Value::from(DEFAULT_LABEL))]);
-        let (path, prompt): (OwnedObjectPath, OwnedObjectPath) =
-            self.call(SERVICE_PATH, SERVICE, "CreateCollection", &(properties, DEFAULT_ALIAS))?;
-        match self.prompt(&prompt)? {
-            Some(made) => Ok(OwnedObjectPath::try_from(made)?),
+        let properties = HashMap::from([("org.freedesktop.Secret.Collection.Label", Variant::from(DEFAULT_LABEL))]);
+        let (path, prompt): (OwnedObjectPath, OwnedObjectPath) = self
+            .call(SERVICE_PATH, SERVICE, "CreateCollection", &(properties, DEFAULT_ALIAS))
+            .await?;
+        match self.prompt(&prompt).await? {
+            Some(made) => OwnedObjectPath::try_from(made),
             None => Ok(path),
         }
     }
 
-    fn search(&self, collection: &str, attributes: &HashMap<&str, String>) -> zbus::Result<Vec<OwnedObjectPath>> {
-        self.call(collection, COLLECTION, "SearchItems", &(attributes,))
+    async fn search(&self, collection: &str, attributes: &HashMap<&str, String>) -> zbus::Result<Vec<OwnedObjectPath>> {
+        self.call(collection, COLLECTION, "SearchItems", &(attributes,)).await
     }
 }
 
 /// The secret stored under `name`, if any.
 pub fn get(name: &str) -> Result<Option<String>> {
-    let k = Open::new().map_err(unavailable)?;
-    let stored = (|| -> zbus::Result<_> {
-        let Some(item) = k
-            .search(&k.default_collection()?, &attributes(name))?
-            .into_iter()
-            .next()
-        else {
-            return Ok(None);
-        };
-        if k.locked(&item, ITEM)? {
-            k.unlock(&item)?;
+    zbus::block_on(async {
+        let k = Open::new().await.map_err(unavailable)?;
+        let stored = async {
+            let Some(item) = k
+                .search(&k.default_collection().await?, &attributes(name))
+                .await?
+                .into_iter()
+                .next()
+            else {
+                return Ok(None);
+            };
+            if k.locked(&item, ITEM).await? {
+                k.unlock(&item).await?;
+            }
+            let (_, _, value, _): Secret = k.call(&item, ITEM, "GetSecret", &(&k.session,)).await?;
+            zbus::Result::Ok(Some((item, value)))
         }
-        let (_, _, value, _): Secret = k.call(&item, ITEM, "GetSecret", &(&k.session,))?;
-        Ok(Some((item, value)))
-    })()
-    .map_err(unavailable)?;
-    let Some((item, value)) = stored else { return Ok(None) };
-    if let Some(secret) = decode(&value) {
-        return Ok(Some(secret));
-    }
-    let Some(secret) = legacy_raw(&value) else {
-        return Err(Error::new(
-            ErrorKind::Config,
-            format!("the keyring's cloudmail {name} isn't base64, as cloudmail stores it; set it again"),
-        ));
-    };
-    // Store it as base64 in place (label and attributes stay); if that fails it is still usable now.
-    let encoded = (&k.session, Vec::<u8>::new(), encode(&secret), CONTENT_TYPE);
-    let _: zbus::Result<()> = k.call(&item, ITEM, "SetSecret", &(encoded,));
-    Ok(Some(secret))
+        .await
+        .map_err(unavailable)?;
+        let Some((item, value)) = stored else { return Ok(None) };
+        if let Some(secret) = decode(&value) {
+            return Ok(Some(secret));
+        }
+        let Some(secret) = legacy_raw(&value) else {
+            return Err(Error::new(
+                ErrorKind::Config,
+                format!("the keyring's cloudmail {name} isn't base64, as cloudmail stores it; set it again"),
+            ));
+        };
+        // Store it as base64 in place (label and attributes stay); if that fails it is still usable now.
+        let encoded = (&k.session, Vec::<u8>::new(), encode(&secret), CONTENT_TYPE);
+        let _: zbus::Result<()> = k.call(&item, ITEM, "SetSecret", &(encoded,)).await;
+        Ok(Some(secret))
+    })
 }
 
 /// Stores (or replaces) the secret `name`.
 pub fn set(name: &str, label: &str, secret: &str) -> Result<()> {
-    let k = Open::new().map_err(unavailable)?;
-    (|| -> zbus::Result<_> {
-        let collection = k.default_collection()?;
-        if k.locked(&collection, COLLECTION)? {
-            k.unlock(&collection)?;
+    zbus::block_on(async {
+        let k = Open::new().await.map_err(unavailable)?;
+        async {
+            let collection = k.default_collection().await?;
+            if k.locked(&collection, COLLECTION).await? {
+                k.unlock(&collection).await?;
+            }
+            let properties = HashMap::from([
+                ("org.freedesktop.Secret.Item.Label", Variant::from(label.to_string())),
+                (
+                    "org.freedesktop.Secret.Item.Attributes",
+                    Variant::from(attributes(name)),
+                ),
+            ]);
+            let secret = (&k.session, Vec::<u8>::new(), encode(secret), CONTENT_TYPE);
+            let (_, prompt): (OwnedObjectPath, OwnedObjectPath) = k
+                .call(&collection, COLLECTION, "CreateItem", &(properties, secret, true))
+                .await?;
+            k.prompt(&prompt).await?;
+            zbus::Result::Ok(())
         }
-        let properties = HashMap::from([
-            ("org.freedesktop.Secret.Item.Label", Value::from(label.to_string())),
-            ("org.freedesktop.Secret.Item.Attributes", Value::from(attributes(name))),
-        ]);
-        let secret = (&k.session, Vec::<u8>::new(), encode(secret), CONTENT_TYPE);
-        let (_, prompt): (OwnedObjectPath, OwnedObjectPath) =
-            k.call(&collection, COLLECTION, "CreateItem", &(properties, secret, true))?;
-        k.prompt(&prompt)?;
-        Ok(())
-    })()
-    .map_err(unavailable)
+        .await
+        .map_err(unavailable)
+    })
 }
 
 /// Removes the secret `name`; whether there was one.
 pub fn delete(name: &str) -> Result<bool> {
-    let k = Open::new().map_err(unavailable)?;
-    (|| -> zbus::Result<_> {
-        let mut any = false;
-        for item in k.search(&k.default_collection()?, &attributes(name))? {
-            let prompt: OwnedObjectPath = k.call(&item, ITEM, "Delete", &())?;
-            k.prompt(&prompt)?;
-            any = true;
+    zbus::block_on(async {
+        let k = Open::new().await.map_err(unavailable)?;
+        async {
+            let mut any = false;
+            for item in k.search(&k.default_collection().await?, &attributes(name)).await? {
+                let prompt: OwnedObjectPath = k.call(&item, ITEM, "Delete", &()).await?;
+                k.prompt(&prompt).await?;
+                any = true;
+            }
+            zbus::Result::Ok(any)
         }
-        Ok(any)
-    })()
-    .map_err(unavailable)
+        .await
+        .map_err(unavailable)
+    })
 }
 
 #[cfg(test)]
