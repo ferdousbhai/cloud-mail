@@ -160,8 +160,10 @@ for (const [subject, labels] of [
   await owner("POST", `/api/threads/${threadOf(subject)}/labels`, { add: labels });
 for (const subject of ["Trail map for Saturday", "Quote for the kitchen"]) await owner("POST", `/api/threads/${threadOf(subject)}/star`, { starred: true });
 
-// A draft.
+// A draft, and a reply waiting in Drafts, which marks its conversation.
 await owner("POST", "/api/drafts", { to: ["Sam Okafor <sam@okafor.example>"], subject: "Gear list", text: "Headlamp, two litres of water, the good map…" });
+const club = db.query("SELECT id, from_email FROM messages WHERE thread_id = ? ORDER BY date DESC LIMIT 1").get(threadOf("Book club: next pick")) as { id: string; from_email: string };
+await owner("POST", "/api/drafts", { to: [club.from_email], subject: "Re: Book club: next pick", text: "Count me in. I'll bring the second copy.", reply_to_message_id: club.id });
 
 Bun.serve({
   port,

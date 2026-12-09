@@ -70,6 +70,7 @@ senders are blocked everywhere. Replying to / emailing someone approves them.
   "has_attachments": false,
   "last_at": 1727600000000,
   "starred": false,
+  "has_draft": false,        // a draft answering one of its messages waits in Drafts (not one being sent)
   "labels": [Label]          // the user's labels on it, by name
 }
 

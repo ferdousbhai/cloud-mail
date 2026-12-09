@@ -62,7 +62,7 @@ function viewWhere(view: View): string {
 }
 
 // A function, not a constant: api.ts imports this module, so its constants are not there yet when this one loads.
-const pileSelect = () => `SELECT ${THREAD_COLUMNS.replace(/(\w+)/g, "t.$1")}, s.category, t.reply_later, t.set_aside, t.snoozed_until,
+const pileSelect = () => `SELECT ${THREAD_COLUMNS}, s.category, t.reply_later, t.set_aside, t.snoozed_until,
   MAX(t.last_at, CASE WHEN t.snoozed_until IS NOT NULL AND t.snoozed_until <= ?1 THEN t.snoozed_until ELSE 0 END) AS sort_at
   FROM threads t LEFT JOIN senders s ON s.user_id = t.user_id AND s.email = t.sender_email`;
 

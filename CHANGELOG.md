@@ -5,6 +5,12 @@ What changed since the last release, for its notes: the notes themselves are the
 
 ## Unreleased
 
+- A conversation with a reply waiting in Drafts says *Draft* in the list, in the desktop app and the web client,
+  and its JSON has `has_draft: true` (`cloudmail inbox`, `search` and every list; the CLI's text marks it `✎
+  draft`). The worker works it out from the drafts that answer a message of the thread; a draft in its undo window
+  no longer counts. The app's list is read again when a draft is saved, sent or discarded, and the browser's when a
+  reply is kept or discarded.
+
 - Sending limits: each user, the admin included, may send at most 50 messages an hour and 300 a day, so a runaway
   script or agent, or a leaked token, can't send much from your domains before you notice. The worker counts what
   they sent in the last hour and day before every send (`POST /api/send`, a draft sent, a send after the web's undo

@@ -4,7 +4,7 @@
     fake-worker <port-file>
 
 Listens on a free port of 127.0.0.1, writes the port to <port-file>, and answers what the app reads: the admin's
-token, four boxes of threads, a waiting sender, one more user, a draft, two labels. Writes (move, read, send, invite) are
+token, four boxes of threads (one with a reply waiting in Drafts), a waiting sender, one more user, a draft, two labels. Writes (move, read, send, invite) are
 accepted and forgotten, but for the drafts, which are kept, changed, sent and deleted as the worker's are, and stars and
 labels, which are kept on the threads. A draft made with `forward_message_id` or `forward_thread_id` quotes what it
 forwards as the worker does, and carries its files.
@@ -44,6 +44,7 @@ def thread(n, folder, who, subject, snippet, **more):
         "last_at": NOW - n * 5 * HOUR,
         "starred": more.get("starred", False),
         "labels": more.get("labels", []),
+        "has_draft": more.get("draft", False),
     }
 
 
@@ -60,7 +61,7 @@ THREADS = [
            starred=True, labels=[LABELS[0]]),
     thread(2, "inbox", PRESS, "Autumn catalogue", "New titles this season, and a reading at the shop on the 14th.", unread=True),
     thread(3, "inbox", address("Ines Duarte", "ines@example.net"), "Re: invoice 2291", "Paid this morning, thank you. The receipt is attached.", attachments=True, to="billing@example.org",
-           labels=[LABELS[1]]),
+           labels=[LABELS[1]], draft=True),
     thread(4, "inbox", address(None, "noreply@railway.example"), "Your ticket to Halden", "Coach 4, seat 61. Departs 08:12 from platform 3."),
     thread(5, "inbox", address("Mika Lindqvist", "mika@example.com"), "", "Can you send me the photos from the lake when you have a minute?"),
     thread(6, "archive", SAM, "Boots", "They fit. Thanks for the tip about the wider last.", starred=True, labels=[LABELS[0]]),

@@ -867,7 +867,8 @@ Write without sending. Asked to write, draft or prepare a message, save a draft;
     cloudmail draft delete <draft-id> --yes
 
 A draft is kept in your worker, and the desktop app lists it under Drafts, where it opens in the composer to
-change, send or discard. `draft create` takes `compose`'s flags (`--to` and `--subject` may wait), `draft edit`
+change, send or discard. A thread whose `has_draft` is true has a reply waiting there (the draft's `thread_id` is
+that thread's ID): edit that draft rather than writing another. `draft create` takes `compose`'s flags (`--to` and `--subject` may wait), `draft edit`
 any of them: `--to`, `--cc` and `--bcc` replace the list (`""` clears it), `-m` replaces the whole text,
 `--attach` adds a file and `--detach <name>` removes one. A worker older than this cloudmail keeps no drafts:
 `worker_outdated`, until `cloudmail setup` updates it.

@@ -160,7 +160,7 @@ async function api(path, { method = "GET", body } = {}) {
 // ---------- state ----------
 
 /** @typedef {{id: string, name: string, color: string, threads?: number, unread?: number}} Label */
-/** @typedef {{id: string, subject: string, folder: string, snippet: string, from: {name: string, email: string}, to_address: string, message_count: number, unread: boolean, has_attachments: boolean, last_at: number, starred?: boolean, labels?: Label[], category?: string, reply_later?: boolean, set_aside?: boolean, snoozed_until?: number|null, sort_at?: number}} Thread */
+/** @typedef {{id: string, subject: string, folder: string, snippet: string, from: {name: string, email: string}, to_address: string, message_count: number, unread: boolean, has_attachments: boolean, last_at: number, starred?: boolean, has_draft?: boolean, labels?: Label[], category?: string, reply_later?: boolean, set_aside?: boolean, snoozed_until?: number|null, sort_at?: number}} Thread */
 
 const VIEWS = {
   imbox: { title: "Imbox", icon: "imbox", path: "/" },
@@ -449,6 +449,7 @@ function threadRow(t) {
     h(
       "div",
       { class: "when" },
+      t.has_draft ? h("span", { class: "draft-mark", title: "A reply waits in Drafts" }, "Draft") : null,
       t.starred ? h("span", { class: "starred", title: "Starred" }, icon("star")) : null,
       t.has_attachments ? icon("clip") : null,
       when(S.view === "snoozed" && t.snoozed_until ? t.snoozed_until : sortKey(t)),
@@ -1638,7 +1639,8 @@ function closeCompose() {
       .then(() => {
         toast("Kept in Drafts.");
         loadCounts();
-        if (S.view === "drafts") loadList();
+        // A reply kept marks its conversation in the list.
+        if (S.view === "drafts" || c.reply_to_message_id) loadList();
       })
       .catch((e) => toast(`The draft couldn't be saved: ${e.message}`, { bad: true }));
   } else if (c.forward && !c.edited && c.id) {
@@ -1662,7 +1664,7 @@ async function discard() {
   if (c.id) await api(`/api/drafts/${c.id}`, { method: "DELETE" }).catch(() => {});
   toast("Draft discarded.");
   loadCounts();
-  if (S.view === "drafts") loadList();
+  if (S.view === "drafts" || c.reply_to_message_id) loadList();
 }
 
 async function send() {

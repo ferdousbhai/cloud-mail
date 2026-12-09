@@ -56,6 +56,7 @@ export interface ThreadRow {
   last_at: number;
   last_sent_at: number | null;
   starred: number;
+  has_draft: number;
 }
 
 interface MessageRow {
@@ -90,8 +91,14 @@ interface AttachmentRow {
   r2_key: string;
 }
 
-export const THREAD_COLUMNS = `id, subject, folder, snippet, from_name, from_email, to_address, message_count, unread,
-  has_attachments, last_at, last_sent_at, starred`;
+/**
+ * A thread's columns, for a query on `threads t`. `has_draft`: a draft answers one of its messages and waits (one
+ * whose undo window is running, or that is going out, is no longer waiting).
+ */
+export const THREAD_COLUMNS = `t.id, t.subject, t.folder, t.snippet, t.from_name, t.from_email, t.to_address, t.message_count,
+  t.unread, t.has_attachments, t.last_at, t.last_sent_at, t.starred,
+  EXISTS (SELECT 1 FROM drafts d JOIN messages dm ON dm.id = d.reply_to_message_id
+    WHERE d.user_id = t.user_id AND dm.thread_id = t.id AND d.send_at IS NULL) AS has_draft`;
 
 export function threadSummary(t: ThreadRow) {
   return {
@@ -106,6 +113,7 @@ export function threadSummary(t: ThreadRow) {
     has_attachments: !!t.has_attachments,
     last_at: t.last_at,
     starred: !!t.starred,
+    has_draft: !!t.has_draft,
     // Filled in by withLabels.
     labels: [] as { id: string; name: string; color: string }[],
   };
@@ -349,7 +357,7 @@ async function listThreads(env: Env, u: Caller, url: URL): Promise<Response> {
     const match = ftsQuery(q);
     if (!match) return json({ threads: [] });
     rows = await env.DB.prepare(
-      `SELECT ${THREAD_COLUMNS} FROM threads WHERE user_id = ? AND folder != 'blocked' AND last_at < ? AND last_at > ? ${unread} AND id IN (
+      `SELECT ${THREAD_COLUMNS} FROM threads t WHERE user_id = ? AND folder != 'blocked' AND last_at < ? AND last_at > ? ${unread} AND id IN (
          SELECT m.thread_id FROM messages_fts f JOIN messages m ON m.rowid = f.rowid WHERE messages_fts MATCH ? AND m.user_id = ?
        ) ORDER BY last_at DESC LIMIT ?`,
     )
@@ -357,7 +365,7 @@ async function listThreads(env: Env, u: Caller, url: URL): Promise<Response> {
       .all<ThreadRow>();
   } else if (folder === "sent") {
     rows = await env.DB.prepare(
-      `SELECT ${THREAD_COLUMNS} FROM threads WHERE user_id = ? AND last_sent_at IS NOT NULL AND last_sent_at < ? AND last_sent_at > ?
+      `SELECT ${THREAD_COLUMNS} FROM threads t WHERE user_id = ? AND last_sent_at IS NOT NULL AND last_sent_at < ? AND last_sent_at > ?
        ${unread} ORDER BY last_sent_at DESC LIMIT ?`,
     )
       .bind(u.id, before, since, limit)
@@ -366,7 +374,7 @@ async function listThreads(env: Env, u: Caller, url: URL): Promise<Response> {
   } else if (folder === "all" || ["inbox", "archive", "screener", "blocked"].includes(folder)) {
     const [where, binds] = folder === "all" ? ["folder != 'blocked'", []] : ["folder = ?", [folder]];
     rows = await env.DB.prepare(
-      `SELECT ${THREAD_COLUMNS} FROM threads WHERE user_id = ? AND ${where} AND last_at < ? AND last_at > ?
+      `SELECT ${THREAD_COLUMNS} FROM threads t WHERE user_id = ? AND ${where} AND last_at < ? AND last_at > ?
        ${unread} ORDER BY last_at DESC LIMIT ?`,
     )
       .bind(u.id, ...binds, before, since, limit)
@@ -679,7 +687,7 @@ export async function handleApi(req: Request, env: Env, ctx?: ExecutionContext, 
   if ((m = path.match(/^\/api\/threads\/([\w-]+)$/))) {
     const id = m[1];
     if (method === "GET") {
-      const t = await env.DB.prepare(`SELECT ${THREAD_COLUMNS} FROM threads WHERE id = ? AND user_id = ?`).bind(id, u.id).first<ThreadRow>();
+      const t = await env.DB.prepare(`SELECT ${THREAD_COLUMNS} FROM threads t WHERE id = ? AND user_id = ?`).bind(id, u.id).first<ThreadRow>();
       if (!t) return error("not found", 404);
       const [thread] = await withLabels(env, u.id, [threadSummary(t)]);
       return json({ thread, messages: await loadMessages(env, "thread_id = ?", [id]) });

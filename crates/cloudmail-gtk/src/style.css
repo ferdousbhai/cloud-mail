@@ -42,6 +42,8 @@ button.glyph { font-size: 1.15em; }
 .snippet, .time { color: @om_dim_text; }
 .time { font-size: 0.9em; }
 .threadlist .star { color: @om_accent; }
+/* A conversation with a reply waiting in Drafts. */
+.threadlist .draft-mark { color: @om_accent; font-size: 0.85em; font-weight: bold; }
 /* A label on a conversation: its colour's dot and its name, in a small tag. */
 .label-chip {
   border: 1px solid alpha(@om_border, 0.6);

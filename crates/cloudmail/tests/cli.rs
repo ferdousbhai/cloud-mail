@@ -348,6 +348,33 @@ fn inbox_envelope_and_selectors() {
 }
 
 #[test]
+fn a_thread_with_a_draft_waiting_says_so() {
+    let m = mock(|r| {
+        if r.method == "GET" && r.path.starts_with("/api/threads?") {
+            let mut waiting = thread_summary("t_1", "inbox", 1000);
+            waiting["has_draft"] = json!(true);
+            // t_2 is as a worker from before the mark sends it: without one.
+            return ok(json!({ "threads": [waiting, thread_summary("t_2", "inbox", 900)] }));
+        }
+        default_handler(r)
+    });
+    let v = json_out(&cloudmail(&m, &["inbox"], None));
+    assert_eq!(
+        (&v["data"][0]["has_draft"], &v["data"][1]["has_draft"]),
+        (&json!(true), &json!(false))
+    );
+    let text = String::from_utf8(cloudmail(&m, &["inbox", "--styled"], None).stdout).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(
+        lines[0].contains("Subject t_1") && lines[0].contains("✎ draft"),
+        "{text}"
+    );
+    assert!(!lines[1].contains("draft"), "{text}");
+    let table = String::from_utf8(cloudmail(&m, &["inbox", "--markdown"], None).stdout).unwrap();
+    assert!(table.contains("**Subject t\\_1** (draft waiting)"), "{table}");
+}
+
+#[test]
 fn thread_read_strips_html_and_flags_dmarc() {
     let m = mock(default_handler);
     let v = json_out(&cloudmail(&m, &["thread", "read", "t_1"], None));

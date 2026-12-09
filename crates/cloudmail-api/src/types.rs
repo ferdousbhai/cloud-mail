@@ -45,6 +45,8 @@ pub struct ThreadSummary {
     pub last_at: i64,
     /// Starred (a worker from before stars says nothing, read as not).
     pub starred: bool,
+    /// A draft answering one of its messages waits in Drafts (a worker from before says nothing, read as not).
+    pub has_draft: bool,
     /// The user's labels on it, by name.
     pub labels: Vec<Label>,
 }

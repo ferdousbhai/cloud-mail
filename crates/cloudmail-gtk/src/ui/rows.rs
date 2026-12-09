@@ -66,6 +66,11 @@ pub fn thread_row(t: &ThreadSummary, sent_view: bool, default_email: Option<&str
     let sender = label(&who, "sender");
     sender.set_hexpand(true);
     top.append(&sender);
+    if t.has_draft {
+        let draft = label(&tr("Draft"), "draft-mark");
+        draft.set_tooltip_text(Some(&tr("A reply waits in Drafts")));
+        top.append(&draft);
+    }
     if t.starred {
         let star = label("★", "star");
         star.set_tooltip_text(Some(&tr("Starred")));

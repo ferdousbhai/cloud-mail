@@ -266,7 +266,8 @@ what you name changes), `draft send` and `draft delete` do the rest. It is how a
 you to read, change and send. A draft is kept in your worker, which needs to have been updated since
 drafts were added (run `cloudmail setup` again; until then the draft commands say so). In the app every draft is
 under Drafts (`5`): Enter opens one in a compose window, where Send sends it and Discard deletes it, and a message
-you close with Save draft goes there, with its attached files.
+you close with Save draft goes there, with its attached files. A conversation with a reply waiting in Drafts says
+*Draft* in the list, in the app and the browser (`has_draft` in the CLI's JSON).
 
 Desktop keys (`?` or `F1` lists them in the app). The single keys do nothing while you type in the search field:
 

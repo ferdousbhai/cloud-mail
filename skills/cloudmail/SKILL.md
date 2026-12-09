@@ -148,7 +148,9 @@ IDs: threads `t_…`, messages `m_…`, attachments `a_…`, drafts `d_…`. Tim
 `--message-file f` or stdin (`-m -`).
 
 Drafts are kept in the worker. The user finds every draft under Drafts in the Cloudmail window, where it
-opens in the composer to change, send or discard.
+opens in the composer to change, send or discard. A thread with `has_draft: true` (in `inbox`, `search`, …) already
+has a reply waiting there: find it in `draft list` by its `thread_id` and change that one (`draft edit`) rather
+than writing a second.
 
 To put one thread or draft in front of the user, `cloudmail open <id>` shows it in the Cloudmail window (a
 draft in the composer); it reads nothing back.

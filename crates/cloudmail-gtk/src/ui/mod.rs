@@ -1741,8 +1741,9 @@ impl Ui {
     }
 
     /// A draft was saved, sent or deleted: Drafts is read again if it is on show.
+    /// A draft was saved, sent or deleted: Drafts lists it, and another list marks the conversations it answers.
     pub fn drafts_changed(self: &Rc<Self>) {
-        if self.view.get() == View::Drafts {
+        if self.view.get() != View::Screener {
             self.load_list(true);
         }
     }
@@ -2428,9 +2429,7 @@ impl Ui {
         {
             self.open_thread(thread_id, true);
         }
-        if matches!(self.view.get(), View::Sent | View::Inbox) {
-            self.load_list(true);
-        }
+        // The list on show again: Sent and the Inbox have the message, and a sent draft marks nothing any more.
         self.drafts_changed();
     }
 

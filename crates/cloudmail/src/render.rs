@@ -77,6 +77,9 @@ pub fn threads(list: &[ThreadSummary], show_folder: bool) -> String {
             if t.message_count > 1 {
                 subject.push_str(&format!(" ({})", t.message_count));
             }
+            if t.has_draft {
+                subject.push_str(" ✎ draft");
+            }
             let folder = if show_folder {
                 pad(&clean_line(&t.folder), folder_w)
             } else {
@@ -173,6 +176,9 @@ pub fn threads_markdown(list: &[ThreadSummary]) -> String {
         }
         if t.message_count > 1 {
             subject.push_str(&format!(" ({})", t.message_count));
+        }
+        if t.has_draft {
+            subject.push_str(" (draft waiting)");
         }
         if t.starred {
             subject = format!("★ {subject}");
