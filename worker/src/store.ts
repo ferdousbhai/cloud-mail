@@ -41,7 +41,22 @@ export interface NewMessage {
   existingThreadFolder?: (current: Folder) => Folder;
   /** Whether the message may join the thread its In-Reply-To/References match; otherwise it starts one. */
   joinThread?: (thread: ThreadRef) => boolean;
+  /**
+   * When its headers match no thread it may join, whether it may join a recent one by its subject (see
+   * findThreadsBySubject): incoming mail from a person, never a list's or a machine's.
+   */
+  joinBySubject?: boolean;
 }
+
+/** A subject without the Re:, Fwd:, Fw:, AW: and SV: in front of it, however many, and without the space around it. */
+export function normalizeSubject(subject: string): string {
+  return subject.replace(/^\s*((re|fwd?|aw|sv)\s*:\s*)+/i, "").trim();
+}
+
+/** How recent a thread's last message must be for mail to join it by subject alone. */
+const SUBJECT_WINDOW_MS = 7 * 24 * 3_600_000;
+/** A subject shorter than this ("Hi", "Test", "Help") says too little to thread by. */
+const MIN_SUBJECT_CHARS = 5;
 
 export async function senderStatus(env: Env, userId: string, email: string): Promise<SenderStatus | null> {
   const row = await env.DB.prepare("SELECT status FROM senders WHERE user_id = ? AND email = ?")
@@ -70,6 +85,30 @@ async function findThreadsByMessageIds(env: Env, userId: string, ids: string[]):
   return rows.results.map(({ id, folder, sender_email }) => ({ id, folder, sender_email }));
 }
 
+/**
+ * Threads a message whose headers match none may join instead, most recent first: the same user's, to the same mailbox,
+ * with a message in the last 7 days, the same subject once Re:/Fwd: are gone (case ignored),
+ * and the sender among the people in it (who wrote a message in it or was sent one). None for a short or missing
+ * subject. Gmail threads this way, for replies from clients that drop In-Reply-To and References.
+ */
+async function findThreadsBySubject(env: Env, msg: NewMessage): Promise<ThreadRef[]> {
+  const subject = normalizeSubject(msg.subject);
+  if ([...subject].length < MIN_SUBJECT_CHARS || subject.toLowerCase() === "(no subject)" || !msg.envelopeTo) return [];
+  const rows = await env.DB.prepare(
+    `SELECT t.id, t.folder, t.sender_email FROM threads t
+     WHERE t.user_id = ?1 AND t.last_at > ?2 AND t.to_address = ?3
+       AND lower(t.subject) = ?4
+       AND EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id AND (m.from_email = ?5
+         OR EXISTS (SELECT 1 FROM json_each(m.to_json) j WHERE lower(json_extract(j.value, '$.email')) = ?5)
+         OR EXISTS (SELECT 1 FROM json_each(m.cc_json) j WHERE lower(json_extract(j.value, '$.email')) = ?5)))
+     ORDER BY t.last_at DESC LIMIT 5`,
+  )
+    // lower() folds only ASCII letters, so only those are folded here.
+    .bind(msg.userId, Date.now() - SUBJECT_WINDOW_MS, msg.envelopeTo, subject.replace(/[A-Z]+/g, (c) => c.toLowerCase()), msg.from.email)
+    .all<ThreadRef>();
+  return rows.results;
+}
+
 export async function storeMessage(env: Env, msg: NewMessage): Promise<{ id: string; threadId: string }> {
   const id = newId("m");
   const now = Date.now();
@@ -84,6 +123,11 @@ export async function storeMessage(env: Env, msg: NewMessage): Promise<{ id: str
     // The newest referenced thread this message may join; a reply-all that also references a
     // newcomer's separate Screener thread still joins the conversation it belongs to.
     const candidates = await findThreadsByMessageIds(env, msg.userId, ids.filter((x): x is string => !!x));
+    thread = candidates.find((t) => !msg.joinThread || msg.joinThread(t)) ?? null;
+  }
+  if (!thread && msg.joinBySubject) {
+    // The same checks as a reply by its headers: the Screener's say stands.
+    const candidates = await findThreadsBySubject(env, msg);
     thread = candidates.find((t) => !msg.joinThread || msg.joinThread(t)) ?? null;
   }
 
@@ -154,7 +198,7 @@ export async function storeMessage(env: Env, msg: NewMessage): Promise<{ id: str
     );
   } else {
     threadId = newId("t");
-    const subject = msg.subject.replace(/^((re|fwd?|aw|sv)\s*:\s*)+/i, "").trim() || "(no subject)";
+    const subject = normalizeSubject(msg.subject) || "(no subject)";
     // A thread shows the other party: the sender, or for one you start, who you wrote to.
     const party = msg.outgoing ? (msg.to[0] ?? msg.cc[0] ?? msg.from) : msg.from;
     stmts.push(

@@ -5,6 +5,13 @@ What changed since the last release, for its notes: the notes themselves are the
 
 ## Unreleased
 
+- A reply whose In-Reply-To and References are gone (some clients and forwarders drop them) joins its conversation by
+  subject: a thread to the same mailbox with a message in the last 7 days, the same subject once every `Re:`, `Fwd:`,
+  `Fw:`, `AW:` and `SV:` is gone (case ignored), and the sender already in it. Never for a subject under 5
+  characters, and never for a list's or a machine's mail (`List-Id`, `List-Unsubscribe`, `Auto-Submitted`,
+  `Precedence: bulk`…), so next month's "Invoice" still starts its own. The Screener decides as for any reply: a
+  sender still waiting only adds to their own Screener thread.
+
 - Reply notes per mailbox: free text (tone, a signature, standard answers) that an agent reads and follows before it
   drafts a reply. `cloudmail mailbox set <address> --reply-notes "…"` sets them (`-` reads stdin, `""` clears),
   `mailbox list` shows which addresses have some, and `cloudmail thread read` gives those of the thread's mailbox as

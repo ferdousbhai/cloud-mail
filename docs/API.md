@@ -43,6 +43,12 @@ A reply only joins an existing thread (by In-Reply-To/References) when its sende
 or anyone not blocked on a direct mailbox, and verified) and the thread is either their own or
 already in your Inbox/Archive. A sender still in the Screener keeps adding to their own Screener thread.
 Anything else starts a new thread, so no mail hides inside another sender's Screener or Blocked thread.
+A message whose In-Reply-To/References match no thread it may join (some clients and forwarders drop them) joins by
+subject instead, on the same terms: a thread of yours to the same mailbox, with a message in the last 7 days, the
+same subject once every leading `Re:`, `Fwd:`, `Fw:`, `AW:` and `SV:` is gone (case ignored), and the sender already
+in it (they wrote a message in it, or one was sent to or copied to them). Never for a subject shorter than 5
+characters or none, and never for a list's or a machine's mail (`List-Id`, `List-Unsubscribe`, `Auto-Submitted`
+other than `no`, or `Precedence: bulk|list|junk|auto_reply`): next month's "Invoice" starts its own thread.
 A message that arrives more than once (one copy per recipient mailbox, or directly and via a list) is
 stored once. If a later copy would have gone to the Inbox while the stored one waits in the Screener,
 the thread moves to the Inbox, provided both copies are verified and the later copy is from the same

@@ -32,6 +32,7 @@ that fails:
 - claiming to come from one of your own addresses goes to Blocked.
 
 The same rules stop a sender who is still waiting from slipping into a conversation in your Inbox:
-until you say yes, their mail only adds to their own Screener thread.
+until you say yes, their mail only adds to their own Screener thread. That holds for a reply joined by its subject
+(when its headers name no conversation) too.
 
 A domain with no working SPF or DKIM therefore waits in the Screener every time. That's on purpose.

@@ -95,6 +95,20 @@ export function authVerdict(headers: { key: string; value: string }[]): AuthVerd
   };
 }
 
+/**
+ * Whether a message is a list's or a machine's rather than a person's: it names a mailing list (List-Id,
+ * List-Unsubscribe), says it was sent automatically (Auto-Submitted other than "no", RFC 3834), or is bulk mail
+ * (Precedence: bulk, list, junk or auto_reply). Such mail never joins a thread by its subject: next month's "Invoice"
+ * is not a reply to this month's.
+ */
+export function isAutomated(headers: { key: string; value: string }[]): boolean {
+  const value = (name: string) => headers.find((h) => h.key === name)?.value.trim().toLowerCase();
+  if (value("list-id") !== undefined || value("list-unsubscribe") !== undefined) return true;
+  const auto = value("auto-submitted");
+  if (auto !== undefined && !/^no\b/.test(auto)) return true;
+  return /^(bulk|list|junk|auto_reply)\b/.test(value("precedence") ?? "");
+}
+
 function orgDomain(emailOrDomain: string): string | null {
   const host = emailOrDomain.includes("@") ? emailOrDomain.split("@").pop()! : emailOrDomain;
   return getDomain(host, { allowPrivateDomains: true });
@@ -248,6 +262,7 @@ async function ingest(
     newThreadFolder,
     existingThreadFolder,
     joinThread: mayJoinThread,
+    joinBySubject: !isAutomated(parsed.headers),
   };
   let stored: { id: string; threadId: string };
   try {

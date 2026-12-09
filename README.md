@@ -50,7 +50,8 @@ cloudmail / its app ─HTTPS + token─▶ Worker /api/* ─▶ Email Service (o
 - **Several domains, one inbox.** Personal addresses are screened. Role addresses like `support@`
   deliver straight to the Inbox. Replies go out from the address the mail was sent to.
 - **Inbox and Archive**, that's it. A reply on an archived thread brings it back. Delete removes a
-  thread for good.
+  thread for good. A reply from a client that drops the threading headers still joins its conversation by
+  subject, if the conversation is less than a week old and the sender is in it; mail from lists and machines never does.
 - **Privacy by default**: remote images and tracking pixels stay blocked until you ask for them.
 - **One admin, a few people.** Whoever deploys it is the admin and can invite others to read their
   own mail on it; each person sees only their own mailboxes, Screener and settings.
