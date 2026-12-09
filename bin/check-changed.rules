@@ -59,8 +59,8 @@ bin/check-plugin                          nothing
 
 # Checked by what always runs, or by nothing bin/check has: prose, pictures, dev/preview.sh, the installers, the
 # PKGBUILD and the release scripts (packaging/repo's tests and bash -n), the shared support's record
-# (bin/check-shared-support), and agent skills kept for working here (.agents/skills, with Claude Code's links to
-# them in .claude/skills), which nothing builds, ships or tests: the skill the command installs is skills/, above.
+# (bin/check-shared-support), and agent skills kept for working here (.agents/skills), which nothing builds, ships or
+# tests: the skill the command installs is skills/, above.
 AGENTS.md                                 nothing
 CONTRIBUTING.md                           nothing
 CHANGELOG.md                              nothing
@@ -70,7 +70,6 @@ LICENSE                                   nothing
 docs/*                                    nothing
 preview.png                               nothing  # the bar widget's picture for the plugin marketplace, drawn by tests/plugin/preview.sh
 .agents/*                                 nothing
-.claude/*                                 nothing
 .gitignore                                nothing
 .git-blame-ignore-revs                    nothing
 .github/FUNDING.yml                       nothing
