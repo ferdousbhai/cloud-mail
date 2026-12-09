@@ -437,6 +437,11 @@ you: re-running `cloudmail setup` updates the worker for everyone.
   on the new one (logged in to Cloudflare) adds its token the same way.
 - `cloudmail user revoke sam` signs them out (their mail stays; `--purge` deletes it, and you remove
   their addresses' routing).
+- Everyone may send at most 50 messages an hour and 300 a day, you included, so a runaway script or a lost
+  token can't send much from your domains before you notice. `cloudmail user limit sam` shows someone's limits,
+  `cloudmail user limit sam --per-hour 20 --per-day 100` changes them (`0` stops their sending, `--reset` is
+  the default again), and `cloudmail user limit owner …` is yours. A send over a limit is refused and says when
+  sending works again; a message waiting out its undo window goes back to Drafts, saying why.
 - They should know that, as the Cloudflare account's owner, you can read their mail in D1 and R2.
 
 In the app, **People** in the sidebar (shown only to you, the admin) does the same: lists who's on

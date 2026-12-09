@@ -113,6 +113,7 @@ impl Client {
             401 | 403 => ErrorKind::Unauthorized,
             404 => ErrorKind::NotFound,
             400 | 409 | 413 | 422 => ErrorKind::BadRequest,
+            429 => ErrorKind::RateLimited,
             _ => ErrorKind::Api,
         };
         Err(Error::new(kind, message))
@@ -510,6 +511,20 @@ impl Client {
     pub fn update_settings(&self, user: Option<&str>, patch: &serde_json::Value) -> Result<Settings> {
         self.patch::<SettingsEnvelope>(&Self::settings_path(user), patch)
             .map(|w| w.settings)
+    }
+
+    /// A user's settings with their sending limits, changed first as `patch` says (`send_per_hour`, `send_per_day`:
+    /// a number, or null for the default); an empty patch only reads them. The admin's.
+    pub fn send_limits(&self, user: &str, patch: &serde_json::Map<String, serde_json::Value>) -> Result<Settings> {
+        let settings = if patch.is_empty() {
+            self.settings(Some(user))?
+        } else {
+            self.update_settings(Some(user), &serde_json::Value::Object(patch.clone()))?
+        };
+        if settings.send_per_hour.is_none() || settings.send_per_day.is_none() {
+            return Err(outdated("limit sending"));
+        }
+        Ok(settings)
     }
 
     /// Who this token belongs to.

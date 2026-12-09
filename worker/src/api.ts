@@ -1,7 +1,18 @@
 import { drafts } from "./drafts";
 import { extras } from "./extras";
 import { LABELLED, labels, withLabels } from "./labels";
-import { deleteMailbox, findMailbox, getSettings, isForwardTarget, mailboxes, updateSettings, upsertMailbox } from "./mailboxes";
+import { sendLimited } from "./limits";
+import {
+  deleteMailbox,
+  findMailbox,
+  getSettings,
+  isForwardTarget,
+  mailboxes,
+  SEND_LIMITS,
+  type SettingsPatch,
+  updateSettings,
+  upsertMailbox,
+} from "./mailboxes";
 import { deleteThread, senderStatus, setSenderStatus, storeMessage } from "./store";
 import {
   authenticate,
@@ -155,6 +166,8 @@ export async function loadMessages(env: Env, where: string, bind: unknown[]) {
 }
 
 const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
+/** The highest sending limit the admin can set, an hour's or a day's. */
+const MAX_SEND_LIMIT = 100_000;
 
 function ftsQuery(q: string): string {
   return ftsWords(q).join(" ");
@@ -520,6 +533,8 @@ export async function deliver(env: Env, u: Caller, msg: Outgoing): Promise<Respo
   const html = msg.html ?? textToHtml(msg.text);
   const large = tooLarge(msg.text, html, attachments.map((a) => a.bytes.length));
   if (large) return error(large, 413);
+  const limited = await sendLimited(env, u.id);
+  if (limited) return limited;
 
   let result: EmailSendResult;
   try {
@@ -829,15 +844,26 @@ export async function handleApi(req: Request, env: Env, ctx?: ExecutionContext, 
     if (method === "PATCH") {
       const body = await readJson<Record<string, unknown>>(req);
       if (!body) return error("invalid JSON");
-      let forward_to: string | undefined;
+      const patch: SettingsPatch = {};
       if (body.forward_to !== undefined) {
         if (typeof body.forward_to !== "string") return error("forward_to must be a string");
-        forward_to = normalizeEmail(body.forward_to);
+        const forward_to = normalizeEmail(body.forward_to);
         if (forward_to && !EMAIL_RE.test(forward_to)) return error("forward_to must be an email address");
         // Forwarding to an address this worker receives would route straight back here, forever.
         if (findMailbox(await mailboxes(env, null), forward_to)) return error("forward_to cannot be a mailbox here");
+        patch.forward_to = forward_to;
       }
-      return json({ ok: true, settings: await updateSettings(env, userId, { forward_to }) });
+      // A limit on someone's sending is the admin's to set, their own included; null is the default again.
+      for (const key of SEND_LIMITS) {
+        const value = body[key];
+        if (value === undefined) continue;
+        if (!u.admin) return error("only the admin sets sending limits", 403);
+        if (value !== null && !(Number.isInteger(value) && (value as number) >= 0 && (value as number) <= MAX_SEND_LIMIT)) {
+          return error(`${key} must be a whole number from 0 to ${MAX_SEND_LIMIT}, or null for the default`);
+        }
+        patch[key] = value as number | null;
+      }
+      return json({ ok: true, settings: await updateSettings(env, userId, patch) });
     }
   }
 

@@ -11,9 +11,16 @@ export interface Mailbox extends Address {
 
 interface Settings {
   forward_to: string;
+  /** The most messages the user may send in an hour, and in a day (src/limits.ts). Only the admin sets them. */
+  send_per_hour: number;
+  send_per_day: number;
 }
 
-export const DEFAULT_SETTINGS: Settings = { forward_to: "" };
+export const DEFAULT_SETTINGS: Settings = { forward_to: "", send_per_hour: 50, send_per_day: 300 };
+export const SEND_LIMITS = ["send_per_hour", "send_per_day"] as const;
+
+/** A change to the settings: a value, or for a sending limit `null`, which is the default again. */
+export type SettingsPatch = { forward_to?: string } & { [K in (typeof SEND_LIMITS)[number]]?: number | null };
 
 /** One user's mailboxes, or with `null` everyone's (incoming mail is sorted by them). */
 export async function mailboxes(env: Env, userId: string | null): Promise<Mailbox[]> {
@@ -84,17 +91,23 @@ export async function deleteMailbox(env: Env, email: string): Promise<boolean> {
 export async function getSettings(env: Env, userId: string): Promise<Settings> {
   const rows = await env.DB.prepare("SELECT key, value FROM settings WHERE user_id = ?").bind(userId).all<{ key: string; value: string }>();
   const out: Settings = { ...DEFAULT_SETTINGS };
-  for (const r of rows.results) if (r.key in out) (out as unknown as Record<string, string>)[r.key] = r.value;
+  for (const r of rows.results) {
+    if (r.key === "forward_to") out.forward_to = r.value;
+    const limit = SEND_LIMITS.find((k) => k === r.key);
+    if (limit && /^\d+$/.test(r.value)) out[limit] = Number(r.value);
+  }
   return out;
 }
 
-export async function updateSettings(env: Env, userId: string, patch: Partial<Settings>): Promise<Settings> {
+export async function updateSettings(env: Env, userId: string, patch: SettingsPatch): Promise<Settings> {
   const stmts = Object.entries(patch)
-    .filter(([k, v]) => k in DEFAULT_SETTINGS && typeof v === "string")
+    .filter(([k, v]) => k in DEFAULT_SETTINGS && v !== undefined)
     .map(([k, v]) =>
-      env.DB.prepare(
-        "INSERT INTO settings (user_id, key, value) VALUES (?, ?, ?) ON CONFLICT (user_id, key) DO UPDATE SET value = excluded.value",
-      ).bind(userId, k, v),
+      v === null
+        ? env.DB.prepare("DELETE FROM settings WHERE user_id = ? AND key = ?").bind(userId, k)
+        : env.DB.prepare(
+            "INSERT INTO settings (user_id, key, value) VALUES (?, ?, ?) ON CONFLICT (user_id, key) DO UPDATE SET value = excluded.value",
+          ).bind(userId, k, String(v)),
     );
   if (stmts.length) await env.DB.batch(stmts);
   return getSettings(env, userId);

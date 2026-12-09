@@ -228,14 +228,17 @@ pub fn settings(ctx: &Ctx, cmd: SettingsCommand) -> CliResult {
             user,
         } => client.update_settings(user.as_deref(), &json!({ "forward_to": value }))?,
     };
-    let human = format!(
-        "forward_to: {}",
+    let mut human = format!(
+        "forward_to:    {}",
         if settings.forward_to.is_empty() {
             "(off)"
         } else {
             &settings.forward_to
         }
     );
+    if let (Some(hour), Some(day)) = (settings.send_per_hour, settings.send_per_day) {
+        human.push_str(&format!("\nsend_per_hour: {hour}\nsend_per_day:  {day}"));
+    }
     Ok(Response::new(&settings, "Worker settings").human(human))
 }
 
@@ -294,6 +297,45 @@ pub fn user(ctx: &Ctx, cmd: UserCommand) -> CliResult {
                 format!("Invite for {name}: {}", invite.url),
             )
             .human(human)
+            .crumbs(crumbs))
+        }
+        UserCommand::Limit {
+            name,
+            per_hour,
+            per_day,
+            reset,
+        } => {
+            let name = name.trim().to_ascii_lowercase();
+            let mut patch = serde_json::Map::new();
+            for (key, value) in [("send_per_hour", per_hour), ("send_per_day", per_day)] {
+                if reset || value.is_some() {
+                    patch.insert(key.into(), json!(value));
+                }
+            }
+            let changed = !patch.is_empty();
+            let s = client.send_limits(&name, &patch)?;
+            let (hour, day) = (s.send_per_hour.unwrap_or_default(), s.send_per_day.unwrap_or_default());
+            let summary = format!(
+                "{name} may send {} an hour and {day} a day",
+                crate::mail::plural(hour as usize, "message")
+            );
+            let crumbs = if changed {
+                vec![crumb(
+                    "show",
+                    &format!("cloudmail user limit {}", shell_arg(&name)),
+                    "See their limits",
+                )]
+            } else {
+                vec![crumb(
+                    "set",
+                    &format!("cloudmail user limit {} --per-hour <n> --per-day <n>", shell_arg(&name)),
+                    "Change their limits",
+                )]
+            };
+            Ok(Response::new(
+                json!({ "user": name, "send_per_hour": hour, "send_per_day": day }),
+                summary,
+            )
             .crumbs(crumbs))
         }
         UserCommand::Revoke { name, purge, yes } => {

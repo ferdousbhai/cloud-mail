@@ -531,6 +531,90 @@ fn users_are_invited_listed_and_revoked() {
 }
 
 #[test]
+fn sending_limits_are_shown_set_and_explained() {
+    let m = mock(|r| {
+        match (r.method.as_str(), r.path.as_str()) {
+        ("GET", "/api/settings?user=sam") => {
+            ok(json!({ "settings": { "forward_to": "", "send_per_hour": 50, "send_per_day": 300 } }))
+        }
+        ("PATCH", "/api/settings?user=sam") => ok(json!({ "ok": true, "settings": {
+            "forward_to": "",
+            "send_per_hour": r.body["send_per_hour"].as_i64().unwrap_or(50),
+            "send_per_day": r.body["send_per_day"].as_i64().unwrap_or(300),
+        } })),
+        // A worker from before sending limits knows only forward_to.
+        (_, "/api/settings?user=old") => ok(json!({ "settings": { "forward_to": "" } })),
+        ("POST", "/api/send") => (
+            429,
+            br#"{"error":"sending limit reached: you have sent 50 messages in the last hour, and your limit is 50; you can send again in 12 minutes"}"#.to_vec(),
+            "application/json",
+        ),
+        _ => default_handler(r),
+    }
+    });
+
+    let v = json_out(&cloudmail(&m, &["user", "limit", "Sam"], None));
+    assert_eq!(
+        v["data"],
+        json!({ "user": "sam", "send_per_hour": 50, "send_per_day": 300 })
+    );
+    assert_eq!(v["summary"], "sam may send 50 messages an hour and 300 a day");
+    assert!(
+        !requests(&m).iter().any(|r| r.method == "PATCH"),
+        "showing changes nothing"
+    );
+
+    let v = json_out(&cloudmail(
+        &m,
+        &["user", "limit", "sam", "--per-hour", "0", "--per-day", "20"],
+        None,
+    ));
+    assert_eq!(v["summary"], "sam may send 0 messages an hour and 20 a day");
+    cloudmail(&m, &["user", "limit", "sam", "--reset"], None);
+    let patches: Vec<Value> = requests(&m)
+        .into_iter()
+        .filter(|r| r.method == "PATCH")
+        .map(|r| r.body)
+        .collect();
+    assert_eq!(
+        patches,
+        [
+            json!({ "send_per_hour": 0, "send_per_day": 20 }),
+            json!({ "send_per_hour": null, "send_per_day": null })
+        ]
+    );
+    assert_fails!(
+        cloudmail(&m, &["user", "limit", "sam", "--reset", "--per-day", "5"], None),
+        "usage"
+    );
+    assert_fails!(
+        cloudmail(&m, &["user", "limit", "sam", "--per-hour", "-1"], None),
+        "usage"
+    );
+
+    let o = cloudmail(&m, &["user", "limit", "old", "--per-hour", "5"], None);
+    assert_fails!(o, "unavailable");
+    assert_eq!(json_out(&o)["error"]["code"], "worker_outdated");
+
+    // A send over the limit: nothing to retry now, and the hint says what to do.
+    let o = cloudmail(&m, &["compose", "--to", "a@b.com", "--subject", "Hi", "-m", "x"], None);
+    assert_fails!(o, "unavailable");
+    let v = json_out(&o);
+    assert_eq!(v["error"]["code"], "rate_limited");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .ends_with("you can send again in 12 minutes"),
+        "{v}"
+    );
+    assert!(
+        v["error"]["hint"].as_str().unwrap().contains("cloudmail user limit"),
+        "{v}"
+    );
+}
+
+#[test]
 fn machines_are_added_listed_and_removed() {
     let m = mock(|r| match (r.method.as_str(), r.path.as_str()) {
         ("POST", "/api/machines") => ok(json!({

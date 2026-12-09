@@ -322,6 +322,12 @@ pub struct Connected {
 pub struct Settings {
     /// Verified address that receives a copy of every message; empty when off.
     pub forward_to: String,
+    /// The most messages the user may send in an hour, and in a day (the admin sets them). None from a worker from
+    /// before sending limits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub send_per_hour: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub send_per_day: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]

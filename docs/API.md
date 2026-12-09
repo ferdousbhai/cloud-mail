@@ -141,8 +141,8 @@ senders are blocked everywhere. Replying to / emailing someone approves them.
 | GET | `/api/mailboxes` | `?all=1` (admin: everyone's) | `{ "mailboxes": [Mailbox] }` in display order |
 | PUT | `/api/mailboxes/:email` | `{ "name"?: string, "screen"?: bool, "position"?: int, "user"?: string }` | `{ "ok": true, "mailbox": Mailbox }` – creates or updates. Only the admin creates mailboxes or gives one to a `user` (which moves the threads addressed to it); others can change their own |
 | DELETE | `/api/mailboxes/:email` | | `{ "ok": true }` (admin) |
-| GET | `/api/settings` | `?user=<name>` (admin) | `{ "settings": { "forward_to": "" } }` |
-| PATCH | `/api/settings` | `{ "forward_to": "me@elsewhere.com" }` (`""` turns forwarding off); `?user=<name>` (admin) | `{ "ok": true, "settings": {…} }` |
+| GET | `/api/settings` | `?user=<name>` (admin) | `{ "settings": { "forward_to": "", "send_per_hour": 50, "send_per_day": 300 } }` |
+| PATCH | `/api/settings` | `{ "forward_to": "me@elsewhere.com" }` (`""` turns forwarding off); `send_per_hour`, `send_per_day`: 0 to 100000, or `null` for the default (admin only, the admin's own included); `?user=<name>` (admin) | `{ "ok": true, "settings": {…} }` |
 | GET | `/api/watch` | WebSocket upgrade, with the token in `Authorization` as for every call | `101`: a socket on which the worker sends `{"event":"changed"}` the moment the caller's mail changes (a message stored for them, one they sent, a star or a label); it says nothing of what changed. See "Watching" below. Without an upgrade, 426; a worker from before it answers 404 |
 | GET | `/api/me` | | `{ "user": { "name", "role": "admin"\|"user" } }` |
 | GET | `/api/users` | | admin: `{ "users": [{ "name", "role", "mailboxes": [email], "connected", "invite_expires_at", "revoked", "created_at", "forward_to" }] }` |
@@ -190,6 +190,12 @@ isn't `type/subtype` becomes `application/octet-stream`. Cloudflare Email Servic
 message, attachments included once base64-encoded, so attachments can total about 3.6 MiB (less with a
 long body). A bigger message gets `413` with an `error` saying how much room there is, and nothing is
 sent; malformed attachments get `400`.
+
+A user sends at most `send_per_hour` messages in any hour and `send_per_day` in any day (their settings: 50 and
+300 unless the admin set others), counted from the messages they sent. One over a limit gets `429` with an
+`error` saying when sending works again (a `Retry-After` header gives the seconds), and nothing is sent. The same
+holds for `POST /api/drafts/:id/send` (the draft stays) and for a draft sent when its undo window closes (it goes
+back among the drafts, with the error as its `send_error`).
 
 ### Drafts
 

@@ -54,7 +54,9 @@ impl Kind {
             }
             Kind::Auth => "not configured, the API token was rejected, or the Cloudflare CLI (cf) isn't logged in",
             Kind::NotFound => "the thread, message, attachment, mailbox or sender does not exist",
-            Kind::Unavailable => "the worker could not be reached or returned an error",
+            Kind::Unavailable => {
+                "the worker could not be reached or returned an error, or a send is over the user's sending limit for now"
+            }
             Kind::Other => "any other failure (local I/O, a setup step, a cancelled confirmation or editor)",
         }
     }
@@ -396,6 +398,12 @@ impl From<ApiError> for CliError {
                 Some("check api_url with `cloudmail config show` and your connection"),
             ),
             ErrorKind::Api | ErrorKind::Decode | ErrorKind::WorkerOutdated => (Kind::Unavailable, None),
+            ErrorKind::RateLimited => (
+                Kind::Unavailable,
+                Some(
+                    "nothing was sent: wait until the time the message gives and send it then, without retrying sooner; the admin can raise the limit (`cloudmail user limit <name>`)",
+                ),
+            ),
         };
         let mut err = CliError::new(e.kind.code(), kind, e.message);
         err.hint = hint.map(str::to_string);
@@ -470,6 +478,9 @@ mod tests {
         assert_eq!(j["error"]["code"], "network_error");
         assert_eq!(j["error"]["kind"], "unavailable");
         assert!(j["error"]["hint"].is_string());
+        let e: CliError = ApiError::new(ErrorKind::RateLimited, "sending limit reached").into();
+        assert_eq!((e.kind, e.code.as_str()), (Kind::Unavailable, "rate_limited"));
+        assert!(e.hint.unwrap().contains("cloudmail user limit"));
     }
 
     #[test]

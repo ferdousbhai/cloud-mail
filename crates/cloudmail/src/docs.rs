@@ -284,6 +284,15 @@ pub const EXAMPLES: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "user limit",
+        &[
+            "cloudmail user limit sam",
+            "cloudmail user limit sam --per-hour 20 --per-day 100",
+            "cloudmail user limit owner --per-day 1000",
+            "cloudmail user limit sam --reset",
+        ],
+    ),
+    (
         "user revoke",
         &[
             "cloudmail user revoke sam --yes",
@@ -427,7 +436,7 @@ pub const GROUPS: &[(&str, &[(&str, &str)])] = &[
             ("status", "Show configuration, worker health and mailbox counts"),
             ("connect", "Connect to a worker with an invite link"),
             ("machine", "Use your mail on another machine of yours"),
-            ("user", "Invite, list and revoke users (admin)"),
+            ("user", "Invite, list, limit and revoke users (admin)"),
             ("web", "Your mail in a browser, behind Cloudflare Access (admin)"),
             ("setup", "Deploy or update your own worker on Cloudflare"),
             ("config", "View and change the local config file"),
@@ -708,7 +717,11 @@ program (JSON modes), as `error: ...` text on a terminal. `kind` is the broad cl
 {KIND_ROWS}
 
 Error codes: usage, not_configured, unauthorized, not_found, bad_request, api_error, network_error,
-bad_response, worker_outdated, confirmation_required, cancelled, not_logged_in, error.
+bad_response, worker_outdated, rate_limited, confirmation_required, cancelled, not_logged_in, error.
+
+`rate_limited` (kind `unavailable`): the user has sent as many messages as their sending limit allows in the last
+hour or day (50 and 300 unless the admin set others with `cloudmail user limit`). Nothing was sent; the message says
+when sending works again. Wait until then rather than retrying.
 "#;
 
 const ENVIRONMENT_TOPIC: &str = r#"Environment variables cloudmail reads:
@@ -798,6 +811,7 @@ Invite someone (admin): create the user and mailboxes first, then route them, th
     cloudmail mailbox add sam@example.net --user sam --route --yes
     cloudmail user list --json                             # connected: true once they've connected
     cloudmail user revoke sam --yes                        # sign them out (--purge deletes their mail)
+    cloudmail user limit sam --per-hour 20 --per-day 100   # how much they may send (default 50 an hour, 300 a day)
 
 Triage the Screener:
 

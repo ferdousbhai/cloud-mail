@@ -793,6 +793,20 @@ pub enum UserCommand {
         #[arg(long = "mailbox", value_name = "ADDRESS")]
         mailboxes: Vec<String>,
     },
+    /// Show or set how many messages someone may send in an hour and in a day (50 and 300 unless changed)
+    Limit {
+        /// Their user name; `owner` is the admin
+        name: String,
+        /// The most messages they may send in an hour (0 stops their sending)
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(0..=100_000))]
+        per_hour: Option<u32>,
+        /// The most messages they may send in a day (0 stops their sending)
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(0..=100_000))]
+        per_day: Option<u32>,
+        /// Back to the defaults, 50 an hour and 300 a day
+        #[arg(long, conflicts_with_all = ["per_hour", "per_day"])]
+        reset: bool,
+    },
     /// Sign someone out everywhere; their mail stays unless --purge
     Revoke {
         name: String,

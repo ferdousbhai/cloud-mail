@@ -17,6 +17,8 @@ pub enum ErrorKind {
     Decode,
     /// The worker is older than this client and lacks what was asked of it.
     WorkerOutdated,
+    /// The worker refused a send: the user has sent as many messages as their sending limit allows for now (HTTP 429).
+    RateLimited,
 }
 
 impl ErrorKind {
@@ -31,6 +33,7 @@ impl ErrorKind {
             ErrorKind::Network => "network_error",
             ErrorKind::Decode => "bad_response",
             ErrorKind::WorkerOutdated => "worker_outdated",
+            ErrorKind::RateLimited => "rate_limited",
         }
     }
 }
