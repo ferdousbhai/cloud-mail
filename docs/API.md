@@ -23,9 +23,9 @@ refers to; else a thread of its own in their Archive). Its recipients are screen
 alone: each member's Screener is theirs to decide. A new member gets the mail that comes after; one taken off keeps
 what they had.
 
-Tokens and invite codes are stored as SHA-256 hashes. An invite works once, for 7 days; redeeming it
-gives the user a new token and invalidates any earlier one. The admin can read every user's mail in
-D1 and R2: users keep their mail apart from each other, not from the Cloudflare account's owner.
+An invite works once, for 7 days; redeeming it adds a new token for that machine without signing out
+the user's other machines. The admin can read every user's mail in D1 and R2: users keep their mail
+apart from each other, not from the Cloudflare account's owner.
 
 ## Model
 
@@ -163,7 +163,7 @@ senders are blocked everywhere. Replying to / emailing someone approves them.
 | PATCH | `/api/settings` | `{ "forward_to": "me@elsewhere.com" }` (`""` turns forwarding off); `send_per_hour`, `send_per_day`: 0 to 100000, or `null` for the default (admin only, the admin's own included); `?user=<name>` (admin) | `{ "ok": true, "settings": {…} }` |
 | GET | `/api/watch` | WebSocket upgrade, with the token in `Authorization` as for every call | `101`: a socket on which the worker sends `{"event":"changed"}` the moment the caller's mail changes (a message stored for them, one they sent, a star or a label); it says nothing of what changed. See "Watching" below. Without an upgrade, 426; a worker from before it answers 404 |
 | GET | `/api/me` | | `{ "user": { "name", "role": "admin"\|"user" } }` |
-| GET | `/api/users` | | admin: `{ "users": [{ "name", "role", "mailboxes": [email], "connected", "invite_expires_at", "revoked", "created_at", "forward_to" }] }` |
+| GET | `/api/users` | | admin: `{ "users": [{ "name", "role", "mailboxes": [email], "connected", "machines", "invite_expires_at", "revoked", "created_at", "forward_to" }] }` |
 | POST | `/api/users` | `{ "name": "sam", "mailboxes"?: [email] }` | admin: `{ "ok": true, "user": { "name", "role", "mailboxes" }, "invite": Invite }` – creates the user, or for an existing one adds the mailboxes and issues a new invite (replacing any pending one, and letting a revoked user back in) |
 | DELETE | `/api/users/:name` | `?purge=1` | admin: `{ "ok": true, "purged": bool }` – signs them out; with purge also deletes their mail, decisions, settings, mailboxes (a shared one stays its other members') and the user |
 | POST | `/api/connect` | `{ "code": "inv_…", "machine"?: "its hostname" }` (no token) | `{ "ok": true, "token": "cm_…", "user": { "name", "role" } }` – a new token for this machine; the user's other machines keep theirs. 403 if the invite is invalid, used or expired |
@@ -172,6 +172,9 @@ senders are blocked everywhere. Replying to / emailing someone approves them.
 | DELETE | `/api/machines/:id` | | `{ "ok": true }` – signs that machine of yours out; 404 if it isn't yours |
 | GET | `/api/mcp/clients` | | `{ "clients": [{ "id": "mc_…", "name", "site", "client_id", "connected_at", "used_at" }], "url": "https://<web host>/mcp" \| null }` – the apps you let use your mail through MCP (see "MCP" below), oldest first; `name` is what the app called itself, `site` the host it was sent back to (or its scheme); `used_at` is kept to about ten minutes; `url` is null while the web client has no host |
 | DELETE | `/api/mcp/clients/:id` | | `{ "ok": true }` – disconnects that app: its tokens stop working at once; `no such connected app` 404 if it isn't yours |
+
+`Invite` is `{ "code": "inv_…", "url": "https://<worker>/invite/inv_…", "expires_at": … }`. Opening the
+`url` in a browser (`GET /invite/:code`, no token) shows how to use it: `cloudmail connect <url>`.
 
 ### Watching
 
@@ -182,9 +185,6 @@ nothing running. The email handler and `POST /api/send` tell the user's object o
 writes the notice to each of that user's sockets; nobody else's object hears of it. A watcher may send `ping`, which
 is answered `pong` without waking the object. Signing a machine out (`DELETE /api/machines/:id`) closes the sockets
 its token opened, and signing a user out closes all of theirs (close code 4001).
-
-`Invite` is `{ "code": "inv_…", "url": "https://<worker>/invite/inv_…", "expires_at": … }`. Opening the
-`url` in a browser (`GET /invite/:code`, no token) shows how to use it: `cloudmail connect <url>`.
 
 ### POST /api/send
 
@@ -213,8 +213,10 @@ sent; malformed attachments get `400`.
 
 A user sends at most `send_per_hour` messages in any hour and `send_per_day` in any day (their settings: 50 and
 300 unless the admin set others). A send takes its place in both before it goes to the Email Service, in one
-statement, so sends at the same moment can't pass a limit together; a send the Email Service refused outright (`413`,
-`400`) gives its place back, and one that failed otherwise (`502`) keeps it, since it may have gone. One over a limit gets `429` with an
+statement, so sends at the same moment can't pass a limit together; a send the Email Service refused outright
+(a pre-delivery rejection code such as `E_CONTENT_TOO_LARGE` or `E_SENDER_NOT_VERIFIED`, returned as `400`, `413` or
+`502`) gives its place back, while an uncertain failure (`E_DELIVERY_FAILED`, `E_INTERNAL_SERVER_ERROR` or no code,
+`502`) keeps it, since it may have gone. One over a limit gets `429` with an
 `error` saying when sending works again (a `Retry-After` header gives the seconds), and nothing is sent. The same
 holds for `POST /api/drafts/:id/send` (the draft stays) and for a draft sent when its undo window closes (it goes
 back among the drafts, with the error as its `send_error`).
@@ -284,7 +286,7 @@ code flow, PKCE (S256), a `state` and a `nonce`:
 
 - `GET /auth/login?with=cloudflare|google` sends the browser to the provider, keeping the state, nonce and PKCE
   verifier in a signed `__Host-cloudmail-signin` cookie (10 minutes). Cloudflare: the client in
-  `web_signin.cloudflare_client_id` (private, no secret, token endpoint auth `none`), scope `openid`. Google: the
+  `web_signin.cloudflare_client_id` (private, no secret, token endpoint auth `none`), scope `openid user-details.read`. Google: the
   client in `web_signin.google_client_id` with the Worker secret `GOOGLE_CLIENT_SECRET`, scope `openid email`.
   Endpoints come from each provider's discovery document.
 - `GET /auth/callback` trades the code (with the verifier) for an id token and checks it: RS256 by a key from the
@@ -310,14 +312,14 @@ These endpoints are open to tokens as well (scoped to the caller like the rest):
 
 | Method | Path | Body / query | Returns |
 |---|---|---|---|
-| GET | `/api/views` | | `{ "inbox_unread", "reply_later", "set_aside", "snoozed", "screener", "drafts" }` |
-| GET | `/api/views/:view` | `inbox\|reply_later\|set_aside\|snoozed`; `?before=<sort_at>&limit=50` | `{ "threads": [ThreadSummary + "reply_later", "set_aside", "snoozed_until"] }`. `inbox` is the Inbox less its piles and what is snoozed; a snoozed thread is in `snoozed` until its time, then back where it was |
+| GET | `/api/views` | | `{ "counts": { "inbox_unread", "reply_later", "set_aside", "snoozed", "screener", "drafts" } }` |
+| GET | `/api/views/:view` | `inbox\|reply_later\|set_aside\|snoozed`; `?before=<sort_at>&limit=50` | `{ "view", "threads": [ThreadSummary + "reply_later", "set_aside", "snoozed_until", "sort_at"] }`. `inbox` is the Inbox less its piles and what is snoozed; a snoozed thread is in `snoozed` until its time, then back where it was |
 | GET | `/api/threads/:id/state` | | `{ "reply_later", "set_aside", "snoozed_until" }` |
 | POST | `/api/threads/:id/later` | `{ "on": bool }` | `{ "ok": true }` – Reply Later |
 | POST | `/api/threads/:id/aside` | `{ "on": bool }` | `{ "ok": true }` – Set Aside |
 | POST | `/api/threads/:id/snooze` | `{ "until": <ms> \| null }` | `{ "ok": true }`; marks it read, and new mail in it brings it back |
-| GET | `/api/messages/:id/body` | `?images=1` | the message's HTML, cleaned (no scripts, handlers, forms, frames, `javascript:`), as `text/html` with `Content-Security-Policy: sandbox; default-src 'none'; img-src data:` (`https: http:` too with `images=1`) |
-| GET | `/api/attachments/:id/preview` | | the file inline, for png, jpeg, gif, webp, avif, bmp, pdf, plain text and CSV, under a sandbox CSP; other types 415 |
+| GET | `/api/messages/:id/body` | `?images=1` | the message's HTML, cleaned (no scripts, handlers, forms, frames, `javascript:`), as `text/html` under `Content-Security-Policy: default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox allow-same-origin allow-popups allow-popups-to-escape-sandbox` (`https: http:` added to `img-src` with `images=1`) |
+| GET | `/api/attachments/:id/preview` | | the file inline, for png, jpeg, gif, webp, avif, bmp, pdf, plain text and CSV, under a restrictive CSP (`sandbox` for images/text; `default-src 'none'; object-src 'self'; frame-ancestors 'self'` for PDF); other types 415 |
 | POST | `/api/drafts/:id/schedule` | `{ "delay": 0–30 }` (seconds) | `{ "ok": true, "send_at" }` – sends the draft after the delay (undo send); 409 once it is taken for sending |
 | GET | `/api/drafts/:id/schedule` | | `{ "state": "scheduled"\|"sending"\|"sent"\|"failed"\|"draft", "send_at", "error" }` (a sent draft is gone, so `sent`; `failed` with `error` is also a draft that may have gone and is not sent again, see `POST /api/drafts/:id/send`) |
 | DELETE | `/api/drafts/:id/schedule` | | `{ "ok": true }` – undo: the draft stays; 409 once it is being sent |
@@ -369,8 +371,7 @@ No tool deletes mail: `discard_draft` deletes a draft, and the server refuses an
 
 ### OAuth
 
-The worker is the authorization server, on the same host (`worker/src/oauth.ts`; not
-`@cloudflare/workers-oauth-provider`, which needs a KV namespace and wraps the whole fetch handler). OAuth 2.1:
+The worker is the authorization server, on the same host (`worker/src/oauth.ts`). OAuth 2.1:
 
 - `GET /.well-known/oauth-protected-resource` (RFC 9728; also at `…/oauth-protected-resource/mcp`):
   `{ "resource": "https://<web host>/mcp", "authorization_servers": ["https://<web host>"], "scopes_supported":

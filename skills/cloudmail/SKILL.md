@@ -33,8 +33,7 @@ Details on demand only: `cloudmail <cmd> --help`, `cloudmail help output|exit-co
 Not installed (`command -v cloudmail`)? Explain that the installer adds a signed package repository and
 installs the CLI/app; if sudo needs a password, the user runs it in their terminal (never collect it).
 Installing does not authorize deploying mail infrastructure or changing DNS.
-Arch/Omarchy (root downloads the installer to a file of its own and runs that same file only if its SHA-256
-is the one written here):
+Arch/Omarchy (downloads to a root-owned temp file and verifies SHA-256 before running):
 
 ```sh
 sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT &&
@@ -75,20 +74,20 @@ for each person. `cloudmail web status --json` shows the host, both sign-ins and
 Setup drives the Cloudflare CLI as `npx cf`; for other Cloudflare work, find commands with
 `npx cf cli search "<task>"` (no names/domains/IDs in the query).
 
-1. **Cloudflare login.** `npx cf auth whoami`. If logged out, have the user run `npx cf auth login`
+1. Check Cloudflare login with `npx cf auth whoami`. If logged out, have the user run `npx cf auth login`
    in their terminal (browser), or use `CLOUDFLARE_API_TOKEN` (permissions: README "For agents and scripts"). Several
    accounts: `npx cf accounts list`, pass `--account <id>`. Sending needs the Workers Paid plan:
    `npx cf accounts subscriptions get | jq -r '.[].rate_plan.id'` lists `workers_paid` when it's there.
-2. **Find their domains.** `npx cf zones list --status active --per-page 100 | jq -r '.[].name'` (results
+2. List their domains with `npx cf zones list --status active --per-page 100 | jq -r '.[].name'` (results
    are paged, 20 by default; each zone is ~60 lines of JSON, so keep the names only). Show them and ask which addresses to create on each, and which should skip the Screener (`:direct`, for
    support@, billing@, …). A domain not on Cloudflare yet needs nothing first: setup adds it, copies
    its DNS records (website and current mail keep working) and its route comes back `pending`, with
    the two nameservers and the registrar in the `switch <domain>'s nameservers` step. Tell the user to
    set those at their registrar; after the switch (minutes, sometimes hours), run the same setup again.
-3. **Preview.** `cloudmail setup you@a.com support@a.com:direct hi@b.com --dry-run --json`
+3. Preview with `cloudmail setup you@a.com support@a.com:direct hi@b.com --dry-run --json`.
    Add `--forward-to old@inbox.com` if they want copies at their old inbox while switching. It is
    silent while it works: with many domains it can take several minutes, so wait for it.
-4. **Confirm before `--yes`.** Each `blocked` route says why; `--yes` overrides all of them, so ask about each:
+4. Confirm before passing `--yes`. Each `blocked` route says why; `--yes` overrides all of them, so ask about each:
    - "receives mail at <hosts>": its MX records point elsewhere (Google Workspace, Fastmail…); `--yes`
      replaces them and moves all of that domain's mail here.
    - "an existing rule sends <address> to <target>": `--yes` takes the address from that rule (another
@@ -96,7 +95,7 @@ Setup drives the Cloudflare CLI as `npx cf`; for other Cloudflare work, find com
    - "its MX lookup failed": a DNS hiccup; run the preview again before asking.
    The "enable sending for <domain>" steps add SPF/DKIM and a `p=reject` DMARC record; ask whether any
    other service sends mail as that domain (it needs SPF/DKIM set up first, or its mail gets rejected).
-5. **Run** the same command without `--dry-run` (plus `--yes` if approved). Check every
+5. Run the same command without `--dry-run` (plus `--yes` if approved). Check every
    `data.routes[].status`, then `cloudmail status --json`. Re-running setup is safe; it also updates the worker.
 
 Later: add an address with `cloudmail mailbox add sales@a.com --route`; forwarding with

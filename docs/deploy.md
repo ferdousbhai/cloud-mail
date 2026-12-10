@@ -60,7 +60,7 @@ What your Worker keeps is two of its own secrets, `WEB_ACCESS` (the web client's
 key), and in its database your OAuth client's ID and your Cloudflare user id.
 
 Signing in to your mail on the web is the Worker's own as well: it sends you to Cloudflare with your OAuth client
-(PKCE, a state and a nonce, scope `openid` alone), checks the id token Cloudflare returns (its signature against
+(PKCE, a state and a nonce, scopes `openid` and `user-details.read`), checks the id token Cloudflare returns (its signature against
 Cloudflare's published keys, issuer, audience, expiry, nonce) and lets you in only when its subject is your recorded
 user id. The session is a signed cookie for a day; *Sign out* ends it.
 

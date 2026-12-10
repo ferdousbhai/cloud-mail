@@ -16,18 +16,16 @@ bun test && bun run typecheck
 bin/check                            # everything: rustfmt, clippy, Rust tests, worker tests and types, packaging
 ```
 
-With `git config core.hooksPath .githooks`, every push of a branch runs `bin/check` first and stops if it
-fails (`NO_CHECK=1` skips it). GitHub runs the same script on every push (`.github/workflows/check.yml`), in an
-Arch Linux container with GTK 4 and WebKitGTK 6.0. Without those two `bin/check` fails rather than skip the desktop
-app; `CLOUDMAIL_CHECK_NO_GTK=1 bin/check` checks the rest on a machine that cannot build it. The bar widget
-(`bin/check-plugin`) needs Omarchy's Quickshell the same way, and `CLOUDMAIL_CHECK_NO_SHELL=1` leaves it out, as
-GitHub's run does. GitHub also
-builds releases: the packages on a version tag, and the CLI archives once a release is published.
+Set `git config core.hooksPath .githooks` to run `bin/check` before every branch push (`NO_CHECK=1` skips it).
+GitHub runs the same script in an Arch Linux container on every push (`.github/workflows/check.yml`). Missing GTK 4
+or WebKitGTK 6.0 fails `bin/check` rather than skipping the desktop app; set `CLOUDMAIL_CHECK_NO_GTK=1` to check the
+rest without them. The bar widget (`bin/check-plugin`) requires Omarchy's Quickshell in the same way, so pass
+`CLOUDMAIL_CHECK_NO_SHELL=1` where Quickshell is absent (as GitHub does). GitHub also builds Arch packages on version
+tags and standalone CLI archives once a release is published.
 
-The hook, and GitHub for a push to `main`, run it as `bin/check --changed`: only the groups of checks the push can
-affect, by the table in `bin/check-changed.rules`, named first with those it skips. Anything it cannot place runs
-everything, and `CHECK_ALL=1` asks for that. Everything still runs for a version tag, a pull request, and on `main`
-every night.
+The push hook and CI pushes to `main` run `bin/check --changed`, selecting only the check groups affected by changed
+paths in `bin/check-changed.rules` and printing which groups ran or were skipped. Unmatched paths and `CHECK_ALL=1`
+run everything, as do version tags, pull requests, manual workflow runs, and the nightly run on `main`.
 
 ## The worker
 
@@ -42,7 +40,7 @@ The Deploy to Cloudflare button ([docs/deploy.md](docs/deploy.md)) deploys `work
 Builds, whose deploy command is the `deploy` script in `worker/package.json` (`cf deploy`). There is no install.json
 there, so the config's defaults stand in and `cf deploy` creates the D1 database and R2 bucket they name. Nothing
 runs `cf d1 migrations apply` in that build, so the Worker applies its own migrations on its first request
-(`src/migrate.ts`, bundled with Vite's `import.meta.glob`; it keeps cf's `d1_migrations` record, so the two never
+(`src/migrate.ts`, with SQL bundled via Vite's `import.meta.glob` in `src/migrations.ts`; it keeps cf's `d1_migrations` record, so the two never
 apply a file twice). The Worker then sets itself up at `/setup` (`src/firstrun.ts`, `src/provision.ts`), signing
 its owner in to Cloudflare with OAuth.
 
