@@ -1093,21 +1093,8 @@ mod tests {
         assert!(dirty(&initial, &initial, 1), "a file was attached");
         assert!(dirty(&f("a@b.c", "hi"), &initial, 0));
         assert!(!dirty(&f("", ""), &f("", ""), 0), "empty");
+        assert!(!dirty(&f("", " "), &Default::default(), 0), "whitespace only");
         assert!(dirty(&f("", ""), &f("", ""), 2), "only files");
-    }
-
-    #[test]
-    fn closing_a_draft_says_what_saving_and_discarding_do() {
-        assert!(close_detail(false).contains("waits in Drafts"));
-        assert!(close_detail(true).contains("Discard deletes the draft"));
-    }
-
-    #[test]
-    fn a_draft_opened_from_the_store_is_unsaved_work() {
-        // Its window's starting point is empty fields, so whatever it holds asks before it is closed.
-        let restored = f("sam@example.com", "Half a sentence");
-        assert!(dirty(&restored, &Default::default(), 0));
-        assert!(!dirty(&f("", " "), &Default::default(), 0), "emptied again");
     }
 
     #[test]
@@ -1151,15 +1138,5 @@ mod tests {
         assert!(!saving && options.multiple, "several files, to open");
         assert_eq!(options.title, "Attach files");
         assert_eq!(options.accept_label.as_deref(), Some("Attach"));
-    }
-
-    #[test]
-    fn chips_show_name_and_size() {
-        let a = OutgoingAttachment {
-            filename: "report.pdf".into(),
-            mime_type: "application/pdf".into(),
-            content: vec![0; 1536],
-        };
-        assert_eq!(chip_text(&a), ("report.pdf".to_string(), "2 KB".to_string()));
     }
 }

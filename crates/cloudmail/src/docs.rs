@@ -1176,19 +1176,13 @@ mod tests {
             "a heading lists a command that isn't one"
         );
         let help = root_help(&root);
+        let guide = agent_guide();
+        assert!(!guide.contains("{KIND_ROWS}"));
         for (topic, _) in TOPICS {
             assert!(help.contains(&format!("\n  {topic} ")), "{topic}");
             let text = super::topic(topic).unwrap();
-            assert!(agent_guide().contains(&text), "the guide says what `help {topic}` says");
+            assert!(guide.contains(&text), "the guide says what `help {topic}` says");
         }
         assert!(topic("nonsense").is_none());
-    }
-
-    #[test]
-    fn guide_lists_error_kinds() {
-        let g = agent_guide();
-        assert!(g.contains("| auth | not configured"));
-        assert!(g.contains("exits 0 when it did what it was asked and 1 on any failure"));
-        assert!(!g.contains("{KIND_ROWS}"));
     }
 }

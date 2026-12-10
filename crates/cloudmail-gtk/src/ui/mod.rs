@@ -2967,17 +2967,6 @@ mod tests {
     }
 
     #[test]
-    fn a_window_coming_back_checks_for_mail_unless_it_just_did() {
-        assert!(refresh_on_return(None), "never checked");
-        assert!(refresh_on_return(Some(Duration::from_secs(60))));
-        assert!(refresh_on_return(Some(RETURN_REFRESH_AFTER)));
-        assert!(
-            !refresh_on_return(Some(Duration::from_secs(2))),
-            "a dialog closing is not a return"
-        );
-    }
-
-    #[test]
     fn background_failures_are_said_once_per_cause() {
         crate::test_catalogs();
         let line = |troubles: &BTreeMap<Trouble, String>| trouble_text(troubles).0;

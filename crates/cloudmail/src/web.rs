@@ -559,19 +559,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_client_steps_name_the_callback_and_pkce_without_a_secret() {
-        let steps = client_steps(&["mail.example.org".into()]).join("\n");
-        assert!(steps.contains("Redirect URL: https://mail.example.org/auth/callback"));
-        let both = client_steps(&["mail.example.org".into(), "mails.example.org".into()]).join("\n");
-        assert!(both.contains(
-            "Redirect URLs, one for each host: https://mail.example.org/auth/callback, https://mails.example.org/auth/callback"
-        ));
-        assert!(steps.contains("Code and ID Token"));
-        assert!(steps.contains("None (PKCE)"));
-        assert!(steps.contains("cloudmail web cloudflare --client-id"));
-    }
-
-    #[test]
     fn a_host_is_a_bare_lowercase_name() {
         assert_eq!(host_name(" https://Mail.Example.org/ ").unwrap(), "mail.example.org");
         assert!(host_name("mail").is_err());

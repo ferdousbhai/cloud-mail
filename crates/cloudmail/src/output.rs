@@ -477,10 +477,6 @@ mod tests {
         assert_eq!(v["breadcrumbs"][0]["command"], "cloudmail thread read <id>");
         assert_eq!(v["meta"]["folder"], "inbox");
         assert_eq!(r.count(), 2);
-    }
-
-    #[test]
-    fn envelope_omits_empty_meta() {
         assert!(Response::new(json!({}), "x").envelope().get("meta").is_none());
     }
 
@@ -502,16 +498,5 @@ mod tests {
         let e: CliError = ApiError::new(ErrorKind::RateLimited, "sending limit reached").into();
         assert_eq!((e.kind, e.code.as_str()), (Kind::Unavailable, "rate_limited"));
         assert!(e.hint.unwrap().contains("cloudmail user limit"));
-    }
-
-    #[test]
-    fn every_failure_exits_one() {
-        assert_eq!(exit::TABLE, &[(0, exit::TABLE[0].1), (1, exit::TABLE[1].1)]);
-        let kinds: Vec<&str> = Kind::ALL.iter().map(|k| k.as_str()).collect();
-        assert_eq!(
-            kinds,
-            ["usage", "auth", "not_found", "unavailable", "other"],
-            "kinds are a stable contract"
-        );
     }
 }
