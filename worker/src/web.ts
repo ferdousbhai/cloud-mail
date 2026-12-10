@@ -5,11 +5,9 @@
  * script, under a nonce-based Content-Security-Policy; nothing comes from anywhere else.
  */
 import { handleApi } from "./api";
-import { sendOverdue } from "./extras";
-import { handleMcp, MCP_PATH } from "./mcp";
-import { handleOAuth } from "./oauth";
+import { sendOverdue, webBoot } from "./extras";
 import { handleAuth, sessionFor, signInConfig, signInPage } from "./signin";
-import { error, json } from "./util";
+import { error, isWebRequest, json, webSettings } from "./util";
 import { openWatcher } from "./watchers";
 import appCss from "../web/app.css?raw";
 import appJs from "../web/app.js?raw";
@@ -18,43 +16,37 @@ import indexHtml from "../web/index.html?raw";
 import manifest from "../web/manifest.webmanifest?raw";
 import serviceWorker from "../web/sw.js?raw";
 
-/**
- * The web client's hosts: from cloudflare.config.ts (`cloudmail web enable` writes them to install.json; WEB_HOST, the
- * first and then any others, comma-separated), or else from the WEB_ACCESS secret the browser's first-run setup sets
- * (firstrun.ts; JSON, `{host}`, named when Cloudflare Access stood in front of the web client). `host` is the first.
- * Null: off.
- */
-export function webSettings(env: Env): { host: string; hosts: string[] } | null {
-  const hosts = (env.WEB_HOST ?? "")
-    .split(",")
-    .map((h) => h.trim().toLowerCase())
-    .filter(Boolean);
-  if (hosts.length) return { host: hosts[0], hosts };
-  try {
-    const w = env.WEB_ACCESS ? JSON.parse(env.WEB_ACCESS) : null;
-    if (typeof w?.host === "string" && w.host) {
-      const host = w.host.toLowerCase();
-      return { host, hosts: [host] };
-    }
-    return null;
-  } catch {
-    return null;
+export { isWebRequest, webSettings };
+
+/** Fast 64-bit FNV-1a pair as 16 hex chars for asset cache-busting and ETags. */
+function assetHash(s: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193);
+    h2 = Math.imul(h2 ^ (c + i), 0x01000193);
   }
+  return (h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0");
 }
 
-/** Whether a request is for the web client: it came to one of the web client's hosts. */
-export function isWebRequest(req: Request, env: Env): boolean {
-  const web = webSettings(env);
-  return !!web && web.hosts.includes(new URL(req.url).hostname);
+function asset(body: string, type: string) {
+  const hash = assetHash(body);
+  return { body, type, hash, etag: `"${hash}"` };
 }
 
-const FILES: Record<string, { body: string; type: string }> = {
-  "/app.js": { body: appJs, type: "text/javascript; charset=utf-8" },
-  "/app.css": { body: appCss, type: "text/css; charset=utf-8" },
-  "/sw.js": { body: serviceWorker, type: "text/javascript; charset=utf-8" },
-  "/icon.svg": { body: iconSvg, type: "image/svg+xml" },
-  "/manifest.webmanifest": { body: manifest, type: "application/manifest+json" },
+const FILES: Record<string, ReturnType<typeof asset>> = {
+  "/app.js": asset(appJs, "text/javascript; charset=utf-8"),
+  "/app.css": asset(appCss, "text/css; charset=utf-8"),
+  "/sw.js": asset(serviceWorker, "text/javascript; charset=utf-8"),
+  "/icon.svg": asset(iconSvg, "image/svg+xml"),
+  "/manifest.webmanifest": asset(manifest, "application/manifest+json"),
 };
+
+// Pre-inline CSS and versioned script hash once per isolate; only the per-request CSP nonce varies.
+const PAGE_TEMPLATE = indexHtml
+  .replace("{{css}}", () => appCss)
+  .replace("{{jsVersion}}", () => FILES["/app.js"].hash);
 
 const COMMON_HEADERS = {
   "x-content-type-options": "nosniff",
@@ -64,12 +56,12 @@ const COMMON_HEADERS = {
   "permissions-policy": "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
 };
 
-/** The page's policy: its own nonce'd script (and what that script loads), its own styles, and nothing from elsewhere. */
+/** The page's policy: its own nonce'd script and stylesheet (and what that script loads), and nothing from elsewhere. */
 export function pagePolicy(nonce: string): string {
   return [
     "default-src 'none'",
     `script-src 'nonce-${nonce}' 'strict-dynamic'`,
-    "style-src 'self'",
+    `style-src 'nonce-${nonce}' 'self'`,
     // https: only for a message's remote images, once the reader asks for them (its frame has its own, narrower rules).
     "img-src 'self' data: blob: https:",
     "connect-src 'self'",
@@ -83,10 +75,52 @@ export function pagePolicy(nonce: string): string {
   ].join("; ");
 }
 
-function page(): Response {
+const VIEW_BY_PATH: Record<string, string> = {
+  "/": "inbox",
+  "/screener": "screener",
+  "/reply-later": "reply_later",
+  "/set-aside": "set_aside",
+  "/snoozed": "snoozed",
+  "/starred": "starred",
+  "/label": "label",
+  "/drafts": "drafts",
+  "/sent": "sent",
+  "/archive": "archive",
+  "/search": "search",
+};
+
+function bootPathFor(url: URL): string {
+  const clean = url.pathname.replace(/\/+$/, "") || "/";
+  const view = VIEW_BY_PATH[clean] ?? "inbox";
+  const params = new URLSearchParams({ view });
+  const label = url.searchParams.get("l") ?? "";
+  if (view === "label" && label) params.set("label", label);
+  return `/api/web/boot?${params}`;
+}
+
+function page(url: URL): Response {
   const nonce = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16))));
-  return new Response(indexHtml.replaceAll("{{nonce}}", nonce), {
-    headers: { ...COMMON_HEADERS, "content-type": "text/html; charset=utf-8", "content-security-policy": pagePolicy(nonce), "cache-control": "no-store" },
+  return new Response(PAGE_TEMPLATE.replaceAll("{{nonce}}", nonce), {
+    headers: {
+      ...COMMON_HEADERS,
+      "content-type": "text/html; charset=utf-8",
+      "content-security-policy": pagePolicy(nonce),
+      "cache-control": "no-store",
+      // Start fetching the script and bootstrap data in parallel from packet 1 of the document response.
+      link: `</app.js?v=${FILES["/app.js"].hash}>; rel=modulepreload, <${bootPathFor(url)}>; rel=preload; as=fetch; crossorigin=anonymous`,
+    },
+  });
+}
+
+function staticFile(req: Request, path: string, url: URL, file: ReturnType<typeof asset>): Response {
+  const versioned = path !== "/sw.js" && url.searchParams.get("v") === file.hash;
+  const cacheControl = versioned ? "private, max-age=31536000, immutable" : "private, no-cache";
+  const inm = req.headers.get("if-none-match");
+  if (inm && inm.split(",").some((t) => t.trim().replace(/^W\//, "") === file.etag)) {
+    return new Response(null, { status: 304, headers: { ...COMMON_HEADERS, etag: file.etag, "cache-control": cacheControl } });
+  }
+  return new Response(file.body, {
+    headers: { ...COMMON_HEADERS, "content-type": file.type, etag: file.etag, "cache-control": cacheControl },
   });
 }
 
@@ -97,9 +131,14 @@ export async function handleWeb(req: Request, env: Env, ctx?: ExecutionContext):
   const url = new URL(req.url);
   const path = url.pathname;
   // Agents through MCP, and the OAuth that lets them in (mcp.ts, oauth.ts): they carry tokens, not this browser's session.
-  if (path === MCP_PATH) return withHeaders(await handleMcp(req, env, url, ctx));
-  const oauth = await handleOAuth(req, env, url);
-  if (oauth) return oauth;
+  if (path === "/mcp") {
+    const { handleMcp } = await import("./mcp");
+    return withHeaders(await handleMcp(req, env, url, ctx));
+  }
+  if (path.startsWith("/oauth/") || path.startsWith("/.well-known/")) {
+    const oauth = await (await import("./oauth")).handleOAuth(req, env, url);
+    if (oauth) return oauth;
+  }
   const auth = await handleAuth(req, env, url, ctx);
   if (auth) return auth;
   const session = await sessionFor(req, env);
@@ -113,33 +152,32 @@ export async function handleWeb(req: Request, env: Env, ctx?: ExecutionContext):
   if (!path.startsWith("/api/")) {
     if (req.method !== "GET" && req.method !== "HEAD") return error("method not allowed", 405);
     const file = FILES[path];
-    if (file) {
-      return new Response(file.body, { headers: { ...COMMON_HEADERS, "content-type": file.type, "cache-control": "no-cache" } });
-    }
+    if (file) return staticFile(req, path, url, file);
     // Every other path is the app, which reads where it is from the URL.
-    return page();
+    return page(url);
   }
 
   // A page elsewhere can make the browser send a request here with the session cookie (on a top-level navigation);
   // it can't add a header without asking first (CORS), and nothing here answers that question.
   if (req.method !== "GET" && req.method !== "HEAD") {
     const site = req.headers.get("sec-fetch-site");
-    if (req.headers.get("x-cloudmail") !== "web" || (site && site !== "same-origin")) return error("cross-site request refused", 403);
+    if (req.headers.get("x-cloudmail") !== "web" || (site && site !== "same-origin")) return withHeaders(error("cross-site request refused", 403));
   }
   // New-mail notices: the user's own Watchers object, as for `cloudmail watch`, its sockets tagged as the browser's.
   // A WebSocket is not held to CORS: only this host's own page may open one.
   if (path === "/api/watch") {
-    if (req.headers.get("origin") !== url.origin) return error("cross-site request refused", 403);
+    if (req.headers.get("origin") !== url.origin) return withHeaders(error("cross-site request refused", 403));
     return openWatcher(env, caller.id, "web", req);
   }
-  if (CLI_ONLY.test(path)) return error("this is done with the cloudmail command, not in the browser", 403);
+  if (CLI_ONLY.test(path)) return withHeaders(error("this is done with the cloudmail command, not in the browser", 403));
   if (path === "/api/web/session") {
     // A Cloudflare sign-in names a user id, which is no one's to read: the page shows the user's name.
-    return json({ user: { name: caller.name }, signed_in_with: session.provider, email: session.provider === "google" ? session.identity : null });
+    return withHeaders(json({ user: { name: caller.name }, signed_in_with: session.provider, email: session.provider === "google" ? session.identity : null }));
   }
 
   // Undo send hands a draft to a timer; this is the net under a timer the platform stopped.
   ctx?.waitUntil(sendOverdue(env, caller).catch((err) => console.error("overdue sends", err)));
+  if (path === "/api/web/boot" && req.method === "GET") return withHeaders(await webBoot(env, caller, url));
   return withHeaders(await handleApi(req, env, ctx, caller));
 }
 

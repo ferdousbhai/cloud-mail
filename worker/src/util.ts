@@ -1,4 +1,4 @@
-import { addressParser, type Address as PMAddress } from "postal-mime";
+import type { Address as PMAddress } from "postal-mime";
 
 export interface Address {
   name: string;
@@ -32,9 +32,10 @@ export function flattenAddresses(list: PMAddress[] | PMAddress | undefined): Add
 }
 
 /** Parses "Name <a@b.com>", "a@b.com" or comma-separated lists of either. */
-export function parseAddressList(input: string | string[] | undefined): Address[] {
+export async function parseAddressList(input: string | string[] | undefined): Promise<Address[]> {
   if (!input) return [];
   const parts = Array.isArray(input) ? input : [input];
+  const { addressParser } = await import("postal-mime");
   return parts.flatMap((p) => flattenAddresses(addressParser(p))).filter((a) => a.email.includes("@"));
 }
 
@@ -118,12 +119,14 @@ export function arrayBufferToBase64(buf: ArrayBuffer): string {
   return btoa(binary);
 }
 
+const ENC = new TextEncoder();
+
 export function toArrayBuffer(content: ArrayBuffer | Uint8Array | string): ArrayBuffer | Uint8Array {
-  return typeof content === "string" ? new TextEncoder().encode(content) : content;
+  return typeof content === "string" ? ENC.encode(content) : content;
 }
 
 export function byteLength(s: string): number {
-  return new TextEncoder().encode(s).length;
+  return ENC.encode(s).length;
 }
 
 export function json(data: unknown, status = 200): Response {
@@ -138,9 +141,38 @@ export function error(message: string, status = 400): Response {
 }
 
 export function timingSafeEqual(a: string, b: string): boolean {
-  const enc = new TextEncoder();
-  const ab = enc.encode(a);
-  const bb = enc.encode(b);
+  const ab = ENC.encode(a);
+  const bb = ENC.encode(b);
   if (ab.length !== bb.length) return false;
   return crypto.subtle.timingSafeEqual(ab, bb);
+}
+
+/**
+ * The web client's hosts: from cloudflare.config.ts (`cloudmail web enable` writes them to install.json; WEB_HOST, the
+ * first and then any others, comma-separated), or else from the WEB_ACCESS secret the browser's first-run setup sets
+ * (firstrun.ts; JSON, `{host}`, named when Cloudflare Access stood in front of the web client). `host` is the first.
+ * Null: off.
+ */
+export function webSettings(env: Env): { host: string; hosts: string[] } | null {
+  const hosts = (env.WEB_HOST ?? "")
+    .split(",")
+    .map((h) => h.trim().toLowerCase())
+    .filter(Boolean);
+  if (hosts.length) return { host: hosts[0], hosts };
+  try {
+    const w = env.WEB_ACCESS ? JSON.parse(env.WEB_ACCESS) : null;
+    if (typeof w?.host === "string" && w.host) {
+      const host = w.host.toLowerCase();
+      return { host, hosts: [host] };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/** Whether a request is for the web client: it came to one of the web client's hosts. */
+export function isWebRequest(req: Request, env: Env): boolean {
+  const web = webSettings(env);
+  return !!web && web.hosts.includes(new URL(req.url).hostname);
 }

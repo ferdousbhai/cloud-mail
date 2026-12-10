@@ -64,16 +64,22 @@ export async function withLabels<T extends { id: string; labels?: Label[] }>(env
   return threads;
 }
 
-async function listLabels(env: Env, userId: string) {
-  const rows = await env.DB.prepare(
+export function listLabelsStmt(env: Env, userId: string) {
+  return env.DB.prepare(
     `SELECT l.id, l.name, l.color,
-       (SELECT COUNT(*) FROM thread_labels tl JOIN threads t ON t.id = tl.thread_id WHERE tl.label_id = l.id AND t.folder != 'blocked') AS threads,
-       (SELECT COUNT(*) FROM thread_labels tl JOIN threads t ON t.id = tl.thread_id WHERE tl.label_id = l.id AND t.folder != 'blocked' AND t.unread = 1) AS unread
-     FROM labels l WHERE l.user_id = ? ORDER BY l.name COLLATE NOCASE`,
-  )
-    .bind(userId)
-    .all<Label & { threads: number; unread: number }>();
-  return rows.results;
+       COUNT(t.id) AS threads,
+       COALESCE(SUM(t.unread), 0) AS unread
+     FROM labels l
+     LEFT JOIN thread_labels tl ON tl.label_id = l.id
+     LEFT JOIN threads t ON t.id = tl.thread_id AND t.folder != 'blocked'
+     WHERE l.user_id = ?
+     GROUP BY l.id
+     ORDER BY l.name COLLATE NOCASE`,
+  ).bind(userId);
+}
+
+async function listLabels(env: Env, userId: string) {
+  return (await listLabelsStmt(env, userId).all<Label & { threads: number; unread: number }>()).results;
 }
 
 /** Whether another of the user's labels has this name. */
@@ -84,13 +90,11 @@ async function nameTaken(env: Env, userId: string, name: string, except?: string
   return !!row;
 }
 
-async function owned(env: Env, userId: string, threadId: string): Promise<boolean> {
-  return !!(await env.DB.prepare("SELECT 1 AS hit FROM threads WHERE id = ? AND user_id = ?").bind(threadId, userId).first());
-}
-
-async function threadLabels(env: Env, userId: string, threadId: string): Promise<Label[]> {
-  const [t] = await withLabels(env, userId, [{ id: threadId } as { id: string; labels?: Label[] }]);
-  return t.labels ?? [];
+export function threadLabelsStmt(env: Env, userId: string, threadId: string) {
+  return env.DB.prepare(
+    `SELECT l.id, l.name, l.color FROM thread_labels tl JOIN labels l ON l.id = tl.label_id
+     WHERE l.user_id = ? AND tl.thread_id = ? ORDER BY l.name COLLATE NOCASE`,
+  ).bind(userId, threadId);
 }
 
 /** The endpoints of stars and labels, or null for a path that isn't one of them. */
@@ -109,28 +113,39 @@ export async function labels(env: Env, u: Caller, req: Request, url: URL): Promi
   }
 
   if (method === "POST" && (m = path.match(/^\/api\/threads\/([\w-]+)\/labels$/))) {
+    const threadId = m[1];
     const body = await readJson<{ add?: unknown; remove?: unknown }>(req);
     if (!body) return error("invalid JSON");
+    const addRaw = body.add ?? [];
+    const removeRaw = body.remove ?? [];
+    if (!Array.isArray(addRaw) || addRaw.some((x) => typeof x !== "string")) return error("add must be a list of label IDs or names");
+    if (!Array.isArray(removeRaw) || removeRaw.some((x) => typeof x !== "string")) return error("remove must be a list of label IDs or names");
+    const [allRes, ownedRes] = await env.DB.batch([
+      env.DB.prepare("SELECT id, name, color FROM labels WHERE user_id = ?").bind(u.id),
+      env.DB.prepare("SELECT 1 AS hit FROM threads WHERE id = ? AND user_id = ?").bind(threadId, u.id),
+    ]);
+    const userLabels = allRes.results as Label[];
+    const resolve = (key: string) => {
+      const k = key.trim();
+      const low = k.toLowerCase();
+      return userLabels.find((l) => l.id === k || l.name.toLowerCase() === low);
+    };
     const lists: Record<"add" | "remove", Label[]> = { add: [], remove: [] };
-    for (const name of ["add", "remove"] as const) {
-      const given = body[name] ?? [];
-      if (!Array.isArray(given) || given.some((x) => typeof x !== "string")) return error(`${name} must be a list of label IDs or names`);
+    for (const [name, given] of [["add", addRaw], ["remove", removeRaw]] as const) {
       for (const key of given as string[]) {
-        const label = await findLabel(env, u.id, key);
+        const label = resolve(key);
         if (!label) return error(`no label ${JSON.stringify(key)}; create it first (POST /api/labels)`, 404);
         lists[name].push(label);
       }
     }
-    if (!(await owned(env, u.id, m[1]))) return error("not found", 404);
+    if (!ownedRes.results.length) return error("not found", 404);
     const stmts = [
-      ...lists.add.map((l) => env.DB.prepare("INSERT OR IGNORE INTO thread_labels (thread_id, label_id) VALUES (?, ?)").bind(m![1], l.id)),
-      ...lists.remove.map((l) => env.DB.prepare("DELETE FROM thread_labels WHERE thread_id = ? AND label_id = ?").bind(m![1], l.id)),
+      ...lists.add.map((l) => env.DB.prepare("INSERT OR IGNORE INTO thread_labels (thread_id, label_id) VALUES (?, ?)").bind(threadId, l.id)),
+      ...lists.remove.map((l) => env.DB.prepare("DELETE FROM thread_labels WHERE thread_id = ? AND label_id = ?").bind(threadId, l.id)),
     ];
-    if (stmts.length) {
-      await env.DB.batch(stmts);
-      await notifyWatchers(env, u.id);
-    }
-    return json({ ok: true, labels: await threadLabels(env, u.id, m[1]) });
+    const results = await env.DB.batch([...stmts, threadLabelsStmt(env, u.id, threadId)]);
+    if (stmts.length) await notifyWatchers(env, u.id);
+    return json({ ok: true, labels: results[results.length - 1].results as Label[] });
   }
 
   if (path === "/api/labels") {
@@ -140,8 +155,13 @@ export async function labels(env: Env, u: Caller, req: Request, url: URL): Promi
     const name = cleanName(body?.name);
     if (typeof name !== "string") return error(name.error);
     if (body?.color !== undefined && !cleanColor(body.color)) return error("color must be #rrggbb");
-    if (await nameTaken(env, u.id, name)) return error(`there is already a label named ${name}`, 409);
-    const count = (await env.DB.prepare("SELECT COUNT(*) AS n FROM labels WHERE user_id = ?").bind(u.id).first<{ n: number }>())?.n ?? 0;
+    const stats = await env.DB.prepare(
+      "SELECT COUNT(*) AS n, EXISTS(SELECT 1 FROM labels WHERE user_id = ?1 AND name = ?2 COLLATE NOCASE) AS taken FROM labels WHERE user_id = ?1",
+    )
+      .bind(u.id, name)
+      .first<{ n: number; taken: number }>();
+    if (stats?.taken) return error(`there is already a label named ${name}`, 409);
+    const count = stats?.n ?? 0;
     if (count >= MAX_LABELS) return error(`at most ${MAX_LABELS} labels`, 409);
     const label: Label = { id: newId("l"), name, color: cleanColor(body?.color) ?? LABEL_COLORS[count % LABEL_COLORS.length] };
     await env.DB.prepare("INSERT INTO labels (id, user_id, name, color, created_at) VALUES (?, ?, ?, ?, ?)").bind(label.id, u.id, label.name, label.color, Date.now()).run();

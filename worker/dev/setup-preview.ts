@@ -10,10 +10,10 @@ import type { Plan } from "../src/provision";
 const dir = process.argv[2] ?? "setup-preview";
 mkdirSync(dir, { recursive: true });
 
-const plan: Plan = { address: "alex@example.com", signIn: "alex.rivera@gmail.com", host: "mail.example.com", worker: "cloudmail", subdomain: "alex" };
+const plan: Plan = { address: "alex@example.com", clientId: "cf-oauth-client-id", host: "mail.example.com", worker: "cloudmail", subdomain: "alex" };
 const pages: Record<string, Response> = {
   "1-setup": setupPage({}),
-  "2-move-mail": setupPage({ address: plan.address, signIn: plan.signIn, moveFrom: "aspmx.l.google.com, alt1.aspmx.l.google.com" }),
+  "2-move-mail": setupPage({ address: plan.address, clientId: plan.clientId, moveFrom: "aspmx.l.google.com, alt1.aspmx.l.google.com" }),
   "3-almost": resultPage(plan, {
     complete: false,
     steps: [
@@ -23,10 +23,9 @@ const pages: Record<string, Response> = {
       { step: "route alex@example.com", status: "done" },
       { step: "sending from example.com", status: "done" },
       {
-        step: "Zero Trust team",
+        step: "your Cloudflare user",
         status: "blocked",
-        detail: "Cloudflare Access needs a Zero Trust team on your account. Open Zero Trust once and choose a team name (it's free), then run setup again.",
-        link: "https://one.dash.cloudflare.com/",
+        detail: "Cloudflare didn't say your user id. Run setup again.",
       },
     ],
   }),
@@ -39,11 +38,10 @@ const pages: Record<string, Response> = {
       { step: "Email Routing for example.com", status: "done" },
       { step: "route alex@example.com", status: "done" },
       { step: "sending from example.com", status: "warning", detail: "Cloudflare said: Email Sending is not enabled for this account. Mail comes in without it; turn on sending for example.com under Email Service in the dashboard." },
-      { step: "Zero Trust team", status: "exists", detail: "alex.cloudflareaccess.com" },
-      { step: "Access policy", status: "done", detail: "alex.rivera@gmail.com, alex@example.com" },
-      { step: "Access application", status: "done", detail: "mail.example.com" },
+      { step: "your Cloudflare user", status: "exists", detail: "alex@example.com" },
       { step: "web client at mail.example.com", status: "done" },
-      { step: "mailbox alex@example.com", status: "done", detail: "alex.rivera@gmail.com also signs in" },
+      { step: "mailbox alex@example.com", status: "done" },
+      { step: "web sign-in", status: "done", detail: "your Cloudflare account, through OAuth client cf-oauth-client-id" },
       { step: "admin key", status: "done" },
     ],
   }),

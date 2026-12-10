@@ -295,22 +295,22 @@ export async function setSenderStatus(
 }
 
 export async function deleteThread(env: Env, userId: string, threadId: string): Promise<boolean> {
-  const owned = await env.DB.prepare("SELECT 1 AS hit FROM threads WHERE id = ? AND user_id = ?").bind(threadId, userId).first();
-  if (!owned) return false;
-  const messages = await env.DB.prepare("SELECT raw_key, html_key, text_key FROM messages WHERE thread_id = ?")
-    .bind(threadId)
-    .all<{ raw_key: string | null; html_key: string | null; text_key: string | null }>();
-  const atts = await env.DB.prepare(
-    "SELECT a.r2_key FROM attachments a JOIN messages m ON m.id = a.message_id WHERE m.thread_id = ?",
-  )
-    .bind(threadId)
-    .all<{ r2_key: string }>();
+  const [ownedRes, msgRes, attRes] = await env.DB.batch([
+    env.DB.prepare("SELECT 1 AS hit FROM threads WHERE id = ? AND user_id = ?").bind(threadId, userId),
+    env.DB.prepare("SELECT raw_key, html_key, text_key FROM messages WHERE thread_id = ? AND user_id = ?").bind(threadId, userId),
+    env.DB.prepare("SELECT a.r2_key FROM attachments a JOIN messages m ON m.id = a.message_id WHERE m.thread_id = ? AND m.user_id = ?").bind(threadId, userId),
+  ]);
+  if (!ownedRes.results.length) return false;
+  const messages = msgRes.results as { raw_key: string | null; html_key: string | null; text_key: string | null }[];
+  const atts = attRes.results as { r2_key: string }[];
 
   const keys = [
-    ...messages.results.flatMap((m) => [m.raw_key, m.html_key, m.text_key]),
-    ...atts.results.map((a) => a.r2_key),
+    ...messages.flatMap((m) => [m.raw_key, m.html_key, m.text_key]),
+    ...atts.map((a) => a.r2_key),
   ].filter((k): k is string => !!k);
-  for (let i = 0; i < keys.length; i += 1000) await env.BUCKET.delete(keys.slice(i, i + 1000));
+  const deletes: Promise<void>[] = [];
+  for (let i = 0; i < keys.length; i += 1000) deletes.push(env.BUCKET.delete(keys.slice(i, i + 1000)));
+  if (deletes.length) await Promise.all(deletes);
 
   const res = await env.DB.batch([
     env.DB.prepare("DELETE FROM messages_fts WHERE rowid IN (SELECT rowid FROM messages WHERE thread_id = ?)").bind(threadId),

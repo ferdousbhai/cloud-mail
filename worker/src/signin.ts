@@ -106,14 +106,17 @@ export function random(bytes: number): string {
   return b64url(crypto.getRandomValues(new Uint8Array(bytes)));
 }
 
+const ENC = new TextEncoder();
+const DEC = new TextDecoder();
+
 export async function sha256(s: string): Promise<Uint8Array> {
-  return new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)));
+  return new Uint8Array(await crypto.subtle.digest("SHA-256", ENC.encode(s)));
 }
 
 /** A JSON object, base64url-encoded; null for anything else. */
 export function json64(s: string): Record<string, unknown> | null {
   try {
-    const v = JSON.parse(new TextDecoder().decode(unb64url(s)));
+    const v = JSON.parse(DEC.decode(unb64url(s)));
     return v && typeof v === "object" && !Array.isArray(v) ? v : null;
   } catch {
     return null;
@@ -124,15 +127,7 @@ export function json64(s: string): Record<string, unknown> | null {
 
 const hmacKeys = new Map<string, CryptoKey>();
 
-/** The key cookies are signed with: made once, by whichever request first needs it, and kept in D1. */
-async function signingKey(env: Env): Promise<CryptoKey> {
-  let hex = (await env.DB.prepare("SELECT session_key FROM web_signin WHERE id = 1").first<{ session_key: string }>())?.session_key ?? "";
-  if (!hex) {
-    // Two requests at once: the first one's stays, and both read it back.
-    await env.DB.prepare("UPDATE web_signin SET session_key = ? WHERE id = 1 AND session_key = ''").bind(toHex(crypto.getRandomValues(new Uint8Array(32)))).run();
-    hex = (await env.DB.prepare("SELECT session_key FROM web_signin WHERE id = 1").first<{ session_key: string }>())?.session_key ?? "";
-    if (!hex) throw new Error("no web_signin row");
-  }
+async function importHmacKey(hex: string): Promise<CryptoKey> {
   let key = hmacKeys.get(hex);
   if (!key) {
     const raw = Uint8Array.from(hex.match(/../g) ?? [], (h) => Number.parseInt(h, 16));
@@ -142,24 +137,39 @@ async function signingKey(env: Env): Promise<CryptoKey> {
   return key;
 }
 
+/** The key cookies are signed with: made once, by whichever request first needs it, and kept in D1. */
+async function signingKey(env: Env): Promise<CryptoKey> {
+  let hex = (await env.DB.prepare("SELECT session_key FROM web_signin WHERE id = 1").first<{ session_key: string }>())?.session_key ?? "";
+  if (!hex) {
+    // Two requests at once: the first one's stays, and both read it back.
+    await env.DB.prepare("UPDATE web_signin SET session_key = ? WHERE id = 1 AND session_key = ''").bind(toHex(crypto.getRandomValues(new Uint8Array(32)))).run();
+    hex = (await env.DB.prepare("SELECT session_key FROM web_signin WHERE id = 1").first<{ session_key: string }>())?.session_key ?? "";
+    if (!hex) throw new Error("no web_signin row");
+  }
+  return importHmacKey(hex);
+}
+
+function splitSigned(signed: string): { value: string; mac: Uint8Array } | null {
+  const dot = signed.lastIndexOf(".");
+  if (dot <= 0) return null;
+  try {
+    return { value: signed.slice(0, dot), mac: unb64url(signed.slice(dot + 1)) };
+  } catch {
+    return null;
+  }
+}
+
 /** `value.signature`, the signature over the purpose and the value, so one kind of cookie never passes for another. */
 export async function sign(env: Env, purpose: string, value: string): Promise<string> {
-  const mac = await crypto.subtle.sign("HMAC", await signingKey(env), new TextEncoder().encode(`${purpose}.${value}`));
+  const mac = await crypto.subtle.sign("HMAC", await signingKey(env), ENC.encode(`${purpose}.${value}`));
   return `${value}.${b64url(new Uint8Array(mac))}`;
 }
 
 export async function unsign(env: Env, purpose: string, signed: string): Promise<string | null> {
-  const dot = signed.lastIndexOf(".");
-  if (dot <= 0) return null;
-  const value = signed.slice(0, dot);
-  let mac: Uint8Array;
-  try {
-    mac = unb64url(signed.slice(dot + 1));
-  } catch {
-    return null;
-  }
-  const ok = await crypto.subtle.verify("HMAC", await signingKey(env), mac, new TextEncoder().encode(`${purpose}.${value}`));
-  return ok ? value : null;
+  const parts = splitSigned(signed);
+  if (!parts) return null;
+  const ok = await crypto.subtle.verify("HMAC", await signingKey(env), parts.mac, ENC.encode(`${purpose}.${parts.value}`));
+  return ok ? parts.value : null;
 }
 
 function cookie(req: Request, name: string): string | null {
@@ -205,18 +215,20 @@ export async function createSession(env: Env, userId: string, provider: Provider
 export async function sessionFor(req: Request, env: Env): Promise<Session | null> {
   const raw = cookie(req, SESSION_COOKIE);
   if (!raw) return null;
-  const sid = await unsign(env, "session", raw);
-  if (!sid) return null;
+  const parts = splitSigned(raw);
+  if (!parts) return null;
   const row = await env.DB.prepare(
-    `SELECT s.user_id, s.provider, s.identity, u.name FROM web_sessions s JOIN users u ON u.id = s.user_id AND u.revoked_at IS NULL
+    `SELECT s.user_id, s.provider, s.identity, u.name, c.session_key
+     FROM web_sessions s JOIN users u ON u.id = s.user_id AND u.revoked_at IS NULL
      JOIN web_signin c ON c.id = 1
-     WHERE s.id = ?1 AND s.expires_at > ?2 AND (
+     WHERE s.id = ?1 AND s.expires_at > ?2 AND c.session_key != '' AND (
        (s.provider = 'cloudflare' AND s.user_id = ?3 AND c.cloudflare_client_id != '' AND c.admin_cloudflare_id != '' AND s.identity = c.admin_cloudflare_id)
        OR (s.provider = 'google' AND c.google_client_id != '' AND s.user_id = (SELECT user_id FROM web_logins WHERE email = s.identity)))`,
   )
-    .bind(toHex(await sha256(sid)), Date.now(), OWNER)
-    .first<{ user_id: string; provider: ProviderName; identity: string; name: string }>();
+    .bind(toHex(await sha256(parts.value)), Date.now(), OWNER)
+    .first<{ user_id: string; provider: ProviderName; identity: string; name: string; session_key: string }>();
   if (!row) return null;
+  if (!(await crypto.subtle.verify("HMAC", await importHmacKey(row.session_key), parts.mac, ENC.encode(`session.${parts.value}`)))) return null;
   // In the browser nobody is the admin: managing people and machines stays with the command line.
   return { caller: { id: row.user_id, name: row.name, admin: false, machine: null }, provider: row.provider, identity: row.identity };
 }
@@ -439,8 +451,7 @@ async function readPending(req: Request, env: Env): Promise<Pending | null> {
 }
 
 async function callback(req: Request, env: Env, url: URL, ctx?: ExecutionContext): Promise<Response> {
-  const config = await signInConfig(env);
-  const pending = await readPending(req, env);
+  const [config, pending] = await Promise.all([signInConfig(env), readPending(req, env)]);
   const clear = setCookie(PENDING_COOKIE, "", 0);
   const page = (error: string, status: number) => {
     const res = signInPage(env, { config, error }, status);

@@ -19,7 +19,7 @@
 import { upsertMailbox } from "./mailboxes";
 import { migrated } from "./migrate";
 import { type CfApi, cfApi, domainOf, type Outcome, type Plan, provision, putSecret, type Step } from "./provision";
-import { CLIENT_ID_RE, clientSteps } from "./signin";
+import { b64url, CLIENT_ID_RE, clientSteps, esc, json64, sha256 } from "./signin";
 import { OWNER } from "./users";
 import { normalizeEmail, toHex } from "./util";
 
@@ -104,7 +104,7 @@ async function start(req: Request, url: URL, fetcher: typeof fetch): Promise<Res
   }
 
   const verifier = b64url(crypto.getRandomValues(new Uint8Array(32)));
-  const challenge = b64url(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier))));
+  const challenge = b64url(await sha256(verifier));
   const state = `${b64url(crypto.getRandomValues(new Uint8Array(16)))}.${b64url(new TextEncoder().encode(url.origin))}`;
   const pending: Pending = { verifier, state, address, clientId };
   const to = new URL(OAUTH.authorize);
@@ -144,12 +144,8 @@ export async function mxElsewhere(domain: string, fetcher: typeof fetch = fetch)
 function readPending(req: Request): Pending | null {
   const cookie = (req.headers.get("cookie") ?? "").split(/;\s*/).find((c) => c.startsWith(`${COOKIE}=`));
   if (!cookie) return null;
-  try {
-    const p = JSON.parse(new TextDecoder().decode(unb64url(cookie.slice(COOKIE.length + 1)))) as Pending;
-    return typeof p.verifier === "string" && typeof p.state === "string" && typeof p.address === "string" && typeof p.clientId === "string" ? p : null;
-  } catch {
-    return null;
-  }
+  const p = json64(cookie.slice(COOKIE.length + 1)) as Pending | null;
+  return p && typeof p.verifier === "string" && typeof p.state === "string" && typeof p.address === "string" && typeof p.clientId === "string" ? p : null;
 }
 
 async function callback(req: Request, url: URL, env: Env, at: { worker: string; subdomain: string }, ctx: ExecutionContext | undefined, fetcher: typeof fetch) {
@@ -224,18 +220,6 @@ export async function runSetup(api: CfApi, plan: Plan, env: Env): Promise<SetupO
 }
 
 // ---------- pages ----------
-
-function b64url(bytes: Uint8Array): string {
-  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
-function unb64url(s: string): Uint8Array {
-  return Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4)), (c) => c.charCodeAt(0));
-}
-
-function esc(s: string): string {
-  return s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
-}
 
 function redirect(to: string): Response {
   return new Response(null, { status: 303, headers: { location: to, "cache-control": "no-store", "referrer-policy": "no-referrer" } });

@@ -144,19 +144,6 @@ async function nextPosition(env: Env, userId: string): Promise<number> {
 }
 
 /**
- * The reply notes of a mailbox the user is a member of; '' for none, or for an address that is no mailbox of theirs.
- */
-export async function replyNotes(env: Env, userId: string, email: string | null): Promise<string> {
-  if (!email) return "";
-  const row = await env.DB.prepare(
-    "SELECT m.reply_notes FROM mailboxes m JOIN mailbox_members mm ON mm.email = m.email WHERE m.email = ? AND mm.user_id = ?",
-  )
-    .bind(normalizeEmail(email), userId)
-    .first<{ reply_notes: string }>();
-  return row?.reply_notes ?? "";
-}
-
-/**
  * Makes a user a member of a mailbox: from now on its mail comes to them too, as their own copy, and they may send
  * from it. What came before stays with those who had it. False when there is no such mailbox.
  */

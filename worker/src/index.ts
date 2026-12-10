@@ -1,9 +1,6 @@
 import { handleApi } from "./api";
-import { handleFirstRun } from "./firstrun";
-import { handleEmail } from "./ingest";
 import { migrated } from "./migrate";
-import { error } from "./util";
-import { handleWeb, isWebRequest } from "./web";
+import { error, isWebRequest } from "./util";
 
 export { Watchers } from "./watchers";
 
@@ -13,10 +10,16 @@ export default {
       const full = withWatchers(env, ctx);
       await migrated(full);
       // A Worker without an admin yet (deployed by the Deploy to Cloudflare button) sets itself up at /setup.
-      const firstRun = await handleFirstRun(req, full, ctx);
-      if (firstRun) return firstRun;
+      if (!env.API_TOKEN) {
+        const { handleFirstRun } = await import("./firstrun");
+        const firstRun = await handleFirstRun(req, full, ctx);
+        if (firstRun) return firstRun;
+      }
       // The web client's host answers nothing but its sign-in page until someone signs in (web.ts, signin.ts).
-      if (isWebRequest(req, env)) return await handleWeb(req, full, ctx);
+      if (isWebRequest(req, env)) {
+        const { handleWeb } = await import("./web");
+        return await handleWeb(req, full, ctx);
+      }
       return await handleApi(req, full, ctx);
     } catch (err) {
       console.error("api error", err);
@@ -26,7 +29,8 @@ export default {
 
   async email(message, env, ctx): Promise<void> {
     const full = withWatchers(env, ctx);
-    await migrated(full);
+    // Loaded on demand so HTTP requests never initialize tldts's public-suffix trie at cold start.
+    const [{ handleEmail }] = await Promise.all([import("./ingest"), migrated(full)]);
     await handleEmail(message, full);
   },
 } satisfies ExportedHandler<Env>;

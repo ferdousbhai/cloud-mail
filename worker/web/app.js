@@ -35,9 +35,10 @@ function h(tag, props, ...kids) {
 }
 /** @param {Element} el @param {any[]} kids */
 function append(el, kids) {
-  for (const k of kids.flat(Infinity)) {
+  for (const k of kids) {
     if (k === null || k === undefined || k === false) continue;
-    el.append(k instanceof Node ? k : document.createTextNode(String(k)));
+    if (Array.isArray(k)) append(el, k);
+    else el.append(k instanceof Node ? k : String(k));
   }
 }
 /** @param {Element} el @param {...any} kids */
@@ -77,16 +78,22 @@ const PATHS = {
   plus: "M12 5v14 M5 12h14",
   signout: "M9 21H5V3h4 M16 17l5-5-5-5 M21 12H9",
 };
+/** @type {Partial<Record<keyof typeof PATHS, SVGSVGElement>>} */
+const ICON_CACHE = {};
 /** @param {keyof typeof PATHS} name */
 function icon(name) {
-  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-  svg.setAttribute("viewBox", "0 0 24 24");
-  svg.setAttribute("class", `icon icon-${name}`);
-  svg.setAttribute("aria-hidden", "true");
-  const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
-  path.setAttribute("d", PATHS[name]);
-  svg.append(path);
-  return svg;
+  let tpl = ICON_CACHE[name];
+  if (!tpl) {
+    tpl = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    tpl.setAttribute("viewBox", "0 0 24 24");
+    tpl.setAttribute("class", `icon icon-${name}`);
+    tpl.setAttribute("aria-hidden", "true");
+    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    path.setAttribute("d", PATHS[name]);
+    tpl.append(path);
+    ICON_CACHE[name] = tpl;
+  }
+  return /** @type {SVGSVGElement} */ (tpl.cloneNode(true));
 }
 
 const timeFmt = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
@@ -94,13 +101,24 @@ const dayFmt = new Intl.DateTimeFormat(undefined, { weekday: "short" });
 const dateFmt = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
 const yearFmt = new Intl.DateTimeFormat(undefined, { year: "numeric", month: "short", day: "numeric" });
 const fullFmt = new Intl.DateTimeFormat(undefined, { weekday: "short", year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+let dayCacheAt = 0;
+let dayStart = 0;
+let dayEnd = 0;
+let dayYear = 0;
 /** @param {number} ms */
 function when(ms) {
-  const d = new Date(ms);
-  const now = new Date();
-  if (d.toDateString() === now.toDateString()) return timeFmt.format(d);
-  if (now.getTime() - ms < 6 * 864e5 && ms < now.getTime()) return dayFmt.format(d);
-  return d.getFullYear() === now.getFullYear() ? dateFmt.format(d) : yearFmt.format(d);
+  const now = Date.now();
+  if (now >= dayEnd || now - dayCacheAt > 60_000) {
+    const d = new Date(now);
+    dayCacheAt = now;
+    dayYear = d.getFullYear();
+    d.setHours(0, 0, 0, 0);
+    dayStart = d.getTime();
+    dayEnd = dayStart + 864e5;
+  }
+  if (ms >= dayStart && ms < dayEnd) return timeFmt.format(ms);
+  if (now - ms < 6 * 864e5 && ms < now) return dayFmt.format(ms);
+  return new Date(ms).getFullYear() === dayYear ? dateFmt.format(ms) : yearFmt.format(ms);
 }
 /** @param {number} n */
 function size(n) {
@@ -135,12 +153,16 @@ async function api(path, { method = "GET", body } = {}) {
   /** @type {Response} */
   let res;
   try {
+    /** @type {Record<string, string>} */
+    const headers = {};
+    if (method !== "GET" && method !== "HEAD") headers["x-cloudmail"] = "web";
+    if (body !== undefined) headers["content-type"] = "application/json";
     res = await fetch(path, {
       method,
       credentials: "same-origin",
       // Nothing here redirects; should something, it is not this API's answer.
       redirect: "manual",
-      headers: { "x-cloudmail": "web", ...(body === undefined ? {} : { "content-type": "application/json" }) },
+      headers,
       body: body === undefined ? undefined : JSON.stringify(body),
     });
   } catch {
@@ -181,7 +203,9 @@ const S = {
   query: "",
   /** @type {Thread[]} */ threads: [],
   /** @type {any[]} */ screener: [],
+  /** Cached screener threads for the current Screener view. @type {Thread[]|null} */ screenerThreads: null,
   /** @type {any[]} */ drafts: [],
+  loading: true,
   hasMore: false,
   /** The thread or sender or draft picked in the list. @type {string|null} */ selected: null,
   /** @type {{thread: Thread, messages: any[], state?: any}|null} */ open: null,
@@ -206,7 +230,8 @@ const phone = () => matchMedia("(max-width: 820px)").matches;
 const els = /** @type {Record<string, any>} */ ({});
 
 function layout() {
-  els.side = h("nav", { class: "side", "aria-label": "Mailboxes" });
+  const shell = document.getElementById("app");
+  els.side = shell?.querySelector(".side") ?? h("nav", { class: "side", "aria-label": "Mailboxes" });
   els.search = h("input", {
     type: "search",
     placeholder: "Search all mail",
@@ -226,24 +251,24 @@ function layout() {
   });
   els.head = h("div", { class: "list-head" });
   els.rows = h("div", { class: "rows", role: "list" });
-  els.list = h(
-    "section",
-    { class: "list" },
+  els.list = shell?.querySelector(".list") ?? h("section", { class: "list" });
+  fill(
+    els.list,
     h(
       "div",
       { class: "list-top" },
-      h("button", { class: "tool menu-btn", title: "Mailboxes", onclick: () => document.body.classList.toggle("drawer") }, icon("menu")),
+      h("button", { class: "tool menu-btn", title: "Mailboxes", "aria-label": "Mailboxes", onclick: () => document.body.classList.toggle("drawer") }, icon("menu")),
       h("label", { class: "search" }, icon("search"), els.search, h("kbd", null, "/")),
     ),
     els.head,
     els.rows,
   );
-  els.read = h("main", { class: "read" });
+  els.read = shell?.querySelector(".read") ?? h("main", { class: "read" });
   els.toasts = h("div", { class: "toasts", role: "status", "aria-live": "polite" });
+  if (!shell) document.body.append(h("div", { class: "app", id: "app" }, els.side, els.list, els.read));
   document.body.append(
-    h("div", { class: "app" }, els.side, els.list, els.read),
     h("div", { class: "drawer-scrim", onclick: () => document.body.classList.remove("drawer") }),
-    h("button", { class: "fab", title: "Compose (c)", onclick: () => openCompose({}) }, icon("compose")),
+    h("button", { class: "fab", title: "Compose (c)", "aria-label": "Compose", onclick: () => openCompose({}) }, icon("compose")),
     els.toasts,
   );
 }
@@ -301,8 +326,7 @@ function renderSide() {
     h(
       "div",
       { class: "who" },
-      S.me ? `Signed in as ${S.me}` : "",
-      h("br"),
+      h("div", { class: "who-name" }, S.me ? `Signed in as ${S.me}` : ""),
       h("button", { class: "tool", onclick: showKeys, title: "Keyboard shortcuts (?)" }, icon("keys"), h("span", { class: "label" }, "Shortcuts")),
       h("button", { class: "tool", onclick: signOut, title: "Sign out of Cloudmail in this browser" }, icon("signout"), h("span", { class: "label" }, "Sign out")),
     ),
@@ -346,6 +370,7 @@ function go(view, opts = {}) {
   if (next !== location.pathname + location.search) history[opts.replace ? "replaceState" : "pushState"](null, "", next);
   if (changed) {
     S.threads = [];
+    S.loading = true;
     S.selected = opts.thread ?? null;
     if (!opts.thread) closeThread(false);
     renderList();
@@ -355,13 +380,19 @@ function go(view, opts = {}) {
   if (opts.thread) openThread(opts.thread);
 }
 
-function fromLocation() {
+/** Parses the current location into its view and query params. */
+function parseLocation() {
   const path = location.pathname.replace(/\/+$/, "") || "/";
   const view = /** @type {ViewName} */ (Object.keys(VIEWS).find((v) => VIEWS[/** @type {ViewName} */ (v)].path === path) ?? "inbox");
   const params = new URLSearchParams(location.search);
-  if (view === "search") els.search.value = params.get("q") ?? "";
+  return { view, q: params.get("q") ?? "", label: params.get("l") ?? "", thread: params.get("t") };
+}
+
+function fromLocation() {
+  const loc = parseLocation();
+  if (loc.view === "search") els.search.value = loc.q;
   S.view = /** @type {any} */ (null);
-  go(view, { q: params.get("q") ?? "", label: params.get("l") ?? "", thread: params.get("t"), replace: true });
+  go(loc.view, { ...loc, replace: true });
 }
 
 // ---------- lists ----------
@@ -371,8 +402,8 @@ const sortKey = (t) => t.sort_at ?? t.last_at;
 
 async function loadCounts() {
   try {
-    const [views, counts, labels] = await Promise.all([api("/api/views"), api("/api/counts"), api("/api/labels").catch(() => ({ labels: [] }))]);
-    S.counts = { ...views.counts, screener: counts.screener };
+    const [views, labels] = await Promise.all([api("/api/views"), api("/api/labels").catch(() => ({ labels: [] }))]);
+    S.counts = views.counts;
     S.labels = labels.labels;
     renderSide();
     if (S.view === "label") renderList();
@@ -389,6 +420,7 @@ async function loadList(more = false) {
   const before = more && S.threads.length ? `&before=${sortKey(S.threads[S.threads.length - 1])}` : "";
   try {
     if (view === "screener") {
+      S.screenerThreads = null;
       S.screener = (await api("/api/screener")).senders;
     } else if (view === "drafts") {
       S.drafts = (await api("/api/drafts")).drafts;
@@ -398,6 +430,7 @@ async function loadList(more = false) {
       else if (view === "search") {
         const params = parseSearch(S.query).params;
         if (![...params.keys()].length) {
+          S.loading = false;
           S.threads = [];
           renderList();
           return;
@@ -412,9 +445,13 @@ async function loadList(more = false) {
       S.hasMore = got.length === limit;
     }
     if (seq !== S.listSeq) return;
+    S.loading = false;
     renderList();
   } catch (e) {
-    if (seq === S.listSeq) fill(els.rows, h("div", { class: "empty" }, h("strong", null, "Couldn't load this."), e.message));
+    if (seq === S.listSeq) {
+      S.loading = false;
+      fill(els.rows, h("div", { class: "empty" }, h("strong", null, "Couldn't load this."), e.message));
+    }
   }
 }
 
@@ -465,7 +502,7 @@ function renderList() {
   if (S.view === "screener") {
     subtitle = S.screener.length ? `${S.screener.length} new ${S.screener.length === 1 ? "sender" : "senders"} want in. You decide who gets through.` : "";
     rows = S.screener.map(screenRow);
-    if (!rows.length) rows = [empty("Nobody waiting.", "Mail from someone new waits here until you let them in.")];
+    if (!rows.length && !S.loading) rows = [empty("Nobody waiting.", "Mail from someone new waits here until you let them in.")];
   } else if (S.view === "drafts") {
     rows = S.drafts.map((d) =>
       h(
@@ -477,16 +514,16 @@ function renderList() {
         h("div", { class: "snip" }, d.text.slice(0, 160)),
       ),
     );
-    if (!rows.length) rows = [empty("No drafts.", "What you write and don't send waits here.")];
+    if (!rows.length && !S.loading) rows = [empty("No drafts.", "What you write and don't send waits here.")];
   } else {
     const threads = S.threads;
     if (S.view === "inbox") {
       const fresh = threads.filter((t) => t.unread);
       const seen = threads.filter((t) => !t.unread);
-      subtitle = `${fresh.length} new · ${seen.length}${S.hasMore ? "+" : ""} seen`;
+      subtitle = S.loading ? "" : `${fresh.length} new · ${seen.length}${S.hasMore ? "+" : ""} seen`;
       if (fresh.length) rows.push(h("div", { class: "section" }, "New for you"), fresh.map(threadRow));
       if (seen.length) rows.push(h("div", { class: "section" }, "Previously seen"), seen.map(threadRow));
-      if (!threads.length) rows.push(empty("All caught up.", "New mail from people you've let in lands here."));
+      if (!threads.length && !S.loading) rows.push(empty("All caught up.", "New mail from people you've let in lands here."));
       const piles = [
         c.reply_later ? h("button", { class: "pile", onclick: () => go("reply_later") }, icon("later"), `Reply Later · ${c.reply_later}`) : null,
         c.set_aside ? h("button", { class: "pile", onclick: () => go("set_aside") }, icon("aside"), `Set Aside · ${c.set_aside}`) : null,
@@ -498,7 +535,7 @@ function renderList() {
         const parsed = parseSearch(S.query);
         subtitle = parsed.summary.length ? parsed.summary.join(" · ") : "Type to search: from: to: subject: has:attachment before: after: is:unread is:starred label: in:";
       }
-      if (!threads.length && (S.view !== "search" || S.query.trim())) rows.push(empty(...EMPTY[S.view]));
+      if (!threads.length && !S.loading && (S.view !== "search" || S.query.trim())) rows.push(empty(...EMPTY[S.view]));
     }
     if (S.hasMore && S.view !== "inbox") rows.push(h("button", { class: "more", onclick: () => loadList(true) }, "Show more"));
     if (S.hasMore && S.view === "inbox") rows.push(h("button", { class: "more", onclick: () => loadList(true) }, "Show older"));
@@ -513,7 +550,7 @@ function renderList() {
       viewTitle(),
       current ? h("button", { class: "tool edit-label", title: "Rename, recolour or delete this label", onclick: () => labelDialog(current) }, "Edit") : null,
     ),
-    subtitle ? h("p", null, subtitle) : null,
+    h("p", null, subtitle),
   );
   fill(els.rows, rows);
 }
@@ -682,9 +719,9 @@ async function openThread(id) {
   if (phone()) document.body.classList.add("reading");
   if (S.open?.thread.id !== id) fill(els.read, h("div", { class: "placeholder" }, "Loading…"));
   try {
-    const [data, state] = await Promise.all([api(`/api/threads/${id}`), api(`/api/threads/${id}/state`).catch(() => null)]);
+    const data = await api(`/api/threads/${id}?state=1`);
     if (seq !== S.threadSeq) return;
-    S.open = { ...data, state };
+    S.open = data;
     const url = new URL(location.href);
     if (url.searchParams.get("t") !== id) {
       url.searchParams.set("t", id);
@@ -692,12 +729,17 @@ async function openThread(id) {
     }
     renderThread();
     if (data.thread.unread) {
-      await api(`/api/threads/${id}/read`, { method: "POST", body: { unread: false } }).catch(() => {});
       const row = S.threads.find((t) => t.id === id);
       if (row) row.unread = false;
       S.open.thread.unread = false;
+      if (S.view === "inbox" && S.counts.inbox_unread > 0) {
+        S.counts.inbox_unread--;
+        renderSide();
+      }
       renderList();
-      loadCounts();
+      api(`/api/threads/${id}/read`, { method: "POST", body: { unread: false } })
+        .catch(() => {})
+        .finally(() => loadCounts());
     }
   } catch (e) {
     if (seq === S.threadSeq) fill(els.read, h("div", { class: "placeholder" }, e.status === 404 ? "This conversation is gone." : e.message));
@@ -718,7 +760,8 @@ function closeThread(render = true) {
 }
 
 function markSelected() {
-  for (const el of els.rows.querySelectorAll(".row, .screen-row")) el.classList.toggle("sel", el.dataset.id === S.selected);
+  els.rows.querySelector(".sel")?.classList.remove("sel");
+  if (S.selected) els.rows.querySelector(`[data-id="${CSS.escape(S.selected)}"]`)?.classList.add("sel");
 }
 
 function renderRead() {
@@ -751,7 +794,7 @@ function renderThread() {
   const bar = h(
     "div",
     { class: "bar" },
-    h("button", { class: "tool back-btn", onclick: () => closeThread(), title: "Back (Esc)" }, icon("back")),
+    h("button", { class: "tool back-btn", onclick: () => closeThread(), title: "Back (Esc)", "aria-label": "Back" }, icon("back")),
     inScreener
       ? h("div", { class: "grow" }, decideButtons(thread.from.email))
       : [
@@ -830,7 +873,19 @@ function messageView(m, unfolded, images) {
     src: `/api/messages/${m.id}/body${images ? "?images=1" : ""}`,
   });
   frame.addEventListener("load", () => {
-    for (const delay of [0, 150, 600, 1500, 4000]) setTimeout(() => fitFrame(frame), delay);
+    fitFrame(frame);
+    try {
+      const root = frame.contentDocument?.documentElement;
+      if (root && typeof ResizeObserver !== "undefined") {
+        const ro = new ResizeObserver(() => {
+          if (!frame.isConnected) return ro.disconnect();
+          fitFrame(frame);
+        });
+        ro.observe(root);
+      }
+    } catch {
+      // Cross-origin frame: nothing to observe.
+    }
   });
   const files = m.attachments.filter((/** @type {any} */ a) => !a.inline);
   return h(
@@ -868,7 +923,9 @@ function attachmentChip(a) {
   return h(
     "div",
     { class: "att" },
-    a.mime_type.startsWith("image/") && previewable ? h("img", { class: "thumb", src: `/api/attachments/${a.id}/preview`, alt: "", loading: "lazy" }) : icon("clip"),
+    a.mime_type.startsWith("image/") && previewable
+      ? h("img", { class: "thumb", src: `/api/attachments/${a.id}/preview`, alt: "", width: 36, height: 36, loading: "lazy", decoding: "async" })
+      : icon("clip"),
     h("span", { class: "fname", title: a.filename }, a.filename),
     h("span", { class: "size" }, size(a.size)),
     previewable ? h("button", { onclick: () => preview(a), title: "Preview" }, "View") : null,
@@ -885,7 +942,7 @@ async function preview(a) {
   }
   /** @type {any} */
   let content;
-  if (a.mime_type.startsWith("image/")) content = h("img", { src, alt: a.filename });
+  if (a.mime_type.startsWith("image/")) content = h("img", { src, alt: a.filename, decoding: "async" });
   else {
     const res = await fetch(src, { credentials: "same-origin", headers: { "x-cloudmail": "web" } });
     content = h("pre", null, res.ok ? (await res.text()).slice(0, 500_000) : "Couldn't open it.");
@@ -902,7 +959,7 @@ async function preview(a) {
         { class: "viewer-head" },
         h("strong", { class: "grow" }, a.filename),
         h("a", { href: `/api/attachments/${a.id}`, download: a.filename }, "Download"),
-        h("button", { class: "tool", onclick: close, title: "Close (Esc)" }, icon("x")),
+        h("button", { class: "tool", onclick: close, title: "Close (Esc)", "aria-label": "Close" }, icon("x")),
       ),
       content,
     ),
@@ -1016,6 +1073,7 @@ async function decide(email, status) {
     await api(`/api/senders/${encodeURIComponent(email)}`, { method: "POST", body: { status } });
     const i = S.screener.findIndex((s) => s.email === email);
     if (i >= 0) S.screener.splice(i, 1);
+    S.screenerThreads = null;
     toast(status === "blocked" ? `Blocked ${email}.` : `${email} is in.`);
     if (S.view === "screener") {
       const next = S.screener[Math.min(Math.max(i, 0), S.screener.length - 1)];
@@ -1034,8 +1092,8 @@ async function selectSender(email) {
   S.selected = email;
   markSelected();
   try {
-    const { threads } = await api(`/api/threads?folder=screener&limit=200`);
-    const theirs = threads.find((/** @type {Thread} */ t) => t.from.email === email);
+    if (!S.screenerThreads) S.screenerThreads = (await api("/api/threads?folder=screener&limit=200")).threads;
+    const theirs = S.screenerThreads?.find((/** @type {Thread} */ t) => t.from.email === email);
     if (theirs) openThread(theirs.id);
   } catch (e) {
     toast(e.message, { bad: true });
@@ -1489,7 +1547,7 @@ function openCompose(init) {
       { class: "compose-head" },
       init.forward ? "Forward" : c.reply_to_message_id ? "Reply" : "New message",
       c.status,
-      h("button", { class: "tool", onclick: () => closeCompose(), title: "Close, keeping the draft (Esc)" }, icon("x")),
+      h("button", { class: "tool", onclick: () => closeCompose(), title: "Close, keeping the draft (Esc)", "aria-label": "Close" }, icon("x")),
     ),
     S.identities.length > 1 ? fromField : null,
     field("to", "To"),
@@ -1537,6 +1595,7 @@ function renderFiles() {
           "button",
           {
             title: "Remove",
+            "aria-label": "Remove",
             onclick: () => {
               c.files = c.files.filter((x) => x !== f);
               c.pending = c.pending.filter((x) => x !== f);
@@ -1784,6 +1843,43 @@ function move(step) {
   if (!phone()) openThread(next.id);
 }
 
+/** @type {Record<string, ViewName>} */
+const VIEWS_BY_KEY = { 1: "screener", 2: "inbox", 3: "archive", 4: "sent", 5: "drafts", 6: "starred" };
+/** @type {Record<string, () => void>} */
+const KEY_ACTIONS = {
+  j: () => move(1),
+  k: () => move(-1),
+  Enter: () => S.selected && S.view !== "screener" && openThread(S.selected),
+  o: () => S.selected && S.view !== "screener" && openThread(S.selected),
+  e: () => act("archive"),
+  i: () => act("inbox"),
+  "#": () => act("delete"),
+  u: () => act("unread"),
+  l: () => act("later"),
+  s: () => act("aside"),
+  b: () => snoozeMenu(null),
+  "*": () => act("star"),
+  t: () => labelMenu(null),
+  f: () => forward(false),
+  F: () => forward(true),
+  r: () => reply(false),
+  a: () => reply(true),
+  c: () => openCompose({}),
+  y: () => {
+    const email = S.view === "screener" ? S.selected : S.open?.thread.folder === "screener" ? S.open.thread.from.email : null;
+    if (email) decide(email, "approved");
+  },
+  n: () => {
+    const email = S.view === "screener" ? S.selected : S.open?.thread.folder === "screener" ? S.open.thread.from.email : null;
+    if (email) decide(email, "blocked");
+  },
+  L: () => loadImages(),
+  R: () => refresh(),
+  z: () => S.undo?.().then(() => (S.undo = null)),
+  "/": () => els.search.focus(),
+  "?": () => showKeys(),
+};
+
 /** @param {KeyboardEvent} e */
 function onKey(e) {
   const target = /** @type {HTMLElement} */ (e.target);
@@ -1794,42 +1890,7 @@ function onKey(e) {
   }
   if ((target instanceof Element && target.closest("input, textarea, select, [contenteditable]")) || e.ctrlKey || e.metaKey || e.altKey) return;
   if (document.querySelector(".scrim")) return;
-  const views = { 1: "screener", 2: "inbox", 3: "archive", 4: "sent", 5: "drafts", 6: "starred" };
-  /** @type {Record<string, () => void>} */
-  const keys = {
-    j: () => move(1),
-    k: () => move(-1),
-    Enter: () => S.selected && S.view !== "screener" && openThread(S.selected),
-    o: () => S.selected && S.view !== "screener" && openThread(S.selected),
-    e: () => act("archive"),
-    i: () => act("inbox"),
-    "#": () => act("delete"),
-    u: () => act("unread"),
-    l: () => act("later"),
-    s: () => act("aside"),
-    b: () => snoozeMenu(null),
-    "*": () => act("star"),
-    t: () => labelMenu(null),
-    f: () => forward(false),
-    F: () => forward(true),
-    r: () => reply(false),
-    a: () => reply(true),
-    c: () => openCompose({}),
-    y: () => {
-      const email = S.view === "screener" ? S.selected : S.open?.thread.folder === "screener" ? S.open.thread.from.email : null;
-      if (email) decide(email, "approved");
-    },
-    n: () => {
-      const email = S.view === "screener" ? S.selected : S.open?.thread.folder === "screener" ? S.open.thread.from.email : null;
-      if (email) decide(email, "blocked");
-    },
-    L: () => loadImages(),
-    R: () => refresh(),
-    z: () => S.undo?.().then(() => (S.undo = null)),
-    "/": () => els.search.focus(),
-    "?": () => showKeys(),
-  };
-  const run = keys[e.key] ?? (e.key in views ? () => go(/** @type {ViewName} */ (views[/** @type {any} */ (e.key)])) : null);
+  const run = KEY_ACTIONS[e.key] ?? (e.key in VIEWS_BY_KEY ? () => go(VIEWS_BY_KEY[e.key]) : null);
   if (!run) return;
   e.preventDefault();
   run();
@@ -1854,6 +1915,7 @@ async function refresh() {
 /** Listens for the Worker's new-mail notices; while the socket is down, the window polls, and looks again on focus. */
 function listen() {
   let delay = 5000;
+  let everOpened = false;
   const connect = () => {
     let opened = false;
     let socket;
@@ -1868,8 +1930,9 @@ function listen() {
       S.live = true;
       delay = 5000;
       ping = window.setInterval(() => socket.readyState === WebSocket.OPEN && socket.send("ping"), PING_MS);
-      // Whatever came while the socket was down.
-      refresh();
+      // Catch up on whatever arrived while the socket was down (not right after initial boot).
+      if (everOpened) refresh();
+      everOpened = true;
     };
     socket.onmessage = (/** @type {MessageEvent} */ m) => {
       if (m.data !== "pong") refresh();
@@ -1891,22 +1954,52 @@ function listen() {
 // ---------- start ----------
 
 async function start() {
+  const loc = parseLocation();
+  S.view = loc.view;
+  S.query = loc.q;
+  S.label = loc.label;
+  S.selected = loc.thread;
+  S.loading = true;
+  const bootParams = new URLSearchParams({ view: loc.view });
+  if (loc.view === "label" && loc.label) bootParams.set("label", loc.label);
+  const bootSeq = ++S.listSeq;
+  // Fire the single bootstrap fetch immediately before constructing the DOM.
+  const bootPromise = api(`/api/web/boot?${bootParams}`);
+
   layout();
+  if (loc.view === "search") els.search.value = loc.q;
   renderSide();
+  renderList();
   renderRead();
   document.addEventListener("keydown", onKey);
   addEventListener("popstate", fromLocation);
-  try {
-    const [session, ids] = await Promise.all([api("/api/web/session"), api("/api/identities")]);
-    S.me = session.user.name;
-    S.identities = ids.identities;
-  } catch (e) {
-    toast(e.message, { bad: true });
-  }
-  fromLocation();
-  loadCounts();
+  if (loc.thread) openThread(loc.thread);
+  if (loc.view === "search") loadList();
   listen();
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
+
+  try {
+    const boot = await bootPromise;
+    S.me = boot.user.name;
+    S.identities = boot.identities;
+    S.counts = boot.counts;
+    S.labels = boot.labels;
+    renderSide();
+    if (bootSeq === S.listSeq && loc.view !== "search") {
+      if (loc.view === "screener") S.screener = boot.senders ?? [];
+      else if (loc.view === "drafts") S.drafts = boot.drafts ?? [];
+      else {
+        S.threads = boot.threads ?? [];
+        S.hasMore = S.threads.length === 50;
+      }
+      S.loading = false;
+      renderList();
+    }
+  } catch (e) {
+    if (bootSeq === S.listSeq) S.loading = false;
+    toast(e.message, { bad: true });
+    if (bootSeq === S.listSeq && loc.view !== "search") renderList();
+  }
 }
 
 start();

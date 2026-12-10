@@ -401,6 +401,77 @@ test("the page sets no style attribute, which its CSP would refuse", async () =>
   expect(page).not.toMatch(/setAttribute\(\s*["']style/);
 });
 
+test("versioned assets cache immutably, unversioned ones revalidate with ETag, and /api/web/boot isolates per user", async () => {
+  const root = await web(ME, "GET", "/");
+  const html = await root.text();
+  const ver = html.match(/\/app\.js\?v=([0-9a-f]+)/)?.[1];
+  expect(ver).toBeTruthy();
+  expect(root.headers.get("link")).toContain(`</app.js?v=${ver}>; rel=modulepreload`);
+  expect(root.headers.get("link")).toContain("</api/web/boot?view=inbox>; rel=preload; as=fetch");
+  expect((await web(ME, "GET", "/screener")).headers.get("link")).toContain("</api/web/boot?view=screener>; rel=preload; as=fetch");
+
+  const immutable = await web(ME, "GET", `/app.js?v=${ver}`);
+  expect(immutable.status).toBe(200);
+  expect(immutable.headers.get("cache-control")).toBe("private, max-age=31536000, immutable");
+  const etag = immutable.headers.get("etag")!;
+  expect(etag).toBe(`"${ver}"`);
+
+  const unversioned = await web(ME, "GET", "/app.js");
+  expect(unversioned.headers.get("cache-control")).toBe("private, no-cache");
+  expect((await web(ME, "GET", "/app.js", undefined, { "if-none-match": etag })).status).toBe(304);
+  // /sw.js is never immutable, even with a query string.
+  expect((await web(ME, "GET", `/sw.js?v=${ver}`)).headers.get("cache-control")).toBe("private, no-cache");
+  // /api/web/session carries private, no-store and security headers.
+  const sess = await web(ME, "GET", "/api/web/session");
+  expect(sess.headers.get("cache-control")).toBe("private, no-store");
+  expect(sess.headers.get("x-content-type-options")).toBe("nosniff");
+
+  // /api/web/boot returns only the signed-in user's data and refuses signed-out callers.
+  await inviteSara();
+  await deliver(ME, "Ann <ann@a.example>", "Mine");
+  await deliver(SARA, "Bob <bob@b.example>", "Hers");
+  await webJson(ME, "POST", "/api/senders/ann%40a.example", { status: "approved" });
+  await webJson(ME, "POST", "/api/labels", { name: "Work", color: "#1d76db" });
+  const [myThread] = (await webJson<Threads>(ME, "GET", "/api/views/inbox")).body.threads;
+  await webJson(ME, "POST", `/api/threads/${myThread.id}/later`, { on: true });
+
+  expect((await web(null, "GET", "/api/web/boot?view=inbox")).status).toBe(401);
+  const myBoot = await webJson<{
+    user: { name: string };
+    identities: { email: string }[];
+    counts: { reply_later: number; screener: number };
+    labels: { name: string }[];
+    threads: { subject: string }[];
+  }>(ME, "GET", "/api/web/boot?view=reply_later");
+  expect(myBoot.status).toBe(200);
+  expect(myBoot.body.user).toEqual({ name: "owner" });
+  expect(myBoot.body.identities.map((i) => i.email)).toEqual([ME]);
+  expect(myBoot.body.counts).toMatchObject({ reply_later: 1, screener: 0 });
+  expect(myBoot.body.labels.map((l) => l.name)).toEqual(["Work"]);
+  expect(myBoot.body.threads.map((t) => t.subject)).toEqual(["Mine"]);
+
+  const saraBoot = await webJson<{
+    user: { name: string };
+    identities: { email: string }[];
+    counts: { reply_later: number; screener: number };
+    labels: unknown[];
+    senders: { email: string }[];
+  }>(SARA, "GET", "/api/web/boot?view=screener");
+  expect(saraBoot.body.user).toEqual({ name: "sara" });
+  expect(saraBoot.body.identities.map((i) => i.email)).toEqual([SARA]);
+  expect(saraBoot.body.counts).toMatchObject({ reply_later: 0, screener: 1 });
+  expect(saraBoot.body.labels).toEqual([]);
+  expect(saraBoot.body.senders.map((s) => s.email)).toEqual(["bob@b.example"]);
+
+  // GET /api/threads/:id?state=1 returns pile/snooze state in one request.
+  const detail = await webJson<{ thread: { id: string }; state: { reply_later: boolean; set_aside: boolean; snoozed_until: number | null } }>(
+    ME,
+    "GET",
+    `/api/threads/${myThread.id}?state=1`,
+  );
+  expect(detail.body.state).toEqual({ reply_later: true, set_aside: false, snoozed_until: null });
+});
+
 // ---------- live ----------
 
 test("the browser hears of new mail on its user's own socket, opened only from its own page", async () => {

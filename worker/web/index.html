@@ -4,15 +4,17 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="dark light">
-<meta name="theme-color" content="#1a1b26">
+<meta name="theme-color" content="#1a1b26" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f6f6f8" media="(prefers-color-scheme: light)">
 <meta name="referrer" content="no-referrer">
 <title>Cloudmail</title>
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
 <link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials">
-<link rel="stylesheet" href="/app.css">
-<script type="module" src="/app.js" nonce="{{nonce}}"></script>
+<script type="module" src="/app.js?v={{jsVersion}}" nonce="{{nonce}}"></script>
+<style nonce="{{nonce}}">{{css}}</style>
 </head>
 <body>
 <noscript>Cloudmail's web client needs JavaScript.</noscript>
+<div class="app" id="app"><nav class="side" aria-label="Mailboxes"><div class="brand"><svg viewBox="0 0 24 24" class="icon icon-logo" aria-hidden="true"><path d="M3 5h18v14H3z M3 6l9 7 9-7"/></svg>cloudmail</div></nav><section class="list"></section><main class="read"></main></div>
 </body>
 </html>

@@ -57,8 +57,13 @@ export function splitSql(sql: string): string[] {
 
 /** File names of the migrations not yet applied, in order. */
 export async function pendingMigrations(db: D1Database, all: Record<string, string> = MIGRATIONS): Promise<string[]> {
-  await db.prepare(TABLE).run();
-  const done = new Set((await db.prepare("SELECT name FROM d1_migrations").all<{ name: string }>()).results.map((r) => r.name));
+  let done: Set<string>;
+  try {
+    done = new Set((await db.prepare("SELECT name FROM d1_migrations").all<{ name: string }>()).results.map((r) => r.name));
+  } catch {
+    await db.prepare(TABLE).run();
+    done = new Set((await db.prepare("SELECT name FROM d1_migrations").all<{ name: string }>()).results.map((r) => r.name));
+  }
   return Object.keys(all)
     .map((path) => path.slice(path.lastIndexOf("/") + 1))
     .filter((name) => !done.has(name))

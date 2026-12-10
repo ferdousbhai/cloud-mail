@@ -1,7 +1,7 @@
 // Cloudmail's service worker keeps the app's own files, so the window opens without a network. It never keeps mail:
-// nothing under /api/ is cached, and every file is fetched fresh when the network answers.
-const SHELL = "cloudmail-shell-v3";
-const FILES = ["/", "/app.js", "/app.css", "/icon.svg", "/manifest.webmanifest"];
+// nothing under /api/ is cached, and the page itself is fetched fresh when the network answers.
+const SHELL = "cloudmail-shell-v4";
+const FILES = ["/", "/icon.svg", "/manifest.webmanifest"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(caches.open(SHELL).then((cache) => cache.addAll(FILES)).then(() => self.skipWaiting()));
@@ -20,6 +20,21 @@ self.addEventListener("fetch", (event) => {
   // stand in for them, nor theirs for the app's.
   const own = ["/api/", "/auth/", "/oauth/", "/.well-known/"].some((p) => url.pathname.startsWith(p)) || url.pathname === "/mcp";
   if (request.method !== "GET" || url.origin !== location.origin || own) return;
+  // Content-hashed assets are immutable: serve from cache immediately once stored.
+  if (url.pathname === "/app.js" && url.searchParams.has("v")) {
+    event.respondWith(
+      caches.open(SHELL).then((cache) =>
+        cache.match(request).then((hit) =>
+          hit ||
+          fetch(request).then((response) => {
+            if (response.ok && response.type === "basic") cache.put(request, response.clone());
+            return response;
+          }),
+        ),
+      ),
+    );
+    return;
+  }
   const shell = request.mode === "navigate" ? "/" : FILES.includes(url.pathname) ? url.pathname : null;
   if (!shell) return;
   event.respondWith(

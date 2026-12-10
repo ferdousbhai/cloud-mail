@@ -4,9 +4,9 @@
  * attachment shown rather than downloaded. The admin's list of who may sign in to the web client is here too.
  * Every query is scoped by the caller's user_id.
  */
-import { sendTaken } from "./drafts";
-import { loadMessages, mayHaveSent, readJson, THREAD_COLUMNS, type ThreadRow, threadSummary } from "./api";
-import { withLabels } from "./labels";
+import { buildDraftViews, listDraftsStmts, sendTaken } from "./drafts";
+import { loadMessages, mayHaveSent, readJson, screenerStmt, THREAD_COLUMNS, type ThreadRow, threadSummary } from "./api";
+import { type Label, LABELLED, listLabelsStmt, withLabels } from "./labels";
 import { CLIENT_ID_RE, signInConfig } from "./signin";
 import { findUser, type Caller, OWNER } from "./users";
 import { error, json, normalizeEmail, textToHtml } from "./util";
@@ -59,31 +59,115 @@ const pileSelect = () => `SELECT ${THREAD_COLUMNS}, t.reply_later, t.set_aside, 
   MAX(t.last_at, CASE WHEN t.snoozed_until IS NOT NULL AND t.snoozed_until <= ?1 THEN t.snoozed_until ELSE 0 END) AS sort_at
   FROM threads t`;
 
+function pileListStmt(env: Env, userId: string, view: View, now: number, before: number, limit: number) {
+  const order = view === "snoozed" ? "snoozed_until ASC" : "sort_at DESC";
+  return env.DB.prepare(
+    `SELECT * FROM (${pileSelect()} WHERE t.user_id = ?2 AND ${viewWhere(view)}) WHERE sort_at < ?3 ORDER BY ${order} LIMIT ?4`,
+  ).bind(now, userId, before, limit);
+}
+
 async function listView(env: Env, u: Caller, view: View, url: URL): Promise<Response> {
   const limit = Math.max(1, Math.min(Math.trunc(Number(url.searchParams.get("limit"))) || 50, 200));
   const before = Number(url.searchParams.get("before")) || Number.MAX_SAFE_INTEGER;
-  const order = view === "snoozed" ? "t.snoozed_until ASC" : "sort_at DESC";
-  const rows = await env.DB.prepare(
-    `SELECT * FROM (${pileSelect()} WHERE t.user_id = ?2 AND ${viewWhere(view)}) WHERE sort_at < ?3 ORDER BY ${order.replace("t.", "")} LIMIT ?4`,
-  )
-    .bind(Date.now(), u.id, before, limit)
-    .all<PileRow>();
+  const rows = await pileListStmt(env, u.id, view, Date.now(), before, limit).all<PileRow>();
   return json({ view, threads: await withLabels(env, u.id, rows.results.map(pileSummary)) });
 }
 
-async function viewCounts(env: Env, u: Caller): Promise<Response> {
-  const count = (view: View, unread = false) =>
-    `(SELECT COUNT(*) FROM threads t WHERE t.user_id = ?2 AND ${viewWhere(view)}${unread ? " AND t.unread = 1" : ""})`;
-  const row = await env.DB.prepare(
-    `SELECT ${count("inbox", true)} AS inbox_unread,
-       ${count("reply_later")} AS reply_later, ${count("set_aside")} AS set_aside, ${count("snoozed")} AS snoozed,
+function viewCountsStmt(env: Env, userId: string, now: number) {
+  return env.DB.prepare(
+    `SELECT
+       COALESCE(SUM(CASE WHEN t.folder = 'inbox' AND t.reply_later = 0 AND t.set_aside = 0 AND NOT ${SNOOZED} AND t.unread = 1 THEN 1 ELSE 0 END), 0) AS inbox_unread,
+       COALESCE(SUM(CASE WHEN t.folder != 'blocked' AND t.reply_later = 1 THEN 1 ELSE 0 END), 0) AS reply_later,
+       COALESCE(SUM(CASE WHEN t.folder != 'blocked' AND t.set_aside = 1 THEN 1 ELSE 0 END), 0) AS set_aside,
+       COALESCE(SUM(CASE WHEN t.folder != 'blocked' AND ${SNOOZED} THEN 1 ELSE 0 END), 0) AS snoozed,
        (SELECT COUNT(*) FROM senders s WHERE s.user_id = ?2 AND s.status != 'blocked'
-          AND EXISTS (SELECT 1 FROM threads t WHERE t.user_id = ?2 AND t.sender_email = s.email AND t.folder = 'screener')) AS screener,
-       (SELECT COUNT(*) FROM drafts WHERE user_id = ?2) AS drafts`,
-  )
-    .bind(Date.now(), u.id)
-    .first();
-  return json({ counts: row });
+          AND EXISTS (SELECT 1 FROM threads t2 WHERE t2.user_id = ?2 AND t2.sender_email = s.email AND t2.folder = 'screener')) AS screener,
+       (SELECT COUNT(*) FROM drafts WHERE user_id = ?2) AS drafts
+     FROM threads t WHERE t.user_id = ?2`,
+  ).bind(now, userId);
+}
+
+async function viewCounts(env: Env, u: Caller): Promise<Response> {
+  return json({ counts: await viewCountsStmt(env, u.id, Date.now()).first() });
+}
+
+/**
+ * Initial data for the web client in one request and one D1 batch: user name, sending identities,
+ * sidebar counts, labels, and the initial view's list. Scoped strictly to `u.id`.
+ */
+export async function webBoot(env: Env, u: Caller, url: URL): Promise<Response> {
+  const view = url.searchParams.get("view") ?? "inbox";
+  const label = url.searchParams.get("label") ?? "";
+  const limit = Math.max(1, Math.min(Math.trunc(Number(url.searchParams.get("limit"))) || 50, 200));
+  const now = Date.now();
+
+  const stmts: D1PreparedStatement[] = [
+    env.DB.prepare(
+      `SELECT m.email, m.name FROM mailbox_members mm JOIN mailboxes m ON m.email = mm.email
+       WHERE mm.user_id = ? ORDER BY mm.position, mm.created_at, mm.rowid`,
+    ).bind(u.id),
+    viewCountsStmt(env, u.id, now),
+    listLabelsStmt(env, u.id),
+  ];
+
+  const isPile = (VIEWS as readonly string[]).includes(view);
+  if (isPile) {
+    stmts.push(pileListStmt(env, u.id, view as View, now, Number.MAX_SAFE_INTEGER, limit));
+  } else if (view === "screener") {
+    stmts.push(screenerStmt(env, u.id));
+  } else if (view === "drafts") {
+    stmts.push(...listDraftsStmts(env, u.id));
+  } else if (view === "sent") {
+    stmts.push(
+      env.DB.prepare(
+        `SELECT ${THREAD_COLUMNS} FROM threads t WHERE user_id = ? AND last_sent_at IS NOT NULL ORDER BY last_sent_at DESC, rowid DESC LIMIT ?`,
+      ).bind(u.id, limit),
+    );
+  } else if (view === "archive") {
+    stmts.push(
+      env.DB.prepare(`SELECT ${THREAD_COLUMNS} FROM threads t WHERE user_id = ? AND folder = 'archive' ORDER BY last_at DESC, rowid DESC LIMIT ?`).bind(u.id, limit),
+    );
+  } else if (view === "starred") {
+    stmts.push(
+      env.DB.prepare(
+        `SELECT ${THREAD_COLUMNS} FROM threads t WHERE user_id = ? AND folder != 'blocked' AND starred = 1 ORDER BY last_at DESC, rowid DESC LIMIT ?`,
+      ).bind(u.id, limit),
+    );
+  } else if (view === "label" && label) {
+    stmts.push(
+      env.DB.prepare(
+        `SELECT ${THREAD_COLUMNS} FROM threads t WHERE user_id = ? AND folder != 'blocked' AND ${LABELLED} ORDER BY last_at DESC, rowid DESC LIMIT ?`,
+      ).bind(u.id, label, label, limit),
+    );
+  }
+
+  const res = await env.DB.batch(stmts);
+  const identities = res[0].results as { name: string; email: string }[];
+  const counts = (res[1].results[0] ?? {}) as Record<string, number>;
+  const userLabels = res[2].results as (Label & { threads: number; unread: number })[];
+
+  const out: Record<string, unknown> = {
+    user: { name: u.name },
+    identities,
+    counts,
+    labels: userLabels,
+    view,
+  };
+
+  if (isPile) {
+    const threads = (res[3].results as PileRow[]).map(pileSummary);
+    out.threads = userLabels.length && threads.length ? await withLabels(env, u.id, threads) : threads;
+  } else if (view === "screener") {
+    out.senders = (res[3].results as Record<string, unknown>[]).map((r) => ({ ...r, name: r.name ?? "" }));
+  } else if (view === "drafts") {
+    out.drafts = buildDraftViews(res[3].results as never[], res[4].results as never[]);
+  } else if (res[3]) {
+    const rows = res[3].results as ThreadRow[];
+    const mapped = view === "sent" ? rows.map((t) => ({ ...threadSummary(t), last_at: t.last_sent_at as number })) : rows.map(threadSummary);
+    out.threads = userLabels.length && mapped.length ? await withLabels(env, u.id, mapped) : mapped;
+  }
+
+  return json(out);
 }
 
 /** A thread's flag, set or cleared; a 404 when the thread isn't the caller's. */
@@ -96,7 +180,7 @@ async function setFlag(env: Env, u: Caller, id: string, sql: string, binds: unkn
 
 /** Elements that carry or load something other than mail to read: gone, with what they hold. */
 const DROPPED = "script, noscript, iframe, frame, frameset, object, embed, applet, meta, base, link, input, button, select, textarea, portal, template";
-const URL_ATTRS = ["href", "src", "action", "formaction", "xlink:href", "background", "poster", "srcset"];
+const URL_ATTRS = new Set(["href", "src", "action", "formaction", "xlink:href", "background", "poster", "srcset"]);
 
 /** Mail HTML with scripts, frames, forms and handlers taken out. The page's CSP forbids them all anyway. */
 export async function sanitizeHtml(html: string): Promise<string> {
@@ -109,7 +193,7 @@ export async function sanitizeHtml(html: string): Promise<string> {
         for (const [name, value] of e.attributes) {
           const n = name.toLowerCase();
           if (n.startsWith("on")) drop.push(name);
-          else if (URL_ATTRS.includes(n) && /^\s*(javascript|vbscript|data:(?!image\/(png|jpe?g|gif|webp|avif|bmp)))/i.test(value)) drop.push(name);
+          else if (URL_ATTRS.has(n) && /^\s*(javascript|vbscript|data:(?!image\/(png|jpe?g|gif|webp|avif|bmp)))/i.test(value)) drop.push(name);
         }
         for (const name of drop) e.removeAttribute(name);
       },
@@ -164,13 +248,14 @@ async function messageBody(env: Env, u: Caller, id: string, remote: boolean): Pr
 const PREVIEWABLE = /^(image\/(png|jpeg|gif|webp|avif|bmp)|application\/pdf|text\/plain|text\/csv)$/;
 
 async function preview(env: Env, u: Caller, id: string): Promise<Response> {
-  const a =
-    (await env.DB.prepare("SELECT a.* FROM attachments a JOIN messages m ON m.id = a.message_id WHERE a.id = ? AND m.user_id = ?")
-      .bind(id, u.id)
-      .first<{ filename: string; mime_type: string; r2_key: string }>()) ??
-    (await env.DB.prepare("SELECT a.* FROM draft_attachments a JOIN drafts d ON d.id = a.draft_id WHERE a.id = ? AND d.user_id = ?")
-      .bind(id, u.id)
-      .first<{ filename: string; mime_type: string; r2_key: string }>());
+  const a = await env.DB.prepare(
+    `SELECT a.filename, a.mime_type, a.r2_key FROM attachments a JOIN messages m ON m.id = a.message_id WHERE a.id = ?1 AND m.user_id = ?2
+     UNION ALL
+     SELECT a.filename, a.mime_type, a.r2_key FROM draft_attachments a JOIN drafts d ON d.id = a.draft_id WHERE a.id = ?1 AND d.user_id = ?2
+     LIMIT 1`,
+  )
+    .bind(id, u.id)
+    .first<{ filename: string; mime_type: string; r2_key: string }>();
   if (!a) return error("not found", 404);
   const type = a.mime_type.toLowerCase();
   if (!PREVIEWABLE.test(type)) return error("this kind of file can't be previewed; download it", 415);

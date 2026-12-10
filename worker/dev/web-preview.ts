@@ -31,7 +31,7 @@ const env = {
   BUCKET: r2(),
   API_TOKEN: "preview-token",
   EMAIL: { send: async () => ({ messageId: `${crypto.randomUUID()}@preview.invalid` }) },
-  WEB_HOST: "localhost",
+  WEB_HOST: "localhost,127.0.0.1",
 } as unknown as Env;
 
 const HOUR = 3_600_000;

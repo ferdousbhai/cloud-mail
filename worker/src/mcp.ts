@@ -18,9 +18,8 @@ import { isAccessToken, oauthCaller, unauthorized } from "./oauth";
 import { authenticate, type Caller } from "./users";
 import { type Address, htmlToText, makeSnippet } from "./util";
 
-export const MCP_PATH = "/mcp";
 /** The versions of MCP this server speaks, newest first. */
-export const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"];
+const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"];
 const SERVER_VERSION = "1.0.0";
 
 const PARSE_ERROR = -32700;

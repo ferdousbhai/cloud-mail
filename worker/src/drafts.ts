@@ -64,11 +64,34 @@ function view(d: DraftRow, files: FileRow[]) {
   };
 }
 
+export function buildDraftViews(rows: DraftRow[], files: FileRow[]) {
+  const byDraft = new Map<string, FileRow[]>();
+  for (const f of files) {
+    let list = byDraft.get(f.draft_id);
+    if (!list) {
+      list = [];
+      byDraft.set(f.draft_id, list);
+    }
+    list.push(f);
+  }
+  return rows.map((d) => view(d, byDraft.get(d.id) ?? []));
+}
+
+export function listDraftsStmts(env: Env, userId: string): [D1PreparedStatement, D1PreparedStatement] {
+  return [
+    env.DB.prepare(`${SELECT} WHERE d.user_id = ? ORDER BY d.updated_at DESC LIMIT ?`).bind(userId, MAX_LISTED),
+    env.DB.prepare("SELECT a.* FROM draft_attachments a JOIN drafts d ON d.id = a.draft_id WHERE d.user_id = ? ORDER BY a.rowid").bind(userId),
+  ];
+}
+
 async function find(env: Env, userId: string, id: string): Promise<{ row: DraftRow; files: FileRow[] } | null> {
-  const row = await env.DB.prepare(`${SELECT} WHERE d.id = ? AND d.user_id = ?`).bind(id, userId).first<DraftRow>();
+  const [rowRes, filesRes] = await env.DB.batch([
+    env.DB.prepare(`${SELECT} WHERE d.id = ? AND d.user_id = ?`).bind(id, userId),
+    env.DB.prepare("SELECT a.* FROM draft_attachments a JOIN drafts d ON d.id = a.draft_id WHERE a.draft_id = ? AND d.user_id = ? ORDER BY a.rowid").bind(id, userId),
+  ]);
+  const row = (rowRes.results as DraftRow[])[0];
   if (!row) return null;
-  const files = await env.DB.prepare("SELECT * FROM draft_attachments WHERE draft_id = ? ORDER BY rowid").bind(id).all<FileRow>();
-  return { row, files: files.results };
+  return { row, files: filesRes.results as FileRow[] };
 }
 
 /** The fields of a request that were given, checked; a message for the first that is wrong. */
@@ -78,7 +101,7 @@ async function fields(env: Env, userId: string, body: DraftBody) {
     const value = body[name];
     if (value === undefined) continue;
     if (typeof value !== "string" && !(Array.isArray(value) && value.every((v) => typeof v === "string"))) return `${name} must be a list of addresses`;
-    const list = parseAddressList(value as string | string[]);
+    const list = await parseAddressList(value as string | string[]);
     const given = (Array.isArray(value) ? value : [value]).filter((v) => v.trim()).length;
     if (list.length < given) return `${name} has something that is not an email address`;
     out[name] = list;
@@ -158,15 +181,22 @@ export async function sendTaken(env: Env, u: Caller, id: string): Promise<Respon
   try {
     draft = await find(env, u.id, id);
     if (!draft) return error("draft not found", 404);
-    const attachments: OutgoingAttachment[] = [];
-    for (const file of draft.files) {
-      const obj = await env.BUCKET.get(file.r2_key);
-      if (!obj) {
-        await release();
-        return error(`the draft's file ${file.filename} is gone; remove it from the draft and attach it again`, 409);
-      }
-      attachments.push({ filename: file.filename, mimeType: file.mime_type, bytes: new Uint8Array(await obj.arrayBuffer()) });
+    const loaded = await Promise.all(
+      draft.files.map(async (file) => {
+        const obj = await env.BUCKET.get(file.r2_key);
+        return { file, bytes: obj ? new Uint8Array(await obj.arrayBuffer()) : null };
+      }),
+    );
+    const missingFile = loaded.find((x) => !x.bytes);
+    if (missingFile) {
+      await release();
+      return error(`the draft's file ${missingFile.file.filename} is gone; remove it from the draft and attach it again`, 409);
     }
+    const attachments: OutgoingAttachment[] = loaded.map(({ file, bytes }) => ({
+      filename: file.filename,
+      mimeType: file.mime_type,
+      bytes: bytes as Uint8Array,
+    }));
     const d = view(draft.row, draft.files);
     // deliver() throws only before the message goes.
     res = await deliver(env, u, {
@@ -216,11 +246,8 @@ export async function drafts(env: Env, u: Caller, req: Request, path: string): P
 
   if (path === "/api/drafts") {
     if (method === "GET") {
-      const rows = await env.DB.prepare(`${SELECT} WHERE d.user_id = ? ORDER BY d.updated_at DESC LIMIT ?`).bind(u.id, MAX_LISTED).all<DraftRow>();
-      const files = await env.DB.prepare("SELECT a.* FROM draft_attachments a JOIN drafts d ON d.id = a.draft_id WHERE d.user_id = ? ORDER BY a.rowid")
-        .bind(u.id)
-        .all<FileRow>();
-      return json({ drafts: rows.results.map((d) => view(d, files.results)) });
+      const [rows, files] = await env.DB.batch(listDraftsStmts(env, u.id));
+      return json({ drafts: buildDraftViews(rows.results as DraftRow[], files.results as FileRow[]) });
     }
     if (method !== "POST") return notAllowed();
     const big = oversized(req);

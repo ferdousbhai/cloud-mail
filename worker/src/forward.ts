@@ -87,40 +87,43 @@ export function quoteBlock(m: { from: Address; to: Address[]; cc: Address[]; sub
  */
 export async function forwardContent(env: Env, userId: string, what: { messageId?: string; threadId?: string }, tz: string | null): Promise<Forwarded | null> {
   const [where, key] = what.messageId ? ["id = ?", what.messageId] : ["thread_id = ?", what.threadId ?? ""];
-  const rows = await env.DB.prepare(
-    `SELECT id, thread_id, from_name, from_email, to_json, cc_json, subject, text_body, text_key, html_body, html_key, date
-     FROM messages WHERE ${where} AND user_id = ? ORDER BY date ASC`,
-  )
-    .bind(key, userId)
-    .all<Row>();
-  if (!rows.results.length) return null;
-  const blocks: string[] = [];
-  for (const m of rows.results) {
-    blocks.push(
-      quoteBlock(
-        {
-          from: { name: m.from_name ?? "", email: m.from_email },
-          to: JSON.parse(m.to_json),
-          cc: JSON.parse(m.cc_json),
-          subject: m.subject,
-          date: m.date,
-          text: await bodyText(env, m),
-        },
-        tz,
+  const [msgRes, attRes] = await env.DB.batch([
+    env.DB.prepare(
+      `SELECT id, thread_id, from_name, from_email, to_json, cc_json, subject, text_body, text_key, html_body, html_key, date
+       FROM messages WHERE ${where} AND user_id = ? ORDER BY date ASC`,
+    ).bind(key, userId),
+    env.DB.prepare(
+      `SELECT a.filename, a.mime_type, a.r2_key FROM attachments a JOIN messages m ON m.id = a.message_id
+       WHERE m.${where} AND m.user_id = ? AND a.inline = 0 ORDER BY m.date, a.rowid`,
+    ).bind(key, userId),
+  ]);
+  const rows = msgRes.results as Row[];
+  if (!rows.length) return null;
+  const atts = attRes.results as { filename: string; mime_type: string; r2_key: string }[];
+  const [blocks, loadedFiles] = await Promise.all([
+    Promise.all(
+      rows.map(async (m) =>
+        quoteBlock(
+          {
+            from: { name: m.from_name ?? "", email: m.from_email },
+            to: JSON.parse(m.to_json),
+            cc: JSON.parse(m.cc_json),
+            subject: m.subject,
+            date: m.date,
+            text: await bodyText(env, m),
+          },
+          tz,
+        ),
       ),
-    );
-  }
-  const atts = await env.DB.prepare(
-    `SELECT a.filename, a.mime_type, a.r2_key FROM attachments a JOIN messages m ON m.id = a.message_id
-     WHERE m.${where} AND m.user_id = ? AND a.inline = 0 ORDER BY m.date, a.rowid`,
-  )
-    .bind(key, userId)
-    .all<{ filename: string; mime_type: string; r2_key: string }>();
-  const files: OutgoingAttachment[] = [];
-  for (const a of atts.results) {
-    const obj = await env.BUCKET.get(a.r2_key);
-    if (obj) files.push({ filename: a.filename, mimeType: a.mime_type, bytes: new Uint8Array(await obj.arrayBuffer()) });
-  }
-  const last = rows.results[rows.results.length - 1];
-  return { subject: forwardSubject(last.subject), text: blocks.join("\n"), files, messages: rows.results.length };
+    ),
+    Promise.all(
+      atts.map(async (a) => {
+        const obj = await env.BUCKET.get(a.r2_key);
+        return obj ? ({ filename: a.filename, mimeType: a.mime_type, bytes: new Uint8Array(await obj.arrayBuffer()) } satisfies OutgoingAttachment) : null;
+      }),
+    ),
+  ]);
+  const files: OutgoingAttachment[] = loadedFiles.filter((f) => f !== null);
+  const last = rows[rows.length - 1];
+  return { subject: forwardSubject(last.subject), text: blocks.join("\n"), files, messages: rows.length };
 }

@@ -27,8 +27,7 @@ import { readJson } from "./api";
 import { getSettings, mailboxes } from "./mailboxes";
 import { b64url, esc, HEADERS, json64, random, sessionFor, sha256, sign, STYLE, unsign } from "./signin";
 import type { Caller } from "./users";
-import { error, json, newId, timingSafeEqual, toHex } from "./util";
-import { webSettings } from "./web";
+import { error, json, newId, timingSafeEqual, toHex, webSettings } from "./util";
 
 /** The one scope: this person's mail, to read, organize, draft and send. */
 export const SCOPE = "mail";
@@ -313,7 +312,10 @@ function backToApp(url: URL, redirectUri: string, params: Record<string, string 
 async function authorize(req: Request, env: Env, url: URL): Promise<Response> {
   const p = url.searchParams;
   // Until the app and where it goes back to are known good, nothing goes back to it: the person is told here.
-  const client = p.getAll("client_id").length === 1 ? await findClient(env, p.get("client_id")) : null;
+  const [client, session] = await Promise.all([
+    p.getAll("client_id").length === 1 ? findClient(env, p.get("client_id")) : Promise.resolve(null),
+    sessionFor(req, env),
+  ]);
   if (!client) {
     return errorPage(400, "This app isn't known here", "It may have registered with another Cloudmail, or been forgotten after a month without use. Remove it from the app you were connecting and add it again.");
   }
@@ -335,7 +337,6 @@ async function authorize(req: Request, env: Env, url: URL): Promise<Response> {
   const resource = p.get("resource");
   if (resource !== null && !isOurResource(url, resource)) return back("invalid_target", `this server's resource is ${mcpResource(url)}`);
 
-  const session = await sessionFor(req, env);
   if (!session) {
     return new Response(null, { status: 303, headers: { ...HEADERS, location: `/auth/login?next=${encodeURIComponent(url.pathname + url.search)}` } });
   }
@@ -466,7 +467,7 @@ async function issue(env: Env, grantId: string, now: number) {
       now + ttl,
       grantId,
     );
-  return { access, refresh, statements: [await keep(access, "access", ACCESS_TTL_MS), await keep(refresh, "refresh", REFRESH_TTL_MS)] };
+  return { access, refresh, statements: await Promise.all([keep(access, "access", ACCESS_TTL_MS), keep(refresh, "refresh", REFRESH_TTL_MS)]) };
 }
 
 function tokenResponse(t: { access: string; refresh: string }): Response {

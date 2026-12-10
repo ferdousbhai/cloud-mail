@@ -1,8 +1,7 @@
 import { drafts } from "./drafts";
 import { extras } from "./extras";
-import { LABELLED, labels, withLabels } from "./labels";
+import { LABELLED, labels, threadLabelsStmt, withLabels, type Label } from "./labels";
 import { releaseSend, reserveSend } from "./limits";
-import { connections } from "./oauth";
 import {
   allMailboxes,
   deleteMailbox,
@@ -11,7 +10,6 @@ import {
   isForwardTarget,
   mailboxes,
   memberIds,
-  replyNotes,
   SEND_LIMITS,
   type SettingsPatch,
   shareMailbox,
@@ -20,7 +18,7 @@ import {
   upsertMailbox,
 } from "./mailboxes";
 import { shareSent } from "./shared";
-import { deleteThread, type NewMessage, senderStatus, setSenderStatus, storeMessage } from "./store";
+import { deleteThread, type NewMessage, setSenderStatus, storeMessage } from "./store";
 import {
   authenticate,
   type Caller,
@@ -127,20 +125,31 @@ export function threadSummary(t: ThreadRow) {
 }
 
 async function messageView(env: Env, m: MessageRow, atts: AttachmentRow[]) {
-  let html = m.html_body;
-  if (!html && m.html_key) html = (await (await env.BUCKET.get(m.html_key))?.text()) ?? null;
-  let text = m.text_body;
-  if (m.text_key) text = (await (await env.BUCKET.get(m.text_key))?.text()) ?? text;
+  const [r2Html, r2Text] = await Promise.all([
+    !m.html_body && m.html_key ? env.BUCKET.get(m.html_key).then((o) => o?.text() ?? null) : Promise.resolve(null),
+    m.text_key ? env.BUCKET.get(m.text_key).then((o) => o?.text() ?? null) : Promise.resolve(null),
+  ]);
+  let html = m.html_body ?? r2Html;
+  const text = r2Text ?? m.text_body;
 
   if (html && html.includes("cid:")) {
     let budget = 8 * 1024 * 1024;
+    const inlineCids: AttachmentRow[] = [];
     for (const a of atts) {
       if (!a.content_id || !html.includes(`cid:${a.content_id}`) || a.size > budget) continue;
-      const obj = await env.BUCKET.get(a.r2_key);
-      if (!obj) continue;
       budget -= a.size;
-      const dataUri = `data:${a.mime_type};base64,${arrayBufferToBase64(await obj.arrayBuffer())}`;
-      html = html.split(`cid:${a.content_id}`).join(dataUri);
+      inlineCids.push(a);
+    }
+    const fetched = await Promise.all(
+      inlineCids.map(async (a) => {
+        const obj = await env.BUCKET.get(a.r2_key);
+        return obj ? { a, buf: await obj.arrayBuffer() } : null;
+      }),
+    );
+    for (const item of fetched) {
+      if (!item) continue;
+      const dataUri = `data:${item.a.mime_type};base64,${arrayBufferToBase64(item.buf)}`;
+      html = html.split(`cid:${item.a.content_id}`).join(dataUri);
     }
   }
 
@@ -168,16 +177,39 @@ async function messageView(env: Env, m: MessageRow, atts: AttachmentRow[]) {
   };
 }
 
+function buildMessages(env: Env, messages: MessageRow[], attachments: AttachmentRow[]) {
+  const byMessage = new Map<string, AttachmentRow[]>();
+  for (const a of attachments) {
+    let list = byMessage.get(a.message_id);
+    if (!list) {
+      list = [];
+      byMessage.set(a.message_id, list);
+    }
+    list.push(a);
+  }
+  return Promise.all(messages.map((m) => messageView(env, m, byMessage.get(m.id) ?? [])));
+}
+
 export async function loadMessages(env: Env, where: string, bind: unknown[]) {
-  const messages = await env.DB.prepare(`SELECT * FROM messages WHERE ${where} ORDER BY date ASC`)
-    .bind(...bind)
-    .all<MessageRow>();
-  if (messages.results.length === 0) return [];
   // A join rather than `IN (?, …)`: D1 allows 100 bound parameters, and threads can be longer.
-  const atts = await env.DB.prepare(`SELECT a.* FROM attachments a JOIN messages m ON m.id = a.message_id WHERE m.${where}`)
-    .bind(...bind)
-    .all<AttachmentRow>();
-  return Promise.all(messages.results.map((m) => messageView(env, m, atts.results.filter((a) => a.message_id === m.id))));
+  const [messages, atts] = await env.DB.batch([
+    env.DB.prepare(`SELECT * FROM messages WHERE ${where} ORDER BY date ASC`).bind(...bind),
+    env.DB.prepare(`SELECT a.* FROM attachments a JOIN messages m ON m.id = a.message_id WHERE m.${where}`).bind(...bind),
+  ]);
+  const rows = messages.results as MessageRow[];
+  if (rows.length === 0) return [];
+  return buildMessages(env, rows, atts.results as AttachmentRow[]);
+}
+
+export function screenerStmt(env: Env, userId: string) {
+  return env.DB.prepare(
+    `SELECT s.email, s.name, COUNT(t.id) AS thread_count, MAX(t.last_at) AS last_at,
+       (SELECT subject FROM threads t2 WHERE t2.user_id = s.user_id AND t2.sender_email = s.email AND t2.folder = 'screener'
+          ORDER BY t2.last_at DESC LIMIT 1) AS last_subject
+     FROM senders s JOIN threads t ON t.user_id = s.user_id AND t.sender_email = s.email AND t.folder = 'screener'
+     WHERE s.user_id = ? AND s.status != 'blocked'
+     GROUP BY s.email ORDER BY last_at DESC`,
+  ).bind(userId);
 }
 
 const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
@@ -353,7 +385,7 @@ async function listThreads(env: Env, u: Caller, url: URL): Promise<Response> {
     const found = await env.DB.prepare(
       `SELECT ${THREAD_COLUMNS} FROM threads t WHERE user_id = ? AND ${[refined.folder, ...refined.thread].join(" AND ")} AND last_at < ? AND last_at > ? ${unread} AND id IN (
          SELECT m.thread_id FROM messages m WHERE ${["m.user_id = ?", ...refined.where].join(" AND ")}
-       ) ORDER BY last_at DESC LIMIT ?`,
+       ) ORDER BY last_at DESC, rowid DESC LIMIT ?`,
     )
       .bind(u.id, ...refined.threadBinds, before, since, u.id, ...refined.binds, limit)
       .all<ThreadRow>();
@@ -368,14 +400,14 @@ async function listThreads(env: Env, u: Caller, url: URL): Promise<Response> {
     rows = await env.DB.prepare(
       `SELECT ${THREAD_COLUMNS} FROM threads t WHERE user_id = ? AND folder != 'blocked' AND last_at < ? AND last_at > ? ${unread} AND id IN (
          SELECT m.thread_id FROM messages_fts f JOIN messages m ON m.rowid = f.rowid WHERE messages_fts MATCH ? AND m.user_id = ?
-       ) ORDER BY last_at DESC LIMIT ?`,
+       ) ORDER BY last_at DESC, rowid DESC LIMIT ?`,
     )
       .bind(u.id, before, since, match, u.id, limit)
       .all<ThreadRow>();
   } else if (folder === "sent") {
     rows = await env.DB.prepare(
       `SELECT ${THREAD_COLUMNS} FROM threads t WHERE user_id = ? AND last_sent_at IS NOT NULL AND last_sent_at < ? AND last_sent_at > ?
-       ${unread} ORDER BY last_sent_at DESC LIMIT ?`,
+       ${unread} ORDER BY last_sent_at DESC, rowid DESC LIMIT ?`,
     )
       .bind(u.id, before, since, limit)
       .all<ThreadRow>();
@@ -384,7 +416,7 @@ async function listThreads(env: Env, u: Caller, url: URL): Promise<Response> {
     const [where, binds] = folder === "all" ? ["folder != 'blocked'", []] : ["folder = ?", [folder]];
     rows = await env.DB.prepare(
       `SELECT ${THREAD_COLUMNS} FROM threads t WHERE user_id = ? AND ${where} AND last_at < ? AND last_at > ?
-       ${unread} ORDER BY last_at DESC LIMIT ?`,
+       ${unread} ORDER BY last_at DESC, rowid DESC LIMIT ?`,
     )
       .bind(u.id, ...binds, before, since, limit)
       .all<ThreadRow>();
@@ -479,7 +511,7 @@ export interface Outgoing {
 /** Which of the user's mailboxes a message is from: the one asked for, or their first. */
 export async function senderIdentity(env: Env, userId: string, asked?: string): Promise<{ from: Address; ids: Address[] } | null> {
   const ids = await identities(env, userId);
-  const requested = asked ? parseAddressList(asked)[0] : ids[0];
+  const requested = asked ? (await parseAddressList(asked))[0] : ids[0];
   const identity = requested && ids.find((i) => i.email === requested.email);
   return identity ? { from: { email: identity.email, name: requested.name || identity.name }, ids } : null;
 }
@@ -509,11 +541,16 @@ async function send(env: Env, u: Caller, req: Request): Promise<Response> {
   if (typeof body.text !== "string") return error("text is required");
   const attachments = parseAttachments(body.attachments);
   if (typeof attachments === "string") return error(attachments);
+  const [to, cc, bcc] = await Promise.all([
+    parseAddressList(body.to),
+    parseAddressList(body.cc),
+    parseAddressList(body.bcc),
+  ]);
   return deliver(env, u, {
     from: body.from,
-    to: parseAddressList(body.to),
-    cc: parseAddressList(body.cc),
-    bcc: parseAddressList(body.bcc),
+    to,
+    cc,
+    bcc,
     subject: body.subject,
     text: body.text,
     html: body.html,
@@ -563,17 +600,15 @@ export function mayHaveSent(res: Response): boolean {
 export async function deliver(env: Env, u: Caller, msg: Outgoing): Promise<Response> {
   const { to, cc, bcc, attachments } = msg;
   if (to.length + cc.length + bcc.length === 0) return error("no recipients");
-  const sender = await senderIdentity(env, u.id, msg.from);
+  const [sender, original] = await Promise.all([
+    senderIdentity(env, u.id, msg.from),
+    msg.replyToMessageId
+      ? env.DB.prepare("SELECT * FROM messages WHERE id = ? AND user_id = ?").bind(msg.replyToMessageId, u.id).first<MessageRow>()
+      : Promise.resolve(null),
+  ]);
   if (!sender) return error("from must be one of your mailboxes");
   const { from, ids } = sender;
-
-  let original: MessageRow | null = null;
-  if (msg.replyToMessageId) {
-    original = await env.DB.prepare("SELECT * FROM messages WHERE id = ? AND user_id = ?")
-      .bind(msg.replyToMessageId, u.id)
-      .first<MessageRow>();
-    if (!original) return error("reply_to_message_id not found", 404);
-  }
+  if (msg.replyToMessageId && !original) return error("reply_to_message_id not found", 404);
 
   const headers: Record<string, string> = {};
   let refs: string[] = [];
@@ -642,18 +677,38 @@ export async function deliver(env: Env, u: Caller, msg: Outgoing): Promise<Respo
     };
     const { id, threadId } = await storeMessage(env, kept);
     await env.DB.prepare("UPDATE threads SET unread = 0 WHERE id = ?").bind(threadId).run();
-    // Your own reply moves the thread's activity too, as a watcher reading `since` would see.
-    await notifyWatchers(env, u.id);
 
     // Anyone you write to is screened in.
+    const ownEmails = new Set(ids.map((i) => i.email));
+    const uniqueRecipients = new Map<string, Address>();
     for (const r of [...to, ...cc, ...bcc]) {
-      if (ids.some((i) => i.email === r.email)) continue;
-      if ((await senderStatus(env, u.id, r.email)) !== "approved") await setSenderStatus(env, u.id, r.email, r.name || null, "approved");
+      if (!ownEmails.has(r.email) && !uniqueRecipients.has(r.email)) uniqueRecipients.set(r.email, r);
     }
-    // From a shared mailbox, its other members keep it too.
-    await shareSent(env, u.id, kept);
+    const approveRecipients = async () => {
+      if (!uniqueRecipients.size) return;
+      const emails = [...uniqueRecipients.keys()];
+      const approved = new Set(
+        (
+          await env.DB.prepare(
+            "SELECT email FROM senders WHERE user_id = ? AND status = 'approved' AND email IN (SELECT value FROM json_each(?))",
+          )
+            .bind(u.id, JSON.stringify(emails))
+            .all<{ email: string }>()
+        ).results.map((r) => r.email),
+      );
+      await Promise.all(
+        emails.filter((e) => !approved.has(e)).map((e) => setSenderStatus(env, u.id, e, uniqueRecipients.get(e)!.name || null, "approved")),
+      );
+    };
 
-    const [message] = await loadMessages(env, "id = ?", [id]);
+    const [, , , [message]] = await Promise.all([
+      // Your own reply moves the thread's activity too, as a watcher reading `since` would see.
+      notifyWatchers(env, u.id),
+      approveRecipients(),
+      // From a shared mailbox, its other members keep it too.
+      shareSent(env, u.id, kept),
+      loadMessages(env, "id = ?", [id]),
+    ]);
     return json({ ok: true, thread_id: threadId, message });
   } catch (err) {
     console.error("sent but not stored", err);
@@ -699,7 +754,10 @@ export async function handleApi(req: Request, env: Env, ctx?: ExecutionContext, 
   const auth = req.headers.get("authorization") ?? "";
   const u = signedIn ?? (await authenticate(env, auth.startsWith("Bearer ") ? auth.slice(7) : ""));
   if (!u) return error("unauthorized", 401);
-  const more = (await extras(env, u, req, url, ctx)) ?? (await labels(env, u, req, url)) ?? (await connections(env, u, req, url));
+  const more =
+    (await extras(env, u, req, url, ctx)) ??
+    (await labels(env, u, req, url)) ??
+    (path === "/api/mcp/clients" || path.startsWith("/api/mcp/clients/") ? await (await import("./oauth")).connections(env, u, req, url) : null);
   if (more) return more;
 
   // `cloudmail watch`: a WebSocket on which the caller's own object says the moment their mail changes.
@@ -727,8 +785,9 @@ export async function handleApi(req: Request, env: Env, ctx?: ExecutionContext, 
       `SELECT
          (SELECT COUNT(*) FROM senders s WHERE s.user_id = ?1 AND s.status != 'blocked'
             AND EXISTS (SELECT 1 FROM threads t WHERE t.user_id = ?1 AND t.sender_email = s.email AND t.folder = 'screener')) AS screener,
-         (SELECT COUNT(*) FROM threads WHERE user_id = ?1 AND folder = 'inbox') AS inbox,
-         (SELECT COUNT(*) FROM threads WHERE user_id = ?1 AND folder = 'inbox' AND unread = 1) AS inbox_unread`,
+         COUNT(*) AS inbox,
+         COALESCE(SUM(unread), 0) AS inbox_unread
+       FROM threads WHERE user_id = ?1 AND folder = 'inbox'`,
     )
       .bind(u.id)
       .first<{ screener: number; inbox: number; inbox_unread: number }>();
@@ -740,11 +799,31 @@ export async function handleApi(req: Request, env: Env, ctx?: ExecutionContext, 
   if ((m = path.match(/^\/api\/threads\/([\w-]+)$/))) {
     const id = m[1];
     if (method === "GET") {
-      const t = await env.DB.prepare(`SELECT ${THREAD_COLUMNS} FROM threads t WHERE id = ? AND user_id = ?`).bind(id, u.id).first<ThreadRow>();
+      const wantState = url.searchParams.get("state") === "1";
+      const [threadRes, labelRes, msgRes, attRes, notesRes] = await env.DB.batch([
+        env.DB.prepare(
+          `SELECT ${THREAD_COLUMNS}${wantState ? ", t.reply_later, t.set_aside, t.snoozed_until" : ""} FROM threads t WHERE id = ? AND user_id = ?`,
+        ).bind(id, u.id),
+        threadLabelsStmt(env, u.id, id),
+        env.DB.prepare("SELECT * FROM messages WHERE thread_id = ? AND user_id = ? ORDER BY date ASC").bind(id, u.id),
+        env.DB.prepare("SELECT a.* FROM attachments a JOIN messages m ON m.id = a.message_id WHERE m.thread_id = ? AND m.user_id = ?").bind(id, u.id),
+        env.DB.prepare(
+          `SELECT m.reply_notes FROM mailboxes m JOIN mailbox_members mm ON mm.email = m.email
+           JOIN threads t ON lower(trim(t.to_address)) = m.email
+           WHERE t.id = ? AND t.user_id = ? AND mm.user_id = ? LIMIT 1`,
+        ).bind(id, u.id, u.id),
+      ]);
+      const t = (threadRes.results as (ThreadRow & { reply_later?: number; set_aside?: number; snoozed_until?: number | null })[])[0];
       if (!t) return error("not found", 404);
-      const [thread] = await withLabels(env, u.id, [threadSummary(t)]);
-      // The notes of the mailbox it came to, for whoever drafts the reply.
-      return json({ thread, messages: await loadMessages(env, "thread_id = ?", [id]), reply_notes: await replyNotes(env, u.id, t.to_address) });
+      const thread = { ...threadSummary(t), labels: labelRes.results as Label[] };
+      const messages = await buildMessages(env, msgRes.results as MessageRow[], attRes.results as AttachmentRow[]);
+      const reply_notes = (notesRes.results as { reply_notes: string }[])[0]?.reply_notes ?? "";
+      return json({
+        thread,
+        messages,
+        reply_notes,
+        ...(wantState ? { state: { reply_later: !!t.reply_later, set_aside: !!t.set_aside, snoozed_until: t.snoozed_until ?? null } } : {}),
+      });
     }
     if (method === "DELETE") {
       return (await deleteThread(env, u.id, id)) ? json({ ok: true }) : error("not found", 404);
@@ -771,16 +850,7 @@ export async function handleApi(req: Request, env: Env, ctx?: ExecutionContext, 
   }
 
   if (method === "GET" && path === "/api/screener") {
-    const rows = await env.DB.prepare(
-      `SELECT s.email, s.name, COUNT(t.id) AS thread_count, MAX(t.last_at) AS last_at,
-         (SELECT subject FROM threads t2 WHERE t2.user_id = s.user_id AND t2.sender_email = s.email AND t2.folder = 'screener'
-            ORDER BY t2.last_at DESC LIMIT 1) AS last_subject
-       FROM senders s JOIN threads t ON t.user_id = s.user_id AND t.sender_email = s.email AND t.folder = 'screener'
-       WHERE s.user_id = ? AND s.status != 'blocked'
-       GROUP BY s.email ORDER BY last_at DESC`,
-    )
-      .bind(u.id)
-      .all();
+    const rows = await screenerStmt(env, u.id).all();
     return json({ senders: rows.results.map((r) => ({ ...r, name: r.name ?? "" })) });
   }
 
@@ -809,13 +879,14 @@ export async function handleApi(req: Request, env: Env, ctx?: ExecutionContext, 
 
   if (method === "GET" && (m = path.match(/^\/api\/attachments\/([\w-]+)$/))) {
     // A sent or received message's file, or a draft's.
-    const a =
-      (await env.DB.prepare("SELECT a.* FROM attachments a JOIN messages m ON m.id = a.message_id WHERE a.id = ? AND m.user_id = ?")
-        .bind(m[1], u.id)
-        .first<AttachmentRow>()) ??
-      (await env.DB.prepare("SELECT a.* FROM draft_attachments a JOIN drafts d ON d.id = a.draft_id WHERE a.id = ? AND d.user_id = ?")
-        .bind(m[1], u.id)
-        .first<AttachmentRow>());
+    const a = await env.DB.prepare(
+      `SELECT a.filename, a.mime_type, a.r2_key FROM attachments a JOIN messages m ON m.id = a.message_id WHERE a.id = ?1 AND m.user_id = ?2
+       UNION ALL
+       SELECT a.filename, a.mime_type, a.r2_key FROM draft_attachments a JOIN drafts d ON d.id = a.draft_id WHERE a.id = ?1 AND d.user_id = ?2
+       LIMIT 1`,
+    )
+      .bind(m[1], u.id)
+      .first<{ filename: string; mime_type: string; r2_key: string }>();
     const obj = a && (await env.BUCKET.get(a.r2_key));
     if (!a || !obj) return error("not found", 404);
     return new Response(obj.body, {

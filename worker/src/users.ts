@@ -31,8 +31,10 @@ function randomHex(bytes: number): string {
   return toHex(crypto.getRandomValues(new Uint8Array(bytes)));
 }
 
+const ENC = new TextEncoder();
+
 async function sha256(s: string): Promise<string> {
-  return toHex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s))));
+  return toHex(new Uint8Array(await crypto.subtle.digest("SHA-256", ENC.encode(s))));
 }
 
 /**

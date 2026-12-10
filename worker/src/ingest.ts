@@ -15,11 +15,8 @@ export async function handleEmail(message: ForwardableEmailMessage, env: Env): P
   const userIds = members.length ? members : [OWNER];
 
   // Optional copies to other (verified) addresses, e.g. during migration: each member's own. Forward before touching raw.
-  const targets = new Set<string>();
-  for (const userId of userIds) {
-    const settings = await getSettings(env, userId).catch(() => ({ ...DEFAULT_SETTINGS }));
-    if (settings.forward_to) targets.add(settings.forward_to);
-  }
+  const allSettings = await Promise.all(userIds.map((userId) => getSettings(env, userId).catch(() => ({ ...DEFAULT_SETTINGS }))));
+  const targets = new Set(allSettings.map((s) => s.forward_to).filter(Boolean));
   for (const to of targets) {
     try {
       await message.forward(to);
@@ -167,8 +164,6 @@ async function ingest(
           .bind(userId, messageId)
           .first<StoredCopy>()
       : Promise.resolve(null);
-  const earlier = await findEarlier();
-
   const from = flattenAddresses(parsed.from)[0] ?? { name: "", email: envelopeFrom };
   // Unknown recipients (e.g. a routing rule added without a mailbox entry) are screened.
   const screened = findMailbox(boxes, envelopeTo)?.screen ?? true;
@@ -181,7 +176,8 @@ async function ingest(
   const spoofable = !!auth && !auth.verified;
 
   const ownAddress = !!findMailbox(boxes, from.email);
-  let status = ownAddress ? "approved" : await senderStatus(env, userId, from.email);
+  const [earlier, loadedStatus] = await Promise.all([findEarlier(), ownAddress ? Promise.resolve("approved" as const) : senderStatus(env, userId, from.email)]);
+  let status = loadedStatus;
   // Mail claiming to be from one of your own addresses that isn't verified is forged: quarantine it
   // (the Screener lists senders to decide on, and you are not one to decide on).
   if (ownAddress && spoofable) status = "blocked";
