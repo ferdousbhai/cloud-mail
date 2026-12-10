@@ -294,8 +294,19 @@ pub fn thread(ctx: &Ctx, cmd: ThreadCommand) -> CliResult {
     }
 }
 
-/// Applies an action to several IDs, continuing past failures and reporting each.
+/// Applies an action to several threads, continuing past failures and reporting each.
 pub(crate) fn each(ids: &[String], verb: &str, f: impl Fn(&str) -> cloudmail_api::Result<()>) -> CliResult {
+    each_item(ids, "thread", verb, |_, err| err.into(), f)
+}
+
+/// Applies an action to several IDs of `noun`, continuing past failures and reporting each.
+pub(crate) fn each_item(
+    ids: &[String],
+    noun: &str,
+    verb: &str,
+    on_all_failed: impl Fn(&str, cloudmail_api::Error) -> CliError,
+    f: impl Fn(&str) -> cloudmail_api::Result<()>,
+) -> CliResult {
     let mut done = Vec::new();
     let mut failed = Vec::new();
     for id in ids {
@@ -304,12 +315,12 @@ pub(crate) fn each(ids: &[String], verb: &str, f: impl Fn(&str) -> cloudmail_api
             Err(e) => failed.push((id.clone(), e)),
         }
     }
-    let summary = format!("{} {verb}", plural(done.len(), "thread"));
-    let Some((_, first)) = failed.first() else {
+    let summary = format!("{} {verb}", plural(done.len(), noun));
+    let Some((first_id, first)) = failed.first() else {
         return Ok(Response::new(json!({ "done": done, "failed": [] }), summary).ids(done));
     };
     if done.is_empty() {
-        return Err(first.clone().into());
+        return Err(on_all_failed(first_id, first.clone()));
     }
     // A partial failure exits with the first failure's code; the message says what did succeed.
     let mut err = CliError::from(first.clone());
@@ -494,12 +505,33 @@ pub(crate) fn attachments(paths: &[PathBuf]) -> CliResult<Vec<OutgoingAttachment
 }
 
 /// " with 2 attachments", or nothing.
-pub(crate) fn with_attachments(req: &SendRequest) -> String {
-    if req.attachments.is_empty() {
+pub(crate) fn with_attachments(n: usize) -> String {
+    if n == 0 {
         String::new()
     } else {
-        format!(" with {}", plural(req.attachments.len(), "attachment"))
+        format!(" with {}", plural(n, "attachment"))
     }
+}
+
+/// Formats the CLI response after a message or draft has been sent (warning if not stored, thread breadcrumbs).
+pub(crate) fn sent_response(resp: &cloudmail_api::SendResponse, mut summary: String, read_label: &str) -> CliResult {
+    if let Some(w) = &resp.warning {
+        // The mail went out: retrying would send it twice.
+        summary.push_str(&format!(" (warning: {w})"));
+    }
+    let mut crumbs = vec![crumb("sent", "cloudmail sent", "List sent threads")];
+    let ids = resp.thread_id.clone().into_iter().collect::<Vec<_>>();
+    if let Some(id) = &resp.thread_id {
+        crumbs.insert(
+            0,
+            crumb(
+                "read",
+                &format!("cloudmail thread read {}", output::shell_arg(id)),
+                read_label,
+            ),
+        );
+    }
+    Ok(Response::new(resp, summary).ids(ids).crumbs(crumbs))
 }
 
 fn send_or_preview(ctx: &Ctx, req: SendRequest, dry_run: bool) -> CliResult {
@@ -511,7 +543,7 @@ fn send_or_preview(ctx: &Ctx, req: SendRequest, dry_run: bool) -> CliResult {
         let mut summary = format!(
             "Would send \"{}\" to {to_text}{} (dry run)",
             req.subject,
-            with_attachments(&req)
+            with_attachments(req.attachments.len())
         );
         if unconfigured.is_some() {
             summary.push_str("; nothing can be sent until cloudmail is connected (`cloudmail connect <invite link>` or `cloudmail setup`)");
@@ -558,24 +590,12 @@ fn send_or_preview(ctx: &Ctx, req: SendRequest, dry_run: bool) -> CliResult {
         return Ok(resp);
     }
     let resp = ctx.client()?.send(&req)?;
-    let mut summary = format!("Sent \"{}\" to {to_text}{}", req.subject, with_attachments(&req));
-    if let Some(w) = &resp.warning {
-        // The mail went out: retrying would send it twice.
-        summary.push_str(&format!(" (warning: {w})"));
-    }
-    let mut crumbs = vec![crumb("sent", "cloudmail sent", "List sent threads")];
-    let ids = resp.thread_id.clone().into_iter().collect::<Vec<_>>();
-    if let Some(id) = &resp.thread_id {
-        crumbs.insert(
-            0,
-            crumb(
-                "read",
-                &format!("cloudmail thread read {}", output::shell_arg(id)),
-                "See the conversation",
-            ),
-        );
-    }
-    Ok(Response::new(&resp, summary).ids(ids).crumbs(crumbs))
+    let summary = format!(
+        "Sent \"{}\" to {to_text}{}",
+        req.subject,
+        with_attachments(req.attachments.len())
+    );
+    sent_response(&resp, summary, "See the conversation")
 }
 
 pub fn compose(ctx: &Ctx, a: &ComposeArgs) -> CliResult {

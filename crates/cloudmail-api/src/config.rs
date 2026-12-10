@@ -1,4 +1,3 @@
-use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, ErrorKind, Result};
@@ -14,16 +13,134 @@ pub struct Config {
 }
 
 /// The on-disk config file, all keys optional.
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default)]
 pub struct FileConfig {
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub api_url: Option<String>,
     /// Kept in the keyring (`keyring::API_TOKEN`), never written here; read from the file only to
     /// move an older version's into the keyring.
-    #[serde(default, skip_serializing)]
     pub api_token: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub poll_seconds: Option<u32>,
+}
+
+impl FileConfig {
+    fn parse(text: &str) -> std::result::Result<Self, String> {
+        let mut cfg = Self::default();
+        let mut in_root = true;
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        for (idx, raw) in text.lines().enumerate() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line.starts_with('[') {
+                in_root = false;
+                continue;
+            }
+            let Some((key, val)) = line.split_once('=') else {
+                return Err(format!("line {}: expected `key = value`", idx + 1));
+            };
+            if !in_root {
+                continue;
+            }
+            let key = key.trim();
+            let val = val.trim();
+            match key {
+                "api_url" => cfg.api_url = Some(parse_toml_string(val).map_err(|e| format!("line {}: {e}", idx + 1))?),
+                "api_token" => {
+                    cfg.api_token = Some(parse_toml_string(val).map_err(|e| format!("line {}: {e}", idx + 1))?)
+                }
+                "poll_seconds" => {
+                    let num = val.split('#').next().unwrap_or("").trim().replace('_', "");
+                    cfg.poll_seconds = Some(
+                        num.parse::<u32>()
+                            .map_err(|e| format!("line {}: invalid poll_seconds: {e}", idx + 1))?,
+                    );
+                }
+                _ => {}
+            }
+        }
+        Ok(cfg)
+    }
+
+    fn to_toml(&self) -> String {
+        let mut out = String::new();
+        if let Some(url) = &self.api_url {
+            out.push_str("api_url = \"");
+            push_toml_escaped(&mut out, url);
+            out.push_str("\"\n");
+        }
+        if let Some(secs) = self.poll_seconds {
+            out.push_str(&format!("poll_seconds = {secs}\n"));
+        }
+        out
+    }
+}
+
+fn push_toml_escaped(out: &mut String, s: &str) {
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str(r"\\"),
+            '"' => out.push_str(r#"\""#),
+            '\n' => out.push_str(r"\n"),
+            '\r' => out.push_str(r"\r"),
+            '\t' => out.push_str(r"\t"),
+            c if c.is_control() => out.push_str(&format!(r"\u{:04X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+}
+
+fn parse_toml_string(raw: &str) -> std::result::Result<String, String> {
+    if let Some(rest) = raw.strip_prefix('\'') {
+        let Some((body, tail)) = rest.split_once('\'') else {
+            return Err("unterminated literal string".into());
+        };
+        let tail = tail.trim();
+        if !tail.is_empty() && !tail.starts_with('#') {
+            return Err("unexpected trailing characters after string".into());
+        }
+        return Ok(body.to_string());
+    }
+    let Some(rest) = raw.strip_prefix('"') else {
+        return Err("expected a quoted string".into());
+    };
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                let tail = chars.as_str().trim();
+                if !tail.is_empty() && !tail.starts_with('#') {
+                    return Err("unexpected trailing characters after string".into());
+                }
+                return Ok(out);
+            }
+            '\\' => match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('b') => out.push('\u{0008}'),
+                Some('f') => out.push('\u{000C}'),
+                Some('u') => out.push(parse_unicode_escape(&mut chars, 4)?),
+                Some('U') => out.push(parse_unicode_escape(&mut chars, 8)?),
+                Some(other) => return Err(format!("unknown escape `\\{other}`")),
+                None => return Err("unterminated escape".into()),
+            },
+            c => out.push(c),
+        }
+    }
+    Err("unterminated string".into())
+}
+
+fn parse_unicode_escape(chars: &mut std::str::Chars<'_>, len: usize) -> std::result::Result<char, String> {
+    let mut hex = String::with_capacity(len);
+    for _ in 0..len {
+        hex.push(chars.next().ok_or("short unicode escape")?);
+    }
+    let code = u32::from_str_radix(&hex, 16).map_err(|_| "invalid unicode escape")?;
+    char::from_u32(code).ok_or_else(|| "invalid unicode scalar".into())
 }
 
 fn config_dir() -> PathBuf {
@@ -37,7 +154,7 @@ pub fn path() -> PathBuf {
 
 pub fn read_file(path: &Path) -> Result<Option<FileConfig>> {
     match std::fs::read_to_string(path) {
-        Ok(text) => toml::from_str::<FileConfig>(&text)
+        Ok(text) => FileConfig::parse(&text)
             .map(Some)
             .map_err(|e| Error::new(ErrorKind::Config, format!("could not parse {}: {e}", path.display()))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -50,7 +167,7 @@ pub fn read_file(path: &Path) -> Result<Option<FileConfig>> {
 
 pub fn save(file: &FileConfig) -> Result<PathBuf> {
     let p = path();
-    let text = toml::to_string(file).map_err(|e| Error::new(ErrorKind::Config, e.to_string()))?;
+    let text = file.to_toml();
     write_private(&p, &text)
         .map_err(|e| Error::new(ErrorKind::Config, format!("could not write {}: {e}", p.display())))?;
     Ok(p)
@@ -187,13 +304,22 @@ mod tests {
 
     #[test]
     fn the_token_is_read_but_never_written() {
-        let old: FileConfig = toml::from_str("api_url = \"https://x\"\napi_token = \"t\"\n").unwrap();
+        let old = FileConfig::parse(
+            "# comment\napi_url = \"https://x\" # inline\napi_token = 't'\npoll_seconds = 30\nunknown = true\n",
+        )
+        .unwrap();
+        assert_eq!(old.api_url.as_deref(), Some("https://x"));
         assert_eq!(
             old.api_token.as_deref(),
             Some("t"),
             "an older file's token can be moved"
         );
-        let text = toml::to_string(&old).unwrap();
+        assert_eq!(old.poll_seconds, Some(30));
+        let text = old.to_toml();
         assert!(!text.contains("api_token"), "{text}");
+        let round = FileConfig::parse(&text).unwrap();
+        assert_eq!(round.api_url.as_deref(), Some("https://x"));
+        assert_eq!(round.poll_seconds, Some(30));
+        assert!(FileConfig::parse("not toml").is_err());
     }
 }

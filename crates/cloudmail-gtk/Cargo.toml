@@ -11,7 +11,6 @@ repository.workspace = true
 cloudmail-api.workspace = true
 serde_json.workspace = true
 dirs.workspace = true
-urlencoding.workspace = true
 gtk = { version = "0.11", package = "gtk4", features = ["v4_16"] }
 omui = { git = "https://github.com/ferdousbhai/omui", rev = "b9aef53c9ae26f8fe44e30f346a55b1f4aef9e84" } # v0.7.1
 webkit6 = "0.6"

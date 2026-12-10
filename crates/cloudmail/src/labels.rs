@@ -8,7 +8,9 @@ use cloudmail_api::{ErrorKind, ForwardRequest, Label, SearchQuery, SendRequest};
 use crate::Ctx;
 use crate::cli::*;
 use crate::drafts::{draft_crumbs, show_human, show_markdown};
-use crate::mail::{addresses, attachments, confirm, each, missing, plural, read_stdin, thread_crumbs};
+use crate::mail::{
+    addresses, attachments, confirm, each, missing, plural, read_stdin, sent_response, thread_crumbs, with_attachments,
+};
 use crate::output::{self, CliError, CliResult, Response, crumb, dim};
 use crate::render::{self, clean_line, pad};
 
@@ -238,12 +240,7 @@ pub fn forward(ctx: &Ctx, a: &ForwardArgs) -> CliResult {
             e.into()
         }
     })?;
-    let files = draft.attachments.len();
-    let with = if files == 0 {
-        String::new()
-    } else {
-        format!(" with {}", plural(files, "attachment"))
-    };
+    let with = with_attachments(draft.attachments.len());
     if a.draft {
         let summary = clean_line(&format!("Draft \"{}\"{with}, not sent", draft.subject));
         return Ok(Response::new(&draft, summary)
@@ -259,22 +256,6 @@ pub fn forward(ctx: &Ctx, a: &ForwardArgs) -> CliResult {
         ))
     })?;
     let to_text = draft.to.iter().map(|t| t.display()).collect::<Vec<_>>().join(", ");
-    let mut summary = clean_line(&format!("Forwarded \"{}\" to {to_text}{with}", draft.subject));
-    if let Some(w) = &sent.warning {
-        // The mail went out: retrying would send it twice.
-        summary.push_str(&format!(" (warning: {w})"));
-    }
-    let mut crumbs = vec![crumb("sent", "cloudmail sent", "List sent threads")];
-    let ids = sent.thread_id.clone().into_iter().collect::<Vec<_>>();
-    if let Some(id) = &sent.thread_id {
-        crumbs.insert(
-            0,
-            crumb(
-                "read",
-                &format!("cloudmail thread read {}", output::shell_arg(id)),
-                "See the forward",
-            ),
-        );
-    }
-    Ok(Response::new(&sent, summary).ids(ids).crumbs(crumbs))
+    let summary = clean_line(&format!("Forwarded \"{}\" to {to_text}{with}", draft.subject));
+    sent_response(&sent, summary, "See the forward")
 }

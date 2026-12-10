@@ -8,7 +8,10 @@ use cloudmail_api::{Draft, DraftEdit, ErrorKind, SendRequest};
 
 use crate::Ctx;
 use crate::cli::*;
-use crate::mail::{ReplyTo, addresses, attachments, body, confirm, missing, plural, reply_request};
+use crate::mail::{
+    ReplyTo, addresses, attachments, body, confirm, each_item, missing, plural, reply_request, sent_response,
+    with_attachments,
+};
 use crate::output::{self, CliError, CliResult, Response, bold, crumb, dim};
 use crate::render::{self, clean, clean_line, md, pad, truncate};
 use crate::sources::{self, How};
@@ -32,15 +35,6 @@ fn to_text(d: &Draft) -> String {
         "no recipient yet".into()
     } else {
         format!("to {}", d.to.iter().map(|a| a.display()).collect::<Vec<_>>().join(", "))
-    }
-}
-
-/// " with 2 attachments", or nothing.
-fn with_files(n: usize) -> String {
-    if n == 0 {
-        String::new()
-    } else {
-        format!(" with {}", plural(n, "attachment"))
     }
 }
 
@@ -105,7 +99,7 @@ fn create(ctx: &Ctx, a: &DraftCreateArgs) -> CliResult {
         "Draft saved, not sent: \"{}\" {}{} ({})",
         saved.subject,
         to_text(&saved),
-        with_files(n),
+        with_attachments(n),
         saved.id
     ));
     Ok(Response::new(&saved, summary)
@@ -194,7 +188,7 @@ fn show(ctx: &Ctx, id: &str) -> CliResult {
         "Draft \"{}\" {}{}, not sent",
         d.subject,
         to_text(&d),
-        with_files(d.attachments.len())
+        with_attachments(d.attachments.len())
     ));
     Ok(Response::new(&d, summary)
         .human(show_human(&d))
@@ -347,52 +341,17 @@ fn send(ctx: &Ctx, id: &str) -> CliResult {
             err
         }
     })?;
-    let mut summary = format!("Sent draft {id}");
-    if let Some(w) = &resp.warning {
-        // The mail went out: retrying would send it twice.
-        summary.push_str(&format!(" (warning: {w})"));
-    }
-    let mut crumbs = vec![crumb("sent", "cloudmail sent", "List sent threads")];
-    let ids = resp.thread_id.clone().into_iter().collect::<Vec<_>>();
-    if let Some(thread) = &resp.thread_id {
-        crumbs.insert(
-            0,
-            crumb(
-                "read",
-                &format!("cloudmail thread read {}", output::shell_arg(thread)),
-                "See the conversation",
-            ),
-        );
-    }
-    Ok(Response::new(&resp, summary).ids(ids).crumbs(crumbs))
+    sent_response(&resp, format!("Sent draft {id}"), "See the conversation")
 }
 
 fn delete(ctx: &Ctx, ids: &[String], yes: bool) -> CliResult {
     let client = ctx.client()?;
     confirm(yes, &format!("Delete {}?", plural(ids.len(), "draft")))?;
-    let mut done = Vec::new();
-    let mut failed = Vec::new();
-    for id in ids {
-        match client.delete_draft(id) {
-            Ok(()) => done.push(id.clone()),
-            Err(e) => failed.push((id.clone(), e)),
-        }
-    }
-    let summary = format!("{} deleted", plural(done.len(), "draft"));
-    let Some((first_id, first)) = failed.first() else {
-        return Ok(Response::new(json!({ "done": done, "failed": [] }), summary).ids(done));
-    };
-    if done.is_empty() {
-        return Err(missing("draft", first_id, LIST_HINT)(first.clone()));
-    }
-    // A partial failure exits with the first failure's code; the message says what did succeed.
-    let mut err = CliError::from(first.clone());
-    let failures = failed
-        .iter()
-        .map(|(id, e)| format!("{id}: {e}"))
-        .collect::<Vec<_>>()
-        .join("; ");
-    err.message = format!("{summary}, {} failed; {}", failed.len(), failures.replace('\n', "; "));
-    err.hint = Some(format!("done: {}", done.join(", ")));
-    Err(err)
+    each_item(
+        ids,
+        "draft",
+        "deleted",
+        |id, err| missing("draft", id, LIST_HINT)(err),
+        |id| client.delete_draft(id),
+    )
 }

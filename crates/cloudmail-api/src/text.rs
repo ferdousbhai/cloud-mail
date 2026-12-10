@@ -196,6 +196,48 @@ pub fn shell_arg(s: &str) -> String {
     }
 }
 
+/// Percent-encodes a URL path segment or query value (RFC 3986 unreserved bytes pass through).
+pub fn percent_encode(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0xf) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Decodes `%XX` sequences into UTF-8; a `%` not followed by two hex digits passes through literally.
+pub fn percent_decode(s: &str) -> std::result::Result<String, std::string::FromUtf8Error> {
+    let hex = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    };
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,5 +297,14 @@ mod tests {
     fn quotes() {
         let q = quote("one\n\n> two", "Jane", 0);
         assert!(q.ends_with("> one\n>\n>> two\n"), "{q}");
+    }
+
+    #[test]
+    fn percent_encoding_round_trips() {
+        assert_eq!(percent_encode("me@example.org"), "me%40example.org");
+        assert_eq!(percent_encode("Jane Doe_1-2.3~"), "Jane%20Doe_1-2.3~");
+        assert_eq!(percent_decode("menu%20card%20%C3%A6.pdf").unwrap(), "menu card æ.pdf");
+        assert_eq!(percent_decode("100% done %zz").unwrap(), "100% done %zz");
+        assert!(percent_decode("%FF").is_err());
     }
 }

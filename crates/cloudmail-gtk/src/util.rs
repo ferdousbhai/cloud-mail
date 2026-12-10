@@ -89,11 +89,7 @@ pub fn parse_mailto(uri: &str) -> Draft {
     // GIO hands us "mailto:///a@b.com" for URIs passed on the command line.
     let rest = uri.strip_prefix("mailto:").unwrap_or(uri).trim_start_matches('/');
     let (addr, query) = rest.split_once('?').unwrap_or((rest, ""));
-    let decode = |s: &str| {
-        urlencoding::decode(s)
-            .map(|c| c.into_owned())
-            .unwrap_or_else(|_| s.to_string())
-    };
+    let decode = |s: &str| cloudmail_api::text::percent_decode(s).unwrap_or_else(|_| s.to_string());
     let mut draft = Draft {
         to: decode(addr),
         ..Default::default()

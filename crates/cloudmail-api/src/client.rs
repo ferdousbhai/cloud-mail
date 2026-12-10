@@ -167,7 +167,7 @@ impl Client {
     }
 
     fn enc(s: &str) -> String {
-        urlencoding::encode(s).into_owned()
+        crate::text::percent_encode(s)
     }
 
     pub fn counts(&self) -> Result<Counts> {
@@ -239,12 +239,7 @@ impl Client {
                 "date_since" | "date_before" => "--date, --since and --before".to_string(),
                 name => format!("--{name}"),
             };
-            return Err(Error::new(
-                ErrorKind::WorkerOutdated,
-                format!(
-                    "your worker is older than this cloudmail and cannot search by {flag}: update it with `cloudmail setup` (invited? its admin runs that)"
-                ),
-            ));
+            return Err(outdated(&format!("search by {flag}")));
         }
         Ok(found.threads)
     }
@@ -730,16 +725,7 @@ fn plain_not_found(e: Error, what: &str) -> Error {
 /// A worker from before drafts answers any `/api/drafts` path with a plain "not found". One that has them never
 /// says that there: a draft that isn't there is "draft not found", and a reply's missing message is named.
 fn drafts_answer<T>(r: Result<T>) -> Result<T> {
-    r.map_err(|e| {
-        if e.kind == ErrorKind::NotFound && e.message == "not found" {
-            Error::new(
-                ErrorKind::WorkerOutdated,
-                "your worker is older than this cloudmail and cannot keep drafts: update it with `cloudmail setup` (invited? its admin runs that)",
-            )
-        } else {
-            e
-        }
-    })
+    r.map_err(|e| plain_not_found(e, "keep drafts"))
 }
 
 /// Extracts the filename from a Content-Disposition header (RFC 5987 `filename*` preferred).
@@ -756,8 +742,8 @@ fn filename_from_disposition(value: &str) -> Option<String> {
     for part in parts.map(str::trim) {
         if let Some(v) = part.strip_prefix("filename*=") {
             let encoded = v.split_once("''").map(|(_, rest)| rest).unwrap_or(v);
-            if let Ok(decoded) = urlencoding::decode(encoded.trim_matches('"')) {
-                return Some(decoded.into_owned());
+            if let Ok(decoded) = crate::text::percent_decode(encoded.trim_matches('"')) {
+                return Some(decoded);
             }
         } else if let Some(v) = part.strip_prefix("filename=") {
             plain = Some(v.trim_matches('"').to_string());

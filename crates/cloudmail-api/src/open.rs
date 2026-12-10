@@ -39,8 +39,8 @@ impl Target {
         match self {
             Target::Mailto(link) => link.clone(),
             Target::Screener => "cloudmail:screener".into(),
-            Target::Thread(id) => format!("cloudmail:thread/{}", urlencoding::encode(id)),
-            Target::Draft(id) => format!("cloudmail:draft/{}", urlencoding::encode(id)),
+            Target::Thread(id) => format!("cloudmail:thread/{}", crate::text::percent_encode(id)),
+            Target::Draft(id) => format!("cloudmail:draft/{}", crate::text::percent_encode(id)),
         }
     }
 }
@@ -74,7 +74,7 @@ impl Link {
             return Some(Link::Screener);
         }
         let (kind, id) = rest.split_once('/')?;
-        let id = urlencoding::decode(id).ok()?.into_owned();
+        let id = crate::text::percent_decode(id).ok()?;
         if id.is_empty() || !printable(&id) {
             return None;
         }
