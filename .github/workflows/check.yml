@@ -32,6 +32,8 @@ jobs:
       image: archlinux:base-devel
     env:
       CARGO_HOME: /cargo
+      # CI restores a static cache per Cargo.lock, so incremental metadata is stale on later commits and bloats the cache.
+      CARGO_INCREMENTAL: '0'
     steps:
       # gtk4 has the broadway display the QA runs on; dbus is the CLI tests' private session bus; a font, because
       # the image has none and GTK warns when it has nothing to draw text with, which fails the QA; nodejs for the
@@ -47,20 +49,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        id: cache
-        with:
-          path: |
-            /cargo/registry
-            /cargo/git
-            target
-          key: check-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            check-
       # Only a push to main is checked by what it changed, and only on top of a commit whose own run passed: one that
       # failed or was cancelled (a newer push cancels it) has proven nothing about what it brought, so the next push
-      # is checked in full. The commit is given to bin/check, which runs everything if it is not in the clone or not
-      # an ancestor.
+      # is checked in full. Decided before cache restore so worker-, plugin-, docs- or packaging-only pushes skip
+      # downloading the Rust cache altogether.
       - name: What to check
         id: scope
         shell: bash
@@ -68,6 +60,7 @@ jobs:
           BEFORE: ${{ github.event.before }}
           GH_TOKEN: ${{ github.token }}
         run: |
+          git config --global --add safe.directory "$PWD"
           arguments=""
           if [[ $GITHUB_EVENT_NAME == push && $GITHUB_REF == "refs/heads/${{ github.event.repository.default_branch }}" ]]; then
             runs="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/check.yml/runs"
@@ -80,28 +73,63 @@ jobs:
               echo "No run of this workflow passed for ${BEFORE:-the commit before}: everything is checked."
             fi
           fi
+          needs_rust=true
+          needs_worker=true
+          if [[ -n $arguments ]]; then
+            selected=$(bin/check --changed --list "$BEFORE" | sed -n 's/^selected: //p' | tail -n 1 || true)
+            if [[ -n $selected && $selected != everything ]]; then
+              [[ " $selected " == *" rust "* || " $selected " == *" qa "* ]] || needs_rust=false
+              [[ " $selected " == *" worker "* ]] || needs_worker=false
+            fi
+          fi
           echo "arguments=$arguments" >> "$GITHUB_OUTPUT"
-          echo "bin/check $arguments"
+          echo "needs_rust=$needs_rust" >> "$GITHUB_OUTPUT"
+          echo "needs_worker=$needs_worker" >> "$GITHUB_OUTPUT"
+          echo "bin/check $arguments (needs_rust=$needs_rust needs_worker=$needs_worker)"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        id: cache
+        if: steps.scope.outputs.needs_rust == 'true'
+        with:
+          path: |
+            /cargo/registry
+            /cargo/git
+            target
+          key: check-v2-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            check-v2-
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        id: worker-cache
+        if: steps.scope.outputs.needs_worker == 'true'
+        with:
+          path: worker/node_modules
+          key: worker-${{ hashFiles('worker/package-lock.json') }}
       # The checks run as an ordinary user, as they do on a desk: WebKit's sandbox does not start as root. Nor does it
       # start in a container under Docker's seccomp profile, which refuses bubblewrap the user namespaces it is built
       # on, so here alone the web views run unsandboxed. They show only the stand-in worker's made-up mail, with
       # remote content blocked, and the container is thrown away after the run.
       # A cache is saved when Cargo.lock is new, which it is at every release, for the version in it. This repository's
       # own crates are built under new names then, and what the release before built of them would stay in the cache
-      # beside them, 180 MB more to fetch at each release: it is cleaned away first, which costs that run nothing.
+      # beside them: it is cleaned away first, which costs that run nothing.
       # The bar widget is not run here (CLOUDMAIL_CHECK_NO_SHELL=1): it needs Omarchy's Quickshell, which Arch's own
       # repositories do not have. bin/check runs it on the machine a branch is pushed from.
       - name: bin/check
         shell: bash
         env:
           CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+          NEEDS_RUST: ${{ steps.scope.outputs.needs_rust }}
         run: |
           useradd -m checker
           mkdir -p /cargo target
-          chown -R checker: . /cargo
-          [[ $CACHE_HIT == true ]] || su checker -c 'CARGO_HOME=/cargo cargo clean --locked -p cloudmail-api -p cloudmail -p cloudmail-gtk'
+          if [[ $NEEDS_RUST == true ]]; then
+            chown -R checker: . /cargo
+            [[ $CACHE_HIT == true ]] || su checker -c 'CARGO_HOME=/cargo cargo clean --locked -p cloudmail-api -p cloudmail -p cloudmail-gtk'
+          else
+            chown -R checker: .
+          fi
           set -o pipefail
-          su checker -c 'git config --global --add safe.directory "$PWD" && WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1 CLOUDMAIL_CHECK_NO_SHELL=1 CARGO_HOME=/cargo bin/check ${{ steps.scope.outputs.arguments }}' 2>&1 | tee /tmp/check.log
+          su checker -c 'git config --global --add safe.directory "$PWD" && WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1 CLOUDMAIL_CHECK_NO_SHELL=1 CARGO_HOME=/cargo CARGO_INCREMENTAL=0 bin/check ${{ steps.scope.outputs.arguments }}' 2>&1 | tee /tmp/check.log
+          # Never persist QA screenshots or stray incremental metadata in the Rust cache.
+          rm -rf target/qa target/debug/incremental
       # A group that was skipped has not passed: the summary says what ran and what did not.
       - name: Say what was checked
         id: said
@@ -123,10 +151,15 @@ jobs:
       # Saved by a run that built everything alone: one that skipped the crates would save a cache without them, for
       # every later run to find and build them anew. And not for a tag, whose cache no other run may read.
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        if: steps.cache.outputs.cache-hit != 'true' && steps.said.outputs.everything == 'true' && github.ref_type != 'tag'
+        if: steps.scope.outputs.needs_rust == 'true' && steps.cache.outputs.cache-hit != 'true' && steps.said.outputs.everything == 'true' && github.ref_type != 'tag'
         with:
           path: |
             /cargo/registry
             /cargo/git
             target
           key: ${{ steps.cache.outputs.cache-primary-key }}
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        if: steps.scope.outputs.needs_worker == 'true' && steps.worker-cache.outputs.cache-hit != 'true' && github.ref_type != 'tag'
+        with:
+          path: worker/node_modules
+          key: ${{ steps.worker-cache.outputs.cache-primary-key }}

@@ -113,11 +113,18 @@ run() {
 }
 
 # Side by side: each script has its own app, worker, display and directories. An app at work keeps most of a processor
-# busy and a toast is gone after five seconds whatever the load, so no more run at once than half the processors. Each
-# one's output is kept and printed whole, in the order given, so a run reads as it did one after another.
+# busy and a toast is gone after five seconds whatever the load, so no more run at once than half the processors.
+# Longest scripts start first (by line count) so a heavy script never starts late in the tail; output is still printed
+# whole, in the exact order given on the command line.
 at_once=${CLOUDMAIL_QA_JOBS:-$(( ($(nproc) + 1) / 2 ))}
-index=0
-for script in "$@"; do
+scripts=("$@")
+mapfile -t order < <(
+  for index in "${!scripts[@]}"; do
+    printf '%d\t%d\n' "$(wc -l < "${scripts[index]}")" "$index"
+  done | sort -rnk1,1 -k2,2n | cut -f2
+)
+for index in "${order[@]}"; do
+  script=${scripts[index]}
   while (( $(jobs -rp | wc -l) >= at_once )); do wait -n || true; done
   (
     trap 'status=$?; stop; exit "$status"' EXIT
@@ -129,12 +136,11 @@ for script in "$@"; do
     (( status == 0 )) || echo "qa: ${script##*/} failed with status $status"
     echo "$status" > "$out/$index.status"
   ) >"$out/$index" 2>&1 &
-  runs+=($!)
-  index=$(( index + 1 ))
+  runs[index]=$!
 done
 # A script's shell that was stopped, or died, left no status: that is a failure too.
 failed=0
-for index in "${!runs[@]}"; do
+for index in "${!scripts[@]}"; do
   wait "${runs[index]}" 2>/dev/null || true
   cat -- "$out/$index"
   [[ $(cat -- "$out/$index.status" 2>/dev/null) == 0 ]] || failed=1

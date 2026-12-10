@@ -12,6 +12,7 @@ let env: Env;
 let ns: ReturnType<typeof watchers>;
 let forwarded: { to: string; envelope: string }[];
 let sent: Record<string, unknown>[];
+let delivered = 0;
 
 const OWNER_TOKEN = "owner-token";
 const ME = "me@example.org";
@@ -27,6 +28,7 @@ beforeEach(() => {
   ns = watchers();
   forwarded = [];
   sent = [];
+  delivered = 0;
   env = {
     DB: d1(db),
     BUCKET: r2(),
@@ -48,7 +50,9 @@ async function api<T = Record<string, unknown>>(token: string, method: string, p
 
 /** Delivers a message as Email Routing would, once per recipient mailbox. */
 async function deliver(to: string, headers: Record<string, string>, text = "hello") {
-  const raw = `${Object.entries(headers).map(([k, v]) => `${k}: ${v}`).join("\r\n")}\r\n\r\n${text}\r\n`;
+  // Distinct one-second timestamps so messages delivered in the same millisecond keep their arrival order.
+  const all = "Date" in headers ? headers : { ...headers, Date: new Date(Date.now() - 60_000 + ++delivered * 1000).toUTCString() };
+  const raw = `${Object.entries(all).map(([k, v]) => `${k}: ${v}`).join("\r\n")}\r\n\r\n${text}\r\n`;
   await handleEmail(
     {
       from: headers.From.match(/<(.+)>/)?.[1] ?? headers.From,

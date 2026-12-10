@@ -52,9 +52,6 @@ fi
 step "shared support"
 python3 bin/check-shared-support
 
-step "what --changed runs (bin/test-check-changed)"
-bin/test-check-changed
-
 # The desktop app needs GTK 4 and WebKitGTK 6.0 to build. Without them the check fails rather than pass having never
 # built the app: a green run must mean every crate was checked. Leaving the app out is a choice made out loud, with
 # CLOUDMAIL_CHECK_NO_GTK=1, and the run says it did.
@@ -70,7 +67,96 @@ fi
 
 step "rustfmt (fix with: cargo fmt --all)"
 cargo fmt --all -- --check
+
+# Independent checks (selector self-test, worker, bar widget, packaging) touch disjoint files from Rust/QA and from
+# each other, so they run in the background alongside Rust/QA. Each lane buffers its output and exit code, then prints
+# whole in canonical order once the foreground lane finishes.
+bg_dir=$(mktemp -d "${TMPDIR:-/tmp}/cloudmail-check.XXXXXX")
+bg_names=()
+bg_pids=()
+cleanup_bg() {
+  local pid
+  for pid in "${bg_pids[@]}"; do
+    pkill -TERM -P "$pid" 2>/dev/null || true
+    kill -TERM "$pid" 2>/dev/null || true
+  done
+  wait 2>/dev/null || true
+  rm -rf -- "$bg_dir"
+}
+trap 'status=$?; cleanup_bg; exit "$status"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+start_bg() {
+  local name=$1
+  shift
+  bg_names+=("$name")
+  (
+    set -euo pipefail
+    child=""
+    trap '[[ -z $child ]] || kill -TERM "$child" 2>/dev/null || true; [[ -z $child ]] || wait "$child" 2>/dev/null || true' TERM INT
+    "$@" &
+    child=$!
+    wait "$child"
+  ) >"$bg_dir/$name.out" 2>&1 &
+  bg_pids+=($!)
+}
+
+run_changed_tests() {
+  set -euo pipefail
+  step "what --changed runs (bin/test-check-changed)"
+  bin/test-check-changed
+}
+
+run_worker() {
+  set -euo pipefail
+  step "worker"
+  # The cf CLI that typecheck runs needs Node.js: without a node on PATH, bun runs it itself, and it refuses to load
+  # cloudflare.config.ts under Bun.
+  command -v node >/dev/null || { echo "error: node (Node.js 22.18 or later) is needed for the worker's typecheck" >&2; exit 1; }
+  (cd worker && { [[ -d node_modules ]] || npm ci; } && bun test && bun run typecheck)
+}
+
+run_plugin() {
+  set -euo pipefail
+  # The Omarchy bar widget (manifest.json, plugin/), run headless on made-up mail. It needs Omarchy's Quickshell, which
+  # Arch itself does not package: without it the check fails rather than pass having never run the widget, and leaving
+  # it out is a choice made out loud, with CLOUDMAIL_CHECK_NO_SHELL=1, as GitHub's run does.
+  step "bar widget (bin/check-plugin)"
+  if [[ ${CLOUDMAIL_CHECK_NO_SHELL:-} == 1 ]]; then
+    echo "note: CLOUDMAIL_CHECK_NO_SHELL=1, so the bar widget is not run" >&2
+    sh -n plugin/check.sh
+    bash -n plugin/open.sh
+    python3 -c 'import json, sys; [json.load(open(p)) for p in sys.argv[1:]]' manifest.json plugin/i18n/*.json
+  else
+    bin/check-plugin
+  fi
+}
+
+run_packaging() {
+  set -euo pipefail
+  step "packaging"
+  bash packaging/repo/test.sh
+  python3 packaging/repo/test_arch.py
+  bash packaging/test-check-links.sh
+  # bash -n reads one script (the rest would be its arguments), so one at a time.
+  for script in bin/arch-arm-image bin/build-package bin/release bin/release-on-tag bin/verify-release install.sh .githooks/pre-push \
+    bin/check-changed bin/test-check-changed bin/check-plugin tests/plugin/preview.sh; do
+    bash -n "$script"
+  done
+}
+
 skipped=()
+start_bg changed_tests run_changed_tests
+if selected worker; then
+  start_bg worker run_worker
+else
+  skipped+=(worker)
+fi
+start_bg plugin run_plugin
+start_bg packaging run_packaging
+
+target_dir=${CARGO_TARGET_DIR:-target}
 if selected rust; then
   step "clippy"
   cargo clippy --locked "${crates[@]}" --all-targets -- -D warnings
@@ -80,63 +166,45 @@ else
   skipped+=(rust)
 fi
 
-# The app's flows on stand-in mail, driven by omui's scripted QA on a hidden broadway display (dev/qa.sh); its shots
-# of the main window land in target/qa/.
+# Build the QA binary before reaping the fast background lanes so they overlap with compilation, then reap them before
+# launching Broadway/GTK QA so QA's 5-second toast timers never contend with bun, Quickshell, or packaging tests.
 qa=0
 if [[ " ${crates[*]} " == *" cloudmail-gtk "* ]]; then
   if selected qa; then
     qa=1
-    step "app QA (crates/cloudmail-gtk/dev/qa)"
+    step "app QA build"
     # Built with the same crates as the tests, or Cargo, choosing features for the app alone, builds the library and
     # half its dependencies a second time.
     cargo build --locked "${crates[@]}" --features cloudmail-gtk/qa
-    CLOUDMAIL_QA_SHOTS=target/qa crates/cloudmail-gtk/dev/qa.sh target/debug/cloudmail-gtk crates/cloudmail-gtk/dev/qa/*.jsonl
   else
     skipped+=(qa)
   fi
+fi
+
+failed=0
+for i in "${!bg_names[@]}"; do
+  name=${bg_names[i]}
+  status=0
+  wait "${bg_pids[i]}" || status=$?
+  cat -- "$bg_dir/$name.out"
+  (( status == 0 )) || failed=1
+done
+bg_pids=()
+(( failed == 0 )) || exit 1
+
+if ((qa)); then
+  step "app QA (crates/cloudmail-gtk/dev/qa)"
+  CLOUDMAIL_QA_SHOTS="$target_dir/qa" crates/cloudmail-gtk/dev/qa.sh "$target_dir/debug/cloudmail-gtk" crates/cloudmail-gtk/dev/qa/*.jsonl
 fi
 
 # The binaries built above link nothing an older Omarchy ring lacks; the PKGBUILD holds the package's own to the same.
 # Either group builds cloudmail and the QA alone the app, so with neither there is nothing new to look at.
 if selected rust || ((qa)); then
   step "links (packaging/check-links.sh)"
-  binaries=(target/debug/cloudmail)
-  ((qa == 0)) || binaries+=(target/debug/cloudmail-gtk)
+  binaries=("$target_dir/debug/cloudmail")
+  ((qa == 0)) || binaries+=("$target_dir/debug/cloudmail-gtk")
   bash packaging/check-links.sh "${binaries[@]}"
 fi
-
-if selected worker; then
-  step "worker"
-  # The cf CLI that typecheck runs needs Node.js: without a node on PATH, bun runs it itself, and it refuses to load
-  # cloudflare.config.ts under Bun.
-  command -v node >/dev/null || { echo "error: node (Node.js 22.18 or later) is needed for the worker's typecheck" >&2; exit 1; }
-  (cd worker && { [[ -d node_modules ]] || npm ci; } && bun test && bun run typecheck)
-else
-  skipped+=(worker)
-fi
-
-# The Omarchy bar widget (manifest.json, plugin/), run headless on made-up mail. It needs Omarchy's Quickshell, which
-# Arch itself does not package: without it the check fails rather than pass having never run the widget, and leaving
-# it out is a choice made out loud, with CLOUDMAIL_CHECK_NO_SHELL=1, as GitHub's run does.
-step "bar widget (bin/check-plugin)"
-if [[ ${CLOUDMAIL_CHECK_NO_SHELL:-} == 1 ]]; then
-  echo "note: CLOUDMAIL_CHECK_NO_SHELL=1, so the bar widget is not run" >&2
-  sh -n plugin/check.sh
-  bash -n plugin/open.sh
-  python3 -c 'import json, sys; [json.load(open(p)) for p in sys.argv[1:]]' manifest.json plugin/i18n/*.json
-else
-  bin/check-plugin
-fi
-
-step "packaging"
-bash packaging/repo/test.sh
-python3 packaging/repo/test_arch.py
-bash packaging/test-check-links.sh
-# bash -n reads one script (the rest would be its arguments), so one at a time.
-for script in bin/arch-arm-image bin/build-package bin/release bin/release-on-tag bin/verify-release install.sh .githooks/pre-push \
-  bin/check-changed bin/test-check-changed bin/check-plugin tests/plugin/preview.sh; do
-  bash -n "$script"
-done
 
 if ((${#skipped[@]})); then
   # Not the full run's line: what was skipped has not passed.
