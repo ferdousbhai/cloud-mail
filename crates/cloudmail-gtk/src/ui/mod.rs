@@ -2881,12 +2881,19 @@ fn latest_thread_for<'a>(threads: &'a [ThreadSummary], email: &str) -> Option<&'
 fn attachment_file_name(filename: &str) -> String {
     let clean: String = filename
         .chars()
-        .map(|c| if c == '/' || c.is_control() { '_' } else { c })
+        .map(|c| {
+            if matches!(c, '/' | '\\') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect();
-    if clean.trim().is_empty() || clean == "." || clean == ".." {
+    let trimmed = clean.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
         "attachment".to_string()
     } else {
-        clean
+        trimmed.to_string()
     }
 }
 
@@ -3017,5 +3024,13 @@ mod tests {
             subtitle_text(View::Search, 0, "lake", 2, 0, false),
             "“lake” · 2 results"
         );
+    }
+
+    #[test]
+    fn attachment_names_never_traverse_or_stay_blank() {
+        assert_eq!(attachment_file_name("report.pdf"), "report.pdf");
+        assert_eq!(attachment_file_name(r"a\b/c.txt"), "a_b_c.txt");
+        assert_eq!(attachment_file_name(" .. "), "attachment");
+        assert_eq!(attachment_file_name(" . "), "attachment");
     }
 }

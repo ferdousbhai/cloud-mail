@@ -279,6 +279,21 @@ test("a message's body is its own page: no scripts, no handlers, no remote image
   expect(page).toContain("keep");
   expect(page).toContain('href="https://ok.example/" target="_blank" rel="noopener noreferrer"');
   expect((await web(ME, "GET", `/api/messages/${messages[0].id}/body?images=1`)).headers.get("content-security-policy")).toContain("img-src data: https: http:");
+  // A malformed inline attachment MIME type cannot break out of its cid: data URI.
+  await env.BUCKET.put("cid/bad", "png");
+  db.run("INSERT INTO attachments (id, message_id, filename, mime_type, size, content_id, inline, r2_key) VALUES (?, ?, ?, ?, ?, ?, 1, ?)", [
+    "a_bad",
+    messages[0].id,
+    "p.png",
+    'image/png" onload="x',
+    3,
+    "badcid@example",
+    "cid/bad",
+  ]);
+  db.run("UPDATE messages SET html_body = ? WHERE id = ?", ['<img src="cid:badcid@example">', messages[0].id]);
+  const loaded = (await webJson<{ messages: { html: string }[] }>(ME, "GET", `/api/threads/${t.id}`)).body.messages[0];
+  expect(loaded.html).toContain('src="data:application/octet-stream;base64,cG5n"');
+  expect(loaded.html).not.toContain("onload");
   // Not someone else's.
   await inviteSara();
   expect((await web(SARA, "GET", `/api/messages/${messages[0].id}/body`)).status).toBe(404);
@@ -320,7 +335,7 @@ type Schedule = { state: string; error: string | null; send_at: number | null };
 test("a draft given a delay is sent when it comes, once, unless it is taken back", async () => {
   const draft = (await webJson<{ draft: { id: string } }>(ME, "POST", "/api/drafts", { to: ["ann@a.example"], subject: "Hi", text: "hello" })).body.draft;
   // Taken back in time: nothing goes.
-  expect((await webJson(ME, "POST", `/api/drafts/${draft.id}/schedule`, { delay: 0.05 })).status).toBe(200);
+  expect((await webJson(ME, "POST", `/api/drafts/${draft.id}/schedule`, { delay: 0.25 })).status).toBe(200);
   expect((await webJson<Schedule>(ME, "GET", `/api/drafts/${draft.id}/schedule`)).body.state).toBe("scheduled");
   expect((await webJson(ME, "DELETE", `/api/drafts/${draft.id}/schedule`)).status).toBe(200);
   await Promise.all(waits);

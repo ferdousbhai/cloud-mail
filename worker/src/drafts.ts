@@ -59,7 +59,7 @@ function view(d: DraftRow, files: FileRow[]) {
     // A reply whose answered message has since been deleted answers nothing any more: it is sent as a new message.
     reply_to_message_id: d.thread_id ? d.reply_to_message_id : null,
     thread_id: d.thread_id,
-    attachments: files.filter((f) => f.draft_id === d.id).map((f) => ({ id: f.id, filename: f.filename, mime_type: f.mime_type, size: f.size, inline: false })),
+    attachments: files.map((f) => ({ id: f.id, filename: f.filename, mime_type: f.mime_type, size: f.size, inline: false })),
     updated_at: d.updated_at,
   };
 }
@@ -291,14 +291,19 @@ export async function drafts(env: Env, u: Caller, req: Request, path: string): P
     }
     const id = newId("d");
     const now = Date.now();
-    const { inserts } = await storeFiles(env, id, attachments);
-    await env.DB.batch([
-      env.DB.prepare(
-        `INSERT INTO drafts (id, user_id, from_address, to_json, cc_json, bcc_json, subject, text_body, reply_to_message_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).bind(id, u.id, given.from ?? "", JSON.stringify(given.to ?? []), JSON.stringify(given.cc ?? []), JSON.stringify(given.bcc ?? []), given.subject ?? "", text, replyTo, now, now),
-      ...inserts,
-    ]);
+    const { keys, inserts } = await storeFiles(env, id, attachments);
+    try {
+      await env.DB.batch([
+        env.DB.prepare(
+          `INSERT INTO drafts (id, user_id, from_address, to_json, cc_json, bcc_json, subject, text_body, reply_to_message_id, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).bind(id, u.id, given.from ?? "", JSON.stringify(given.to ?? []), JSON.stringify(given.cc ?? []), JSON.stringify(given.bcc ?? []), given.subject ?? "", text, replyTo, now, now),
+        ...inserts,
+      ]);
+    } catch (err) {
+      if (keys.length) await env.BUCKET.delete(keys).catch(() => {});
+      throw err;
+    }
     const made = await find(env, u.id, id);
     if (!made) return missing();
     // Saying what was forwarded is how a client tells this worker from one that ignored the request.
@@ -375,13 +380,19 @@ export async function drafts(env: Env, u: Caller, req: Request, path: string): P
   set("subject", given.subject);
   set("text_body", given.text);
   // Every statement holds only while no send has taken the draft, so a send that took it meanwhile sends it as it was.
-  const [changed] = await env.DB.batch([
-    env.DB.prepare(`UPDATE drafts SET ${sets.join(", ")} WHERE id = ? AND user_id = ? AND ${NOT_TAKEN}`).bind(...binds, id, u.id),
-    ...dropped.map((x) =>
-      env.DB.prepare(`DELETE FROM draft_attachments WHERE id = ? AND draft_id IN (SELECT id FROM drafts WHERE id = ? AND ${NOT_TAKEN})`).bind(x.id, id),
-    ),
-    ...inserts,
-  ]);
+  let changed: D1Result;
+  try {
+    [changed] = await env.DB.batch([
+      env.DB.prepare(`UPDATE drafts SET ${sets.join(", ")} WHERE id = ? AND user_id = ? AND ${NOT_TAKEN}`).bind(...binds, id, u.id),
+      ...dropped.map((x) =>
+        env.DB.prepare(`DELETE FROM draft_attachments WHERE id = ? AND draft_id IN (SELECT id FROM drafts WHERE id = ? AND ${NOT_TAKEN})`).bind(x.id, id),
+      ),
+      ...inserts,
+    ]);
+  } catch (err) {
+    if (keys.length) await env.BUCKET.delete(keys).catch(() => {});
+    throw err;
+  }
   if (!changed.meta.changes) {
     if (keys.length) await env.BUCKET.delete(keys).catch(() => {});
     return busy(env, u.id, id);

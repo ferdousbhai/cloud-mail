@@ -68,15 +68,21 @@ fn network(e: impl std::fmt::Display) -> Error {
 }
 
 fn tls_config() -> Result<Arc<rustls::ClientConfig>> {
+    static CONFIG: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
+    if let Some(cached) = CONFIG.get() {
+        return Ok(cached.clone());
+    }
     let roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
-        .with_safe_default_protocol_versions()
-        .map_err(network)?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(Arc::new(config))
+    let config = Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(network)?
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+    Ok(CONFIG.get_or_init(|| config).clone())
 }
 
 impl Client {

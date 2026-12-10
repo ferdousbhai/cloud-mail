@@ -656,13 +656,14 @@ function parseSearch(q) {
     const value = raw.replace(/^"|"$/g, "");
     if (!value) continue;
     const key = op?.toLowerCase();
+    const lv = value.toLowerCase();
     if (key === "from" || key === "to") {
       params.set(key, value);
       summary.push(`${key} ${value}`);
     } else if (key === "subject") {
       subject.push(value);
-    } else if (key === "has" && value.toLowerCase() in ATTACHMENT_KINDS) {
-      params.set("attachment", ATTACHMENT_KINDS[/** @type {keyof typeof ATTACHMENT_KINDS} */ (value.toLowerCase())]);
+    } else if (key === "has" && lv in ATTACHMENT_KINDS) {
+      params.set("attachment", ATTACHMENT_KINDS[/** @type {keyof typeof ATTACHMENT_KINDS} */ (lv)]);
       summary.push(`has ${value}`);
     } else if ((key === "before" || key === "after") && day(value) !== null) {
       params.set(key === "before" ? "date_before" : "date_since", String(day(value)));
@@ -670,18 +671,18 @@ function parseSearch(q) {
     } else if ((key === "older_than" || key === "newer_than") && ago(value) !== null) {
       params.set(key === "older_than" ? "date_before" : "date_since", String(ago(value)));
       summary.push(`${key.replace("_", " ")} ${value}`);
-    } else if (key === "is" && value === "unread") {
+    } else if (key === "is" && lv === "unread") {
       params.set("unread", "1");
       summary.push("unread");
-    } else if (key === "is" && value === "starred") {
+    } else if (key === "is" && lv === "starred") {
       params.set("starred", "1");
       summary.push("starred");
     } else if (key === "label") {
       params.set("label", value);
       summary.push(`label ${value}`);
-    } else if (key === "in" && ["inbox", "archive", "sent"].includes(value)) {
-      params.set("in", value);
-      summary.push(`in ${value}`);
+    } else if (key === "in" && ["inbox", "archive", "sent"].includes(lv)) {
+      params.set("in", lv);
+      summary.push(`in ${lv}`);
     } else if (!op && raw.startsWith('"')) {
       params.set("exact", value);
       summary.push(`"${value}"`);
@@ -1349,7 +1350,13 @@ function menu(anchor, title, items, extra) {
   el.style.left = `${Math.max(8, Math.min(r.left, innerWidth - el.offsetWidth - 8))}px`;
   el.style.top = `${Math.min(r.bottom + 4, innerHeight - el.offsetHeight - 8)}px`;
   el.querySelector("button")?.focus();
-  setTimeout(() => document.addEventListener("click", (e) => !el.contains(/** @type {Node} */ (e.target)) && el.remove(), { once: true }), 0);
+  const dismiss = (/** @type {MouseEvent} */ e) => {
+    if (!el.isConnected || !el.contains(/** @type {Node} */ (e.target))) {
+      el.remove();
+      document.removeEventListener("click", dismiss);
+    }
+  };
+  setTimeout(() => document.addEventListener("click", dismiss), 0);
 }
 
 /**
@@ -1875,7 +1882,11 @@ const KEY_ACTIONS = {
   },
   L: () => loadImages(),
   R: () => refresh(),
-  z: () => S.undo?.().then(() => (S.undo = null)),
+  z: () => {
+    const f = S.undo;
+    S.undo = null;
+    f?.();
+  },
   "/": () => els.search.focus(),
   "?": () => showKeys(),
 };

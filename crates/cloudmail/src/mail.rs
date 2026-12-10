@@ -800,16 +800,19 @@ pub fn attachment(ctx: &Ctx, cmd: AttachmentCommand) -> CliResult {
 /// The sender's filename, reduced to a plain, visible file name.
 fn safe_attachment_name(filename: Option<&str>, id: &str) -> String {
     let base = filename
-        .and_then(|n| Path::new(n).file_name())
+        .and_then(|n| n.rsplit(['/', '\\']).find(|part| !part.is_empty()))
         .map(|n| {
-            n.to_string_lossy()
-                .chars()
+            n.chars()
                 .map(|c| if c.is_control() { '_' } else { c })
                 .collect::<String>()
         })
-        .map(|n| n.trim_start_matches('.').trim().to_string())
+        .map(|n| n.trim_start_matches(['.', ' ', '\t']).trim().to_string())
         .unwrap_or_default();
-    if base.is_empty() { format!("{id}.bin") } else { base }
+    if base.is_empty() || base == "." || base == ".." {
+        format!("{id}.bin")
+    } else {
+        base
+    }
 }
 
 /// `-o` names a directory to save into rather than a file.
@@ -1064,7 +1067,9 @@ mod tests {
     fn attachment_names_are_plain_and_never_clobber() {
         assert_eq!(safe_attachment_name(Some(".bashrc"), "a1"), "bashrc");
         assert_eq!(safe_attachment_name(Some("../../etc/passwd"), "a1"), "passwd");
+        assert_eq!(safe_attachment_name(Some(r"..\..\secret.txt"), "a1"), "secret.txt");
         assert_eq!(safe_attachment_name(Some(".."), "a1"), "a1.bin");
+        assert_eq!(safe_attachment_name(Some(". .."), "a1"), "a1.bin");
         assert_eq!(safe_attachment_name(None, "a1"), "a1.bin");
         assert_eq!(safe_attachment_name(Some("x\x1b]0;T\x07.pdf"), "a1"), "x_]0;T_.pdf");
         let dir = std::env::temp_dir().join(format!("cm-att-{}", std::process::id()));

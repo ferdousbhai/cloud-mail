@@ -114,7 +114,7 @@ pub fn html_to_text(html: &str) -> String {
                     .take_while(|c| c.is_ascii_alphanumeric())
                     .collect();
                 if matches!(name.as_str(), "style" | "script" | "head") {
-                    skip = !t.starts_with('/');
+                    skip = !t.starts_with('/') && !t.ends_with('/');
                 }
                 if matches!(
                     name.as_str(),
@@ -134,11 +134,12 @@ pub fn html_to_text(html: &str) -> String {
     }
     let out = out
         .replace("&nbsp;", " ")
-        .replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
-        .replace("&#39;", "'");
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&");
     let mut lines: Vec<&str> = out.lines().map(str::trim_end).collect();
     lines.dedup_by(|a, b| a.trim().is_empty() && b.trim().is_empty());
     lines.join("\n").trim().to_string()
@@ -290,6 +291,11 @@ mod tests {
         assert_eq!(
             html_to_text("<style>x{}</style><p>Hi &amp; bye</p><p>2</p>"),
             "Hi & bye\n\n2"
+        );
+        // Double-encoded entities must not decode twice, and self-closing script/style tags must not swallow the body.
+        assert_eq!(
+            html_to_text("<script src=\"x\"/>&amp;lt;b&amp;gt; &apos;ok&apos;"),
+            "&lt;b&gt; 'ok'"
         );
     }
 

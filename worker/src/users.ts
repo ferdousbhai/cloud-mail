@@ -128,11 +128,20 @@ export async function listUsers(env: Env) {
     ).all<UserRow & { forward_to: string; machines: number }>(),
     env.DB.prepare("SELECT email, user_id FROM mailbox_members ORDER BY position, created_at, rowid").all<{ email: string; user_id: string }>(),
   ]);
+  const byUser = new Map<string, string[]>();
+  for (const b of boxes.results) {
+    let list = byUser.get(b.user_id);
+    if (!list) {
+      list = [];
+      byUser.set(b.user_id, list);
+    }
+    list.push(b.email);
+  }
   const now = Date.now();
   return rows.results.map((u) => ({
     name: u.name,
     role: u.role,
-    mailboxes: boxes.results.filter((b) => b.user_id === u.id).map((b) => b.email),
+    mailboxes: byUser.get(u.id) ?? [],
     // The owner can always sign in with the API_TOKEN secret.
     connected: u.id === OWNER || (u.machines > 0 && !u.revoked_at),
     machines: u.machines,

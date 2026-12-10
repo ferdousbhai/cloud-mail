@@ -173,40 +173,49 @@ pub fn save(file: &FileConfig) -> Result<PathBuf> {
     Ok(p)
 }
 
-/// Writes a file readable only by the current user.
+/// Writes a file atomically, readable only by the current user, without following an existing symlink.
 pub(crate) fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(dir)?;
-        // An existing directory from an older version may be world-readable.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-        }
-    }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    let dir = path
+        .parent()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "config path has no parent"))?;
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
     }
-    use std::io::Write;
-    let mut f = opts.open(path)?;
-    f.write_all(contents.as_bytes())?;
+    builder.create(dir)?;
+    // An existing directory from an older version may be world-readable.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
-    Ok(())
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = dir.join(format!(
+        ".config-{}-{}.part",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let written = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        use std::io::Write;
+        let mut f = opts.open(&tmp)?;
+        f.write_all(contents.as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
 }
 
 const API_URL_ENV: &str = "CLOUDMAIL_API_URL";
@@ -321,5 +330,28 @@ mod tests {
         assert_eq!(round.api_url.as_deref(), Some("https://x"));
         assert_eq!(round.poll_seconds, Some(30));
         assert!(FileConfig::parse("not toml").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_private_replaces_atomically_and_never_follows_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = std::env::temp_dir().join(format!("cloudmail-cfg-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = dir.join("nested").join("config.toml");
+        let victim = dir.join("victim");
+        std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        std::fs::write(&victim, "untouched").unwrap();
+        symlink(&victim, &cfg).unwrap();
+
+        write_private(&cfg, "api_url = \"https://example.org\"\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+        assert!(!cfg.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(cfg.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::read_to_string(&cfg).unwrap(),
+            "api_url = \"https://example.org\"\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

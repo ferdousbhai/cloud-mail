@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { beforeEach, expect, test } from "bun:test";
 import { encodedSize } from "../src/api";
-import { textToHtml } from "../src/util";
+import { htmlToText, textToHtml } from "../src/util";
 import { addMailbox, d1, migrate, r2, request, watchers } from "./support";
 
 let db: Database;
@@ -172,4 +172,8 @@ test("links in plain text leave the quote, bracket or punctuation around them ou
   expect(link("(at https://x.dev/a?b=1&c=2)")).toBe("https://x.dev/a?b=1&amp;c=2");
   expect(link("https://en.wikipedia.org/wiki/Mail_(protocol), then")).toBe("https://en.wikipedia.org/wiki/Mail_(protocol)");
   expect(textToHtml("go to https://x.dev/a!")).toContain('<a href="https://x.dev/a">https://x.dev/a</a>!');
+});
+
+test("htmlToText does not double-unescape HTML entities", () => {
+  expect(htmlToText("<p>A &amp; B &amp;lt;tag&amp;gt; &lt;ok&gt;</p>")).toBe("A & B &lt;tag&gt; <ok>");
 });

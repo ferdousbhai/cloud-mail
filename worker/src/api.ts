@@ -148,7 +148,8 @@ async function messageView(env: Env, m: MessageRow, atts: AttachmentRow[]) {
     );
     for (const item of fetched) {
       if (!item) continue;
-      const dataUri = `data:${item.a.mime_type};base64,${arrayBufferToBase64(item.buf)}`;
+      const mime = MIME_RE.test(item.a.mime_type.toLowerCase()) ? item.a.mime_type.toLowerCase() : "application/octet-stream";
+      const dataUri = `data:${mime};base64,${arrayBufferToBase64(item.buf)}`;
       html = html.split(`cid:${item.a.content_id}`).join(dataUri);
     }
   }
@@ -382,12 +383,14 @@ async function listThreads(env: Env, u: Caller, url: URL): Promise<Response> {
     // A search with refinements: threads with a message that meets every one of them (and the words).
     const refined = refine(url.searchParams, q);
     if (typeof refined === "string") return error(refined);
+    const messageFilter = refined.where.length
+      ? ` AND id IN (SELECT m.thread_id FROM messages m WHERE ${["m.user_id = ?", ...refined.where].join(" AND ")})`
+      : "";
+    const messageBinds = refined.where.length ? [u.id, ...refined.binds] : [];
     const found = await env.DB.prepare(
-      `SELECT ${THREAD_COLUMNS} FROM threads t WHERE user_id = ? AND ${[refined.folder, ...refined.thread].join(" AND ")} AND last_at < ? AND last_at > ? ${unread} AND id IN (
-         SELECT m.thread_id FROM messages m WHERE ${["m.user_id = ?", ...refined.where].join(" AND ")}
-       ) ORDER BY last_at DESC, rowid DESC LIMIT ?`,
+      `SELECT ${THREAD_COLUMNS} FROM threads t WHERE user_id = ? AND ${[refined.folder, ...refined.thread].join(" AND ")} AND last_at < ? AND last_at > ? ${unread}${messageFilter} ORDER BY last_at DESC, rowid DESC LIMIT ?`,
     )
-      .bind(u.id, ...refined.threadBinds, before, since, u.id, ...refined.binds, limit)
+      .bind(u.id, ...refined.threadBinds, before, since, ...messageBinds, limit)
       .all<ThreadRow>();
     // Naming those applied is how a client tells this worker from an older one, which ignored them.
     return json({ threads: await withLabels(env, u.id, found.results.map(threadSummary)), refinements });

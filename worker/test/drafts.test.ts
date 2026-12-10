@@ -406,3 +406,19 @@ test("a draft sent but not removed after is not sent again", async () => {
   expect(again.body.error).toBe("it was sent, but its draft couldn't be removed: delete the draft, don't send it again");
   expect(sent).toHaveLength(1);
 });
+
+test("uploaded draft attachments are removed from R2 if saving to D1 fails", async () => {
+  const batch = env.DB.batch;
+  (env.DB as { batch: unknown }).batch = async () => {
+    throw new Error("D1 write failed");
+  };
+  await expect(
+    api("POST", "/api/drafts", {
+      to: ["ann@example.net"],
+      text: "hi",
+      attachments: [{ filename: "a.txt", mime_type: "text/plain", content: b64("hello") }],
+    }),
+  ).rejects.toThrow("D1 write failed");
+  expect(bucket.objects.size).toBe(0);
+  (env.DB as { batch: unknown }).batch = batch;
+});
