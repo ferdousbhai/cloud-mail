@@ -154,7 +154,7 @@ cloudmail compose --to a@x.com --subject S -m "…" [--from <your addr>] [--atta
 cloudmail mailbox list --json              # the user's own addresses (valid --from values), with reply_notes
 cloudmail mailbox set <addr> --reply-notes "…"   # notes for replies from it ("-": stdin, "": clear)
 cloudmail attachment list <tid>; cloudmail attachment save <aid> -o ~/Downloads/
-cloudmail watch --folder all               # JSONL stream of new/updated threads, as they arrive
+cloudmail watch --folder all               # JSONL stream of new, updated, and deleted threads
 ```
 
 IDs: threads `t_…`, messages `m_…`, attachments `a_…`, drafts `d_…`. Times are Unix ms. Long bodies:

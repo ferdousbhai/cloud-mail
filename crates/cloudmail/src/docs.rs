@@ -934,12 +934,14 @@ about 3.5 MiB of attachments (Cloudflare Email Service takes 5 MiB per message o
 `bad_request` naming the limit. `--dry-run` lists the files as `{filename, mime_type, size}`; a send's
 `message.attachments` lists them as stored.
 
-Watch for new mail (JSONL, one object per new or updated thread), printed the moment the worker stores it. A worker
-from before that is asked every `--interval` seconds (30 by default) instead, which `watch` says once on stderr;
-`cloudmail setup` updates it:
+Watch for mail changes (JSONL, one object per new/updated/deleted thread), printed the moment the worker stores or
+updates it. A worker from before push is asked every `--interval` seconds (30 by default) instead, which `watch` says
+once on stderr; `cloudmail setup` updates it:
 
     cloudmail watch --folder all
     # {"event":"thread","thread":{"id":"t_…","folder":"screener","from":{…},"subject":"…",…}}
+    # {"event":"updated","thread":{"id":"t_…","folder":"archive","unread":false,…}}
+    # {"event":"deleted","id":"t_…","folder":"inbox","at":1761280900000}
 
 ## Search
 

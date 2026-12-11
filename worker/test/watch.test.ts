@@ -74,6 +74,19 @@ test("sending tells your own watchers, as your reply moves the thread", async ()
   expect(mine.received).toEqual([NOTICE]);
 });
 
+test("archiving, marking read, screening, and deleting notify connected watchers", async () => {
+  await deliver(ME, "friend@example.net", "Hello");
+  const list = await api<{ threads: { id: string }[] }>(OWNER_TOKEN, "GET", "/api/threads?folder=all");
+  const id = list.body.threads[0].id;
+  const mine = (await watch(OWNER_TOKEN)) as FakeSocket;
+
+  expect((await api(OWNER_TOKEN, "POST", "/api/senders/friend%40example.net", { status: "approved" })).status).toBe(200);
+  expect((await api(OWNER_TOKEN, "POST", `/api/threads/${id}/read`, { unread: false })).status).toBe(200);
+  expect((await api(OWNER_TOKEN, "POST", `/api/threads/${id}/move`, { folder: "archive" })).status).toBe(200);
+  expect((await api(OWNER_TOKEN, "DELETE", `/api/threads/${id}`)).status).toBe(200);
+  expect(mine.received).toEqual([NOTICE, NOTICE, NOTICE, NOTICE]);
+});
+
 test("the socket is refused without a valid token, and without an upgrade", async () => {
   expect(await watch("")).toBe(401);
   expect(await watch("cm_nope")).toBe(401);

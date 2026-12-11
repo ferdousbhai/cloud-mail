@@ -179,12 +179,14 @@ senders are blocked everywhere. Replying to / emailing someone approves them.
 ### Watching
 
 `cloudmail watch` opens `GET /api/watch` and, on every `{"event":"changed"}` and on every (re)connection, reads
-`/api/threads?since=<newest last_at it printed>`. Each user's sockets are held by a Durable Object of their own
+`/api/threads?since=<newest last_at it printed>` and reconciles the top page to emit `thread`, `updated`, and `deleted`
+events. Each user's sockets are held by a Durable Object of their own
 (`Watchers`, one per user, `worker/src/watchers.ts`), through the WebSocket Hibernation API: an idle socket keeps
-nothing running. The email handler and `POST /api/send` tell the user's object once the message is stored, and it
-writes the notice to each of that user's sockets; nobody else's object hears of it. A watcher may send `ping`, which
-is answered `pong` without waking the object. Signing a machine out (`DELETE /api/machines/:id`) closes the sockets
-its token opened, and signing a user out closes all of theirs (close code 4001).
+nothing running. The email handler, `POST /api/send`, thread moves/reads/deletes, and screener updates tell the user's
+object once the change is stored, and it writes the notice to each of that user's sockets; nobody else's object hears of
+it. A watcher may send `ping`, which is answered `pong` without waking the object. Signing a machine out
+(`DELETE /api/machines/:id`) closes the sockets its token opened, and signing a user out closes all of theirs (close code
+4001).
 
 ### POST /api/send
 

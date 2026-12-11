@@ -1,9 +1,10 @@
 //! Reading, screening and sending mail.
 
 use serde_json::json;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cloudmail_api::text::{
     bare_email, html_to_text, human_size, quote, reply_subject, short_time, split_addresses, unused_path,
@@ -872,48 +873,74 @@ pub fn watch(ctx: &Ctx, a: &WatchArgs) -> CliResult {
             ..Default::default()
         })
     };
-    // Everything that changed after `since`, paging back so a burst larger than one page isn't lost.
-    let changes_since = |since: i64| -> cloudmail_api::Result<Vec<ThreadSummary>> {
-        const PAGE: u32 = 100;
-        let mut all: Vec<ThreadSummary> = Vec::new();
-        let mut before: Option<i64> = None;
-        loop {
-            let page = fetch(Some(since), before, PAGE)?;
-            let full = page.len() == PAGE as usize;
-            // `before` is exclusive, so step back to just past the oldest one seen; ids dedupe the overlap.
-            let next = page.iter().map(|t| t.last_at).min().map(|oldest| oldest + 1);
-            for t in page {
-                if !all.iter().any(|x| x.id == t.id) {
-                    all.push(t);
+    // Fetch the newest top page (for delete/update diffing) and page back if a burst exceeds one page since `since`.
+    const PAGE: u32 = 100;
+    let fetch_page_and_changes = |since: i64| -> cloudmail_api::Result<(Vec<ThreadSummary>, Vec<ThreadSummary>)> {
+        let top = fetch(None, None, PAGE)?;
+        let mut changed: Vec<ThreadSummary> = top.iter().filter(|t| t.last_at > since).cloned().collect();
+        let full = top.len() == PAGE as usize;
+        let mut before = top.iter().map(|t| t.last_at).min().map(|oldest| oldest + 1);
+        // Only page further back if the entire first page is still newer than `since`.
+        if full && top.iter().all(|t| t.last_at > since) {
+            while let Some(b) = before {
+                let page = fetch(Some(since), Some(b), PAGE)?;
+                let page_full = page.len() == PAGE as usize;
+                let next = page.iter().map(|t| t.last_at).min().map(|oldest| oldest + 1);
+                for t in page {
+                    if t.last_at > since && !changed.iter().any(|x| x.id == t.id) {
+                        changed.push(t);
+                    }
+                }
+                match next {
+                    Some(n) if page_full && n < b => before = Some(n),
+                    _ => break,
                 }
             }
-            match next {
-                Some(n) if full && before.is_none_or(|b| n < b) => before = Some(n),
-                _ => return Ok(all),
-            }
         }
+        Ok((top, changed))
     };
-    // Start from the newest activity the worker knows about, so clock skew can't drop or repeat mail.
-    let since = match a.since {
-        Some(s) => s,
-        None => fetch(None, None, 1)?.first().map(|t| t.last_at).unwrap_or(0),
+    // Start from the newest activity the worker knows about, seeding the snapshot in the same request when `--since` is omitted.
+    let (since, initial_known) = match a.since {
+        Some(s) => (s, None),
+        None => {
+            let top = fetch(None, None, PAGE)?;
+            let newest = top.iter().map(|t| t.last_at).max().unwrap_or(0);
+            (newest, Some(snapshot_map(&top)))
+        }
     };
     let mut w = Watch {
         machine: ctx.mode.is_machine(),
         since,
+        known: initial_known,
         checks: 0,
         max_checks: a.max_polls,
     };
     let check = |w: &mut Watch| -> std::result::Result<Checked, CliError> {
-        let result = changes_since(w.since);
+        let result = fetch_page_and_changes(w.since);
         w.checks += 1;
         match result {
-            Ok(mut threads) => {
+            Ok((top, mut threads)) => {
                 threads.sort_by_key(|t| t.last_at);
+                let mut emitted_ids = HashSet::with_capacity(threads.len());
                 for t in &threads {
                     emit(t, w.machine);
                     w.since = w.since.max(t.last_at);
+                    emitted_ids.insert(t.id.clone());
                 }
+                let full_page = top.len() == PAGE as usize;
+                if let Some(prev) = &w.known {
+                    let now_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+                    let (removed, updated) = diff_snapshot(prev, &top, full_page, &emitted_ids);
+                    for (id, prev_folder) in removed {
+                        emit_deleted(&id, &prev_folder, now_ms, w.machine);
+                    }
+                    for t in updated {
+                        emit_updated(t, w.machine);
+                    }
+                }
+                w.known = Some(snapshot_map(&top));
             }
             Err(e) if matches!(e.kind, ErrorKind::Unauthorized | ErrorKind::Config) => return Err(e.into()),
             Err(e) => {
@@ -1004,10 +1031,57 @@ fn backoff(failures: u32) -> Duration {
     })
 }
 
-/// Where a `cloudmail watch` is: the newest activity printed, and how many times it has read what changed.
+/// Snapshot entry remembered per thread across watch checks: `(last_at, folder, unread)`.
+type SeenThread = (i64, String, bool);
+
+fn snapshot_map(threads: &[ThreadSummary]) -> BTreeMap<String, SeenThread> {
+    threads
+        .iter()
+        .map(|t| (t.id.clone(), (t.last_at, t.folder.clone(), t.unread)))
+        .collect()
+}
+
+/// Diff the previous snapshot against the current top page:
+/// - threads that vanished within the page's time horizon (not aged off a full page) are reported as deleted/removed;
+/// - threads still present whose folder or unread state changed (and were not already emitted as new mail) are updated.
+fn diff_snapshot<'a>(
+    prev: &BTreeMap<String, SeenThread>,
+    current: &'a [ThreadSummary],
+    full_page: bool,
+    already_emitted: &HashSet<String>,
+) -> (Vec<(String, String)>, Vec<&'a ThreadSummary>) {
+    let current_ids: HashSet<&str> = current.iter().map(|t| t.id.as_str()).collect();
+    let oldest_in_page = current.iter().map(|t| t.last_at).min();
+    let mut removed = Vec::new();
+    for (id, (last_at, folder, _)) in prev {
+        if current_ids.contains(id.as_str()) {
+            continue;
+        }
+        // When the page is full, threads strictly older than the page's floor simply aged off page 1.
+        if full_page && oldest_in_page.is_some_and(|floor| *last_at < floor) {
+            continue;
+        }
+        removed.push((id.clone(), folder.clone()));
+    }
+    let mut updated = Vec::new();
+    for t in current {
+        if already_emitted.contains(&t.id) {
+            continue;
+        }
+        if let Some((_, prev_folder, prev_unread)) = prev.get(&t.id)
+            && (prev_folder != &t.folder || *prev_unread != t.unread)
+        {
+            updated.push(t);
+        }
+    }
+    (removed, updated)
+}
+
+/// Where a `cloudmail watch` is: the newest activity printed, threads seen on the top page, and check count.
 struct Watch {
     machine: bool,
     since: i64,
+    known: Option<BTreeMap<String, SeenThread>>,
     checks: u64,
     max_checks: Option<u64>,
 }
@@ -1052,6 +1126,40 @@ fn emit(t: &ThreadSummary, machine: bool) {
         );
         format!("{}{}", render::clean_line(&line), output::dim(&render::clean(&t.id)))
     };
+    write_watch_line(&line);
+}
+
+fn emit_deleted(id: &str, folder: &str, at: i64, machine: bool) {
+    let line = if machine {
+        output::json_safe(&json!({ "event": "deleted", "id": id, "folder": folder, "at": at }).to_string())
+    } else {
+        format!(
+            "{}  {:<8}  deleted  {}",
+            short_time(at),
+            render::clean(folder),
+            output::dim(&render::clean(id))
+        )
+    };
+    write_watch_line(&line);
+}
+
+fn emit_updated(t: &ThreadSummary, machine: bool) {
+    let line = if machine {
+        output::json_safe(&json!({ "event": "updated", "thread": t }).to_string())
+    } else {
+        let state = if t.unread { "unread" } else { "read" };
+        format!(
+            "{}  {:<8}  {state:<7}  {}  {}",
+            short_time(t.last_at),
+            render::clean(&t.folder),
+            render::clean_line(&t.subject),
+            output::dim(&render::clean(&t.id))
+        )
+    };
+    write_watch_line(&line);
+}
+
+fn write_watch_line(line: &str) {
     let mut out = std::io::stdout().lock();
     if writeln!(out, "{line}").and_then(|_| out.flush()).is_err() {
         std::process::exit(exit::OK); // reader went away
@@ -1159,5 +1267,27 @@ mod tests {
             target_path(Some(PathBuf::from("x.pdf")), "a.pdf"),
             PathBuf::from("x.pdf")
         );
+    }
+
+    #[test]
+    fn diff_snapshot_detects_deletes_and_updates_without_false_rolloff() {
+        let mk = |id: &str, folder: &str, unread: bool, last_at: i64| ThreadSummary {
+            id: id.into(),
+            folder: folder.into(),
+            unread,
+            last_at,
+            ..Default::default()
+        };
+        let prev = snapshot_map(&[
+            mk("t_new", "inbox", true, 3000),
+            mk("t_del", "inbox", true, 2000),
+            mk("t_old", "inbox", true, 500),
+        ]);
+        // Full page starting at floor=1000: `t_del` (2000 >= 1000) disappeared -> deleted;
+        // `t_old` (500 < 1000) aged off page 1 -> NOT deleted; `t_new` marked read -> updated.
+        let current = vec![mk("t_new", "inbox", false, 3000), mk("t_floor", "inbox", true, 1000)];
+        let (removed, updated) = diff_snapshot(&prev, &current, true, &HashSet::new());
+        assert_eq!(removed, vec![("t_del".to_string(), "inbox".to_string())]);
+        assert_eq!(updated.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec!["t_new"]);
     }
 }

@@ -952,7 +952,15 @@ fn connect_trades_an_invite_for_a_token_in_the_keyring() {
 
 #[test]
 fn watch_streams_jsonl_from_newest_activity() {
-    let m = mock(default_handler);
+    let threads = Arc::new(Mutex::new(vec![thread_summary("t_top", "inbox", 2000)]));
+    let store = threads.clone();
+    let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let m = mock(move |req: &Req| {
+        if req.path.starts_with("/api/threads?") && seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            store.lock().unwrap().push(thread_summary("t_new", "screener", 3000));
+        }
+        mailbox(threads.clone())(req)
+    });
     let o = cloudmail(&m, &["watch", "--interval", "0", "--max-polls", "2"], None);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let lines: Vec<Value> = String::from_utf8_lossy(&o.stdout)
@@ -962,9 +970,6 @@ fn watch_streams_jsonl_from_newest_activity() {
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert_eq!(lines[0]["event"], "thread");
     assert_eq!(lines[0]["thread"]["id"], "t_new");
-    let paths: Vec<String> = requests(&m).into_iter().map(|r| r.path).collect();
-    assert!(paths.iter().any(|p| p.contains("since=2000")));
-    assert!(paths.iter().any(|p| p.contains("since=3000")));
 }
 
 #[test]
@@ -1181,8 +1186,16 @@ fn watch_reconnects_and_catches_up_on_what_came_while_it_was_away() {
 
 #[test]
 fn watch_polls_a_worker_without_push_and_says_so_once() {
-    // default_handler answers /api/watch with 404, as a worker deployed before push does.
-    let m = mock(default_handler);
+    // A worker deployed before push answers /api/watch with 404.
+    let threads = Arc::new(Mutex::new(vec![thread_summary("t_top", "inbox", 2000)]));
+    let store = threads.clone();
+    let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let m = mock(move |req: &Req| {
+        if req.path.starts_with("/api/threads?") && seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            store.lock().unwrap().push(thread_summary("t_new", "screener", 3000));
+        }
+        mailbox(threads.clone())(req)
+    });
     let o = watch_within(&m, &["--interval", "0", "--max-polls", "3"], 20);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(printed_ids(&o), ["t_new"]);
@@ -1218,6 +1231,45 @@ fn watch_stops_when_the_token_is_refused() {
         String::from_utf8_lossy(&o.stderr)
     );
     let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn watch_emits_deleted_and_updated_events() {
+    let threads = Arc::new(Mutex::new(vec![
+        thread_summary("t_keep", "inbox", 2000),
+        thread_summary("t_del", "inbox", 1500),
+    ]));
+    let store = threads.clone();
+    let push: PushHandler = Arc::new(move |mut ws, _| {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        {
+            let mut list = store.lock().unwrap();
+            list.retain(|t| t["id"] != "t_del");
+            list[0]["folder"] = json!("archive");
+            list[0]["unread"] = json!(false);
+        }
+        ws.send(tungstenite::Message::text(NOTICE)).unwrap();
+        hold(ws);
+    });
+    let m = mock_push(mailbox(threads), Some(push));
+    let o = watch_within(&m, &["--interval", "3600", "--max-polls", "2"], 20);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let lines: Vec<Value> = String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        lines
+            .iter()
+            .any(|v| v["event"] == "deleted" && v["id"] == "t_del" && v["folder"] == "inbox"),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|v| v["event"] == "updated" && v["thread"]["id"] == "t_keep" && v["thread"]["folder"] == "archive"),
+        "{lines:?}"
+    );
 }
 
 #[test]

@@ -829,7 +829,9 @@ export async function handleApi(req: Request, env: Env, ctx?: ExecutionContext, 
       });
     }
     if (method === "DELETE") {
-      return (await deleteThread(env, u.id, id)) ? json({ ok: true }) : error("not found", 404);
+      if (!(await deleteThread(env, u.id, id))) return error("not found", 404);
+      await notifyWatchers(env, u.id);
+      return json({ ok: true });
     }
   }
 
@@ -840,7 +842,10 @@ export async function handleApi(req: Request, env: Env, ctx?: ExecutionContext, 
     const res = await env.DB.prepare("UPDATE threads SET folder = ? WHERE id = ? AND user_id = ? AND folder IN ('inbox', 'archive')")
       .bind(body.folder, m[1], u.id)
       .run();
-    if (res.meta.changes) return json({ ok: true });
+    if (res.meta.changes) {
+      await notifyWatchers(env, u.id);
+      return json({ ok: true });
+    }
     const t = await env.DB.prepare("SELECT folder FROM threads WHERE id = ? AND user_id = ?").bind(m[1], u.id).first<{ folder: string }>();
     if (!t) return error("not found", 404);
     return error(`this thread is in ${t.folder}; approve or block its sender instead (POST /api/senders/:email)`, 409);
@@ -849,7 +854,9 @@ export async function handleApi(req: Request, env: Env, ctx?: ExecutionContext, 
   if (method === "POST" && (m = path.match(/^\/api\/threads\/([\w-]+)\/read$/))) {
     const body = await readJson<{ unread?: boolean }>(req);
     const res = await env.DB.prepare("UPDATE threads SET unread = ? WHERE id = ? AND user_id = ?").bind(body?.unread ? 1 : 0, m[1], u.id).run();
-    return res.meta.changes ? json({ ok: true }) : error("not found", 404);
+    if (!res.meta.changes) return error("not found", 404);
+    await notifyWatchers(env, u.id);
+    return json({ ok: true });
   }
 
   if (method === "GET" && path === "/api/screener") {
@@ -873,6 +880,7 @@ export async function handleApi(req: Request, env: Env, ctx?: ExecutionContext, 
     const body = await readJson<{ status?: string }>(req);
     if (body?.status !== "approved" && body?.status !== "blocked") return error("status must be approved or blocked");
     const moved = await setSenderStatus(env, u.id, email, null, body.status);
+    await notifyWatchers(env, u.id);
     return json({ ok: true, moved });
   }
 
