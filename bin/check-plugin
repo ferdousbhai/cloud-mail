@@ -173,6 +173,8 @@ if command -v broadwayd >/dev/null; then
   gdk=(GDK_BACKEND=broadway BROADWAY_DISPLAY=:49)
 fi
 start() { # extra environment...
+  # Made before the shell is started, which on a busy machine may come after the first look at it.
+  : >"$work/log"
   env -u WAYLAND_DISPLAY -u DISPLAY HOME="$work/home" XDG_RUNTIME_DIR="$work/run" XDG_CACHE_HOME="$work/home/cache" \
     XDG_CONFIG_HOME="$work/home/config" XDG_STATE_HOME="$work/home/state" XDG_DATA_HOME="$work/home/data" \
     PATH="$work/bin:$work/sys" "$@" \
