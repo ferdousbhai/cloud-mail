@@ -5,3 +5,7 @@ What changed since the last release, for its notes: the notes themselves are the
 
 ## Unreleased
 
+- `cloudmail setup` and `cloudmail web google` set their Worker secret again: cf 1.0, pinned since the last
+  release, no longer reads it from stdin (`--body @/dev/stdin` failed with "Invalid JSON in --body"). The value now
+  goes as cf's `--text`, and every command setup shows or names in an error has it as `***`.
+

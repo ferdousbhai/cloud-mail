@@ -171,7 +171,6 @@ fn remove_access(w: &mut Cf, hosts: &[&str], old: Option<&WebInstall>) -> CliRes
             w.mutate(
                 "remove the Cloudflare Access application",
                 &["zero-trust", "access", "applications", "delete", &id, "--force"],
-                None,
             )?;
             removed.push(format!("Access application {OLD_APP_NAME} ({domain})"));
         }
@@ -185,7 +184,6 @@ fn remove_access(w: &mut Cf, hosts: &[&str], old: Option<&WebInstall>) -> CliRes
                 w.mutate(
                     "remove the Cloudflare Access policy",
                     &["zero-trust", "access", "policies", "delete", &id, "--force"],
-                    None,
                 )?;
                 removed.push(format!("Access policy {OLD_POLICY_NAME}"));
             }
@@ -254,7 +252,7 @@ fn enable(ctx: &Ctx, given: &[String], cf: &CfArgs) -> CliResult {
     if !setup::deps_current(&dir) {
         w.run_program("install worker dependencies", &["npm", "ci", "--no-audit", "--no-fund"])?;
     }
-    w.mutate("deploy worker", &["deploy"], None)?;
+    w.mutate("deploy worker", &["deploy"])?;
 
     // 4. How people sign in: during --dry-run the worker may not know yet.
     let signin = match client.web_signin() {
@@ -487,7 +485,6 @@ fn google(ctx: &Ctx, client_id: Option<&str>, cf: &CfArgs) -> CliResult {
                     &worker,
                     "--force",
                 ],
-                None,
             )?;
         }
         let summary = if cf.dry_run {
@@ -504,7 +501,6 @@ fn google(ctx: &Ctx, client_id: Option<&str>, cf: &CfArgs) -> CliResult {
     let client_id = checked_id(client_id, "an OAuth client ID")?;
     // The secret first, then the client: sign-in works only once both are there.
     let secret = if cf.dry_run { String::new() } else { read_secret()? };
-    let body = json!({ "name": GOOGLE_SECRET, "type": "secret_text", "text": secret }).to_string();
     w.mutate(
         &format!("set the {GOOGLE_SECRET} secret"),
         &[
@@ -514,10 +510,11 @@ fn google(ctx: &Ctx, client_id: Option<&str>, cf: &CfArgs) -> CliResult {
             GOOGLE_SECRET,
             "--worker",
             &worker,
-            "--body",
-            "@/dev/stdin",
+            "--type",
+            "secret_text",
+            "--text",
+            &secret,
         ],
-        Some(&body),
     )?;
     w.perform(
         "let people sign in with Google",

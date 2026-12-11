@@ -2414,7 +2414,7 @@ fn a_current_worker_s_not_found_is_not_an_older_worker() {
 }
 
 /// A worker directory as setup leaves it (its install.json given), and a stand-in cf in it that keeps what it is asked
-/// (cf.log), what it is given on stdin (cf.stdin) and answers with `answers`, a shell `case` on its arguments.
+/// (cf.log) and answers with `answers`, a shell `case` on its arguments.
 fn worker_dir(name: &str, install: &str, answers: &str) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let dir = std::env::temp_dir().join(format!("cloudmail-{name}-{}", std::process::id()));
@@ -2427,7 +2427,7 @@ fn worker_dir(name: &str, install: &str, answers: &str) -> std::path::PathBuf {
     std::fs::write(
         &cf,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$(dirname \"$0\")/cf.log\"\n[ -t 0 ] || cat >> \"$(dirname \"$0\")/cf.stdin\"\ncase \"$*\" in\n{answers}\n  *) echo '{{}}' ;;\nesac\n"
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$(dirname \"$0\")/cf.log\"\ncase \"$*\" in\n{answers}\n  *) echo '{{}}' ;;\nesac\n"
         ),
     )
     .unwrap();
@@ -2695,14 +2695,13 @@ fn web_google_takes_its_secret_from_stdin_never_the_command_line() {
     ));
     assert_eq!(v["ok"], true, "{v}");
     let log = read(&dir, "cf.log");
+    // cf takes a secret's value only as --text; what setup reports shows it as ***
     assert_eq!(
         log,
-        "workers secrets update GOOGLE_CLIENT_SECRET --worker cloudmail --body @/dev/stdin\n"
+        "workers secrets update GOOGLE_CLIENT_SECRET --worker cloudmail --type secret_text --text GOCSPX-s3cret\n"
     );
-    assert_eq!(
-        serde_json::from_str::<Value>(&read(&dir, "cf.stdin")).unwrap(),
-        json!({ "name": "GOOGLE_CLIENT_SECRET", "type": "secret_text", "text": "GOCSPX-s3cret" })
-    );
+    assert!(!v.to_string().contains("GOCSPX-s3cret"), "{v}");
+    assert!(v.to_string().contains("--text ***"), "{v}");
     assert!(!v.to_string().contains("s3cret"), "the secret is never printed: {v}");
     let puts: Vec<Value> = requests(&m)
         .into_iter()

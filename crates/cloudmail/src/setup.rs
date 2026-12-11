@@ -468,10 +468,13 @@ pub struct Step {
 }
 
 /// A command line for display, quoting arguments the shell would split or expand.
+/// A command as it is shown, with a secret's value (cf takes it only as `--text`) as `***`.
 fn shell_line(program: &[String], args: &[&str]) -> String {
     let mut parts = program.to_vec();
-    parts.extend(args.iter().map(|a| {
-        if a.contains([' ', '"', '[', '{', '*', '$']) {
+    parts.extend(args.iter().enumerate().map(|(i, a)| {
+        if i > 0 && args[i - 1] == "--text" {
+            "***".to_string()
+        } else if a.contains([' ', '"', '[', '{', '*', '$']) {
             format!("'{a}'")
         } else {
             a.to_string()
@@ -561,7 +564,7 @@ impl Cf {
 
     /// Runs a read-only cf command (also during --dry-run, where its result only informs the plan).
     pub fn query(&self, args: &[&str]) -> CliResult<String> {
-        self.exec(&self.program, args, None)
+        self.exec(&self.program, args)
     }
 
     /// Like `query`, but during --dry-run a failure reads as empty output so the plan can continue.
@@ -573,14 +576,14 @@ impl Cf {
     }
 
     /// Runs a mutating command, or records it as planned during --dry-run.
-    pub fn mutate(&mut self, step: &str, args: &[&str], stdin: Option<&str>) -> CliResult<String> {
-        self.perform(step, Some(self.render(args)), None, |w| w.exec(&w.program, args, stdin))
+    pub fn mutate(&mut self, step: &str, args: &[&str]) -> CliResult<String> {
+        self.perform(step, Some(self.render(args)), None, |w| w.exec(&w.program, args))
     }
 
     pub fn run_program(&mut self, step: &str, program: &[&str]) -> CliResult<()> {
         let (bin, args) = program.split_first().expect("a program to run");
         self.perform(step, Some(program.join(" ")), None, |w| {
-            w.exec(&[bin.to_string()], args, None).map(drop)
+            w.exec(&[bin.to_string()], args).map(drop)
         })
     }
 
@@ -608,21 +611,15 @@ impl Cf {
         }
     }
 
-    fn exec(&self, program: &[String], args: &[&str], stdin: Option<&str>) -> CliResult<String> {
-        let mut child = self
+    fn exec(&self, program: &[String], args: &[&str]) -> CliResult<String> {
+        let out = self
             .command(program, args)?
-            .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+            .stdin(Stdio::null())
+            .output()
             .map_err(|e| {
                 CliError::generic(format!("could not run `{}`: {e}", program[0]))
                     .hint("install Node.js (npx) or pass --cf \"bunx cf\"")
             })?;
-        if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) {
-            pipe.write_all(input.as_bytes())?;
-        }
-        let out = child.wait_with_output()?;
         let text = format!(
             "{}{}",
             String::from_utf8_lossy(&out.stdout),
@@ -771,7 +768,7 @@ fn on_cloudflare(w: &mut Cf, domain: &str, existing: Option<Zone>) -> CliResult<
             if let Some(id) = &account {
                 args.extend(["--account-id", id]);
             }
-            let out = w.mutate(&format!("add {domain} to Cloudflare"), &args, None)?;
+            let out = w.mutate(&format!("add {domain} to Cloudflare"), &args)?;
             if w.dry_run {
                 w.record(
                     &format!("copy {domain}'s DNS records to Cloudflare"),
@@ -906,7 +903,6 @@ pub fn route_address(
         w.mutate(
             &format!("enable Email Routing for {domain}"),
             &["email-routing", "enable", "-z", &zone],
-            None,
         )?;
     }
     routing_zones.push(domain.clone());
@@ -921,7 +917,6 @@ pub fn route_address(
         w.mutate(
             &format!("enable sending for {domain}"),
             &["email-sending", "subdomains", "create", "-z", &zone, "--name", &domain],
-            None,
         )?;
     }
     sending_zones.push(domain.clone());
@@ -969,7 +964,7 @@ pub fn route_address(
     let mut args = vec!["email-routing", "rules", verb];
     args.extend(id);
     args.extend(["-z", &zone, "--matchers", &matchers, "--actions", &actions, "--enabled"]);
-    w.mutate(&step, &args, None)?;
+    w.mutate(&step, &args)?;
     Ok(outcome(if w.dry_run { "planned" } else { status }, detail))
 }
 
@@ -1194,7 +1189,6 @@ fn run_with_config(args: &SetupArgs, interactive: bool, existing_cfg: Option<con
             w.mutate(
                 &format!("create D1 database {db_name}"),
                 &["d1", "create", "--name", &db_name],
-                None,
             )?;
             if args.dry_run {
                 "<new-database-id>".into()
@@ -1213,7 +1207,6 @@ fn run_with_config(args: &SetupArgs, interactive: bool, existing_cfg: Option<con
         w.mutate(
             &format!("create R2 bucket {bucket_name}"),
             &["r2", "buckets", "create", "--name", &bucket_name],
-            None,
         )?;
     }
 
@@ -1266,17 +1259,16 @@ fn run_with_config(args: &SetupArgs, interactive: bool, existing_cfg: Option<con
     w.mutate(
         "apply database migrations",
         &["d1", "migrations", "apply", &database_id],
-        None,
     )?;
     // A new Cloudflare account has no workers.dev subdomain yet, and cf asks for one. With someone
     // at the terminal, let cf ask (it then deploys), and deploy again to read the URL.
-    let deploy_out = match w.mutate("deploy worker", &["deploy"], None) {
+    let deploy_out = match w.mutate("deploy worker", &["deploy"]) {
         Err(e) if e.message.contains("workers.dev subdomain") && w.interactive => {
             eprintln!(
                 "\nYour Cloudflare account needs a workers.dev subdomain: the address your mail service runs at."
             );
             w.attached(&["deploy"])?;
-            w.mutate("deploy worker", &["deploy"], None)?
+            w.mutate("deploy worker", &["deploy"])?
         }
         Err(e) if e.message.contains("workers.dev subdomain") => {
             return Err(e.hint("pick a workers.dev subdomain at https://dash.cloudflare.com/?to=/:account/workers/onboarding, then run the same command again"));
@@ -1366,10 +1358,8 @@ fn run_with_config(args: &SetupArgs, interactive: bool, existing_cfg: Option<con
                     "--params",
                     &now,
                 ],
-                None,
             )?;
         } else {
-            let secret = json!({ "name": "API_TOKEN", "type": "secret_text", "text": token }).to_string();
             w.mutate(
                 "set API_TOKEN secret",
                 &[
@@ -1379,10 +1369,11 @@ fn run_with_config(args: &SetupArgs, interactive: bool, existing_cfg: Option<con
                     "API_TOKEN",
                     "--worker",
                     &worker_name,
-                    "--body",
-                    "@/dev/stdin",
+                    "--type",
+                    "secret_text",
+                    "--text",
+                    &token,
                 ],
-                Some(&secret),
             )?;
         }
         let file = config::FileConfig {
@@ -1460,7 +1451,6 @@ fn run_with_config(args: &SetupArgs, interactive: bool, existing_cfg: Option<con
                 w.mutate(
                     &format!("add forwarding destination {fwd}"),
                     &["email-routing", "addresses", "create", "--email", &fwd],
-                    None,
                 )?;
                 w.record(&format!("verify {fwd}"), "pending", None, Some(pending));
             }
