@@ -5,12 +5,14 @@
 // timer stops until the card is next opened.
 //
 // A click drops a card from the bar (Card.qml): one line that sums it up, the newest unread threads as who wrote
-// and the subject, and buttons that open the app. It shows senders and subjects only, never a word of a message,
-// and nothing in it marks mail read, archives it or screens a sender.
+// and the subject, and buttons that open the app, or with no cloudmail installed the page that says how to install
+// it. It shows senders and subjects only, never a word of a message, and nothing in it marks mail read, archives it
+// or screens a sender.
 //
 // What the command prints is other people's words: every field is checked for its type, cut to a line of bounded
 // length, and shown as plain text; none of it is ever part of a command.
 import QtQuick
+import Quickshell
 import Quickshell.Io
 import qs.Commons
 import qs.Commons as Commons
@@ -184,6 +186,13 @@ BarWidget {
   }
   function openApp() { run("bash " + quoted(here + "/open.sh") + " app") }
   function openScreener() { run("bash " + quoted(here + "/open.sh") + " screener") }
+  // With no cloudmail, the page that says how to install it, in the browser. A fixed address: nothing from settings,
+  // the environment or a command's output is part of what runs.
+  readonly property string installPage: "https://github.com/ferdousbhai/cloud-mail#install"
+  function openInstallPage() {
+    popupOpen = false
+    Quickshell.execDetached(["xdg-open", installPage])
+  }
 
   // The glyph says how it stands without the colour: a letter for unread mail, its outline for none, struck
   // through where there is no account, and with a mark where the mail could not be checked.

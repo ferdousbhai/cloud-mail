@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "ferdousbhai.cloudmail",
   "name": "Cloudmail",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "author": "Ferdous Bhai",
   "license": "MIT",
-  "description": "Your mail in the bar: how many unread threads Cloudmail has in the Inbox, lit when there is unread mail or a sender waiting in the Screener. A click drops a card from the bar with the newest unread threads, each as who wrote and the subject, and buttons that open Cloudmail or its Screener. It shows senders and subjects, never a word of a message, and nothing in it marks mail read. Needs the cloudmail package.",
+  "description": "Email on your own domains, run from your own Cloudflare account, with unread mail in the bar. A Screener holds back people writing to you for the first time.",
   "kinds": ["bar-widget"],
   "entryPoints": {"barWidget": "plugin/Widget.qml"},
   "barWidget": {

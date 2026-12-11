@@ -418,11 +418,12 @@ omarchy plugin remove ferdousbhai.cloudmail                                 # re
 After an update the bar may keep running the previous version because the Omarchy shell re-creates an updated plugin from cached code ([omacom/omarchy#21053](https://github.com/omacom/omarchy/issues/21053)). If it looks or behaves unchanged, run `omarchy restart shell` once; turning the plugin off and on is not enough.
 
 It needs the `cloudmail` package ([Install](#install)) and an account set up in it; the widget is
-not part of the package. It reaches nothing itself: it runs `cloudmail inbox --unread` and
-`cloudmail screener`, which read your mail as the app does, when the bar starts, every fifteen minutes
-after that, and when you open the card. With no account set up it asks only when you open the
-card. If a look fails (you are offline, a sign-in ran out) it says so, dimmed, and keeps what it
-last knew.
+not part of the package. Without the package, its card says so, with an "Install Cloudmail…" button
+that opens [Install](#install) in your browser. The widget reaches nothing itself: it runs
+`cloudmail inbox --unread` and `cloudmail screener`, which read your mail as the app does, when the
+bar starts, every fifteen minutes after that, and when you open the card. With no account set up it
+asks only when you open the card. If a look fails (you are offline, a sign-in ran out) it says so,
+dimmed, and keeps what it last knew.
 
 ## Share it with someone
 

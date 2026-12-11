@@ -1,6 +1,7 @@
 // What drops from the bar on a click on Cloudmail: a line that sums it up, the newest unread threads as who wrote
-// and the subject, how many more there are, and the buttons that open the app. Everything it shows it is handed by
-// the widget (Widget.qml), which also runs what its buttons ask for.
+// and the subject, how many more there are, and the buttons that open the app (or, with no cloudmail installed, the
+// page that says how to install it). Everything it shows it is handed by the widget (Widget.qml), which also runs
+// what its buttons ask for.
 //
 // It shows who wrote and about what, never what was written, and has nothing that marks mail read, archives it or
 // screens a sender: that is the app, which a click on a thread opens.
@@ -17,7 +18,7 @@ import qs.Ui
 Column {
   id: card
 
-  // The widget: how the mail stands, its words, and openApp and openScreener.
+  // The widget: how the mail stands, its words, and openApp, openScreener and openInstallPage.
   required property var widget
   required property var words
 
@@ -130,6 +131,14 @@ Column {
     opacity: card.faint
     wrapMode: Text.WordWrap
     maximumLineCount: 2
+  }
+  // In a row of its own, under the line that says why: beside the summary it would leave no room for it.
+  Button {
+    visible: card.widget.stand === "missing"
+    text: card.words.t("card.install")
+    bordered: true
+    foreground: card.ink
+    onClicked: card.widget.openInstallPage()
   }
 
   // Only when no thread is listed: a click on any of them opens the app already.

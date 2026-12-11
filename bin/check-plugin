@@ -4,7 +4,8 @@
 # that answers from made-up mail and writes down what it was asked. What the bar shows has to follow each answer:
 # no cloudmail, no account, nothing new, unread mail, a sender waiting, an account that could not be read, a look
 # that failed. The card a click drops from the bar is built there too, and every text it holds is read back, with
-# what its buttons hand the bar to run.
+# what its buttons hand the bar to run, and the one page they hand the browser (a stand-in xdg-open, which opens
+# nothing).
 #
 # A sender and a subject are someone else's to choose: one shaped like markup has to stay the text it is, a long
 # one has to be cut, and none may reach a command.
@@ -58,14 +59,17 @@ for qml in "$plugin"/*.qml; do
     exit 1
   fi
 done
-# The plugin reaches nothing itself, and has the one timer, whose period the README states.
-if grep -nE 'XMLHttpRequest|fetch\(|https?://|WebSocket' "$plugin"/*.qml "$plugin"/*.sh; then
+# The plugin reaches nothing itself, and has the one timer, whose period the README states. The one address it holds
+# is the install page, which a card with no cloudmail hands the browser.
+if grep -nE 'XMLHttpRequest|fetch\(|https?://|WebSocket' "$plugin"/*.qml "$plugin"/*.sh \
+  | grep -vE '/Widget\.qml:[0-9]+:  readonly property string installPage: "https://github\.com/ferdousbhai/cloud-mail#install"$'; then
   echo "check-plugin: the plugin reaches the network" >&2
   exit 1
 fi
 [ "$(grep -c 'Timer {' "$plugin/Widget.qml")" = 1 ] && ! grep -q 'Timer {' "$plugin/Card.qml" \
   || { echo "check-plugin: the widget has one timer, and the card none" >&2; exit 1; }
 grep -q 'every fifteen minutes' "$root/README.md" || { echo "check-plugin: the README does not state the timer's period" >&2; exit 1; }
+grep -qx '## Install' "$root/README.md" || { echo "check-plugin: the README has no Install section for the install page to open" >&2; exit 1; }
 # The picture the plugin marketplace shows (tests/plugin/preview.sh draws it): a file of its own at the root, which
 # the README shows too.
 [ -f "$root/preview.png" ] && [ ! -L "$root/preview.png" ] && grep -q '<img src="preview.png"' "$root/README.md" \
@@ -152,6 +156,12 @@ EOF
 chmod +x "$work/cloudmail"
 # The widget runs with a path that holds what check.sh needs and, in bin, only what the test puts there.
 for tool in sh timeout head cat; do ln -s "$(command -v "$tool")" "$work/sys/$tool"; done
+# And an xdg-open that only writes down what it was handed, an argument to a line.
+cat >"$work/sys/xdg-open" <<EOF
+#!/bin/sh
+printf '%s\n' "\$@" >"$work/opened"
+EOF
+chmod +x "$work/sys/xdg-open"
 qs=$(command -v qs)
 
 # A Quickshell built with GTK (Omarchy's, from 0.3.2.r7) exits where GTK finds no display, offscreen or not: it
@@ -187,6 +197,27 @@ last() { # what seconds expected
 shows() { last standing "$1" "$2"; }
 reads() { last card "$1" "$2"; }
 ran() { last ran "$1" "$2"; }
+# A click on the card's install button has to hand the browser the install page, and nothing else, within the
+# seconds given.
+page=https://github.com/ferdousbhai/cloud-mail#install
+installs() { # seconds
+  rm -f "$work/opened"
+  ask 'click Install Cloudmail…'
+  for _ in $(seq $(($1 * 10))); do
+    [ "$(cat "$work/opened" 2>/dev/null)" = "$page" ] && return
+    sleep 0.1
+  done
+  echo "check-plugin: expected xdg-open to be handed '$page', it was handed '$(cat "$work/opened" 2>/dev/null)'" >&2
+  cat "$work/log" >&2
+  exit 1
+}
+# Whatever QML says when the widget or its card does not load, or a handler of theirs fails.
+clean() { # where
+  if grep -E 'Failed to load|is not installed|unavailable|TypeError|ReferenceError|is not a type|Unable to assign|non-existent property' "$work/log"; then
+    echo "check-plugin: the widget did not load cleanly $1" >&2
+    exit 1
+  fi
+}
 # Asks the shell the widget runs in to do something (tests/plugin/shell.qml).
 asks=0
 ask() {
@@ -233,9 +264,16 @@ open_app="bash '$there/open.sh' app"
 open_screener="bash '$there/open.sh' screener"
 
 last timer 10 'every 900 s, repeating'
-# No cloudmail: a quiet glyph of its own, nothing to open, and no timer.
+# No cloudmail: a quiet glyph of its own, no timer, and a button that hands the browser the install page (and the
+# bar nothing to run).
 shows 10 "missing dim | 󱏤 | Cloudmail: Cloudmail isn't installed"
-reads 5 "Cloudmail | CLOUDMAIL ISN'T INSTALLED | Install the cloudmail package to see your mail here."
+reads 5 "Cloudmail | CLOUDMAIL ISN'T INSTALLED | Install the cloudmail package to see your mail here. | Install Cloudmail…"
+installs 5
+if grep 'ran: ' "$work/log"; then
+  echo "check-plugin: the install button handed the bar a command" >&2
+  exit 1
+fi
+clean "with no cloudmail"
 
 # Installed, with no account: the same quiet glyph, the way in, and still no timer. Opening the card is what asks.
 ln -s "$work/cloudmail" "$work/bin/cloudmail"
@@ -371,36 +409,39 @@ look
 shows 5 'ok timed | 󰇰 | Mail: All read'
 
 # With an Omarchy installed, once more on the shell's own components in place of the stand-ins: the widget and its
-# card have to load on them without an error and read the same, a sender shaped like markup too. This is the
-# nearest thing to the bar itself that needs no display, and it is what tells of a shell that changed under us.
-# (The shell's own button asks more of a bar than the test has, so nothing is clicked here.)
+# card have to load on them without an error and read the same, with no cloudmail and with a sender shaped like
+# markup. This is the nearest thing to the bar itself that needs no display, and it is what tells of a shell that
+# changed under us. (The shell's own button asks more of a bar than the test has, so only the install button, which
+# needs none, is clicked here.)
 real=${OMARCHY_SHELL_DIR:-/usr/share/omarchy/shell}
 if [ -d "$real/Ui" ] && [ -d "$real/Commons" ]; then
   kill "$shell" 2>/dev/null || true
   wait "$shell" 2>/dev/null || true
-  rm -rf "$work/shell" "$work/log"
+  rm -rf "$work/shell" "$work/log" "$work/run/cloudmail-test" "$work/bin/cloudmail"
   mkdir -p "$work/shell"
   for part in "$real"/*; do
     [ "$(basename "$part")" = shell.qml ] || ln -s "$part" "$work/shell/$(basename "$part")"
   done
   cp "$support/shell.qml" "$work/shell/"
   cp -r "$plugin" "$work/shell/plugin"
+  # The look it takes as it starts.
+  looks=1
+  start
+  shows 15 "missing dim | 󱏤 | Cloudmail: Cloudmail isn't installed"
+  reads 8 "Cloudmail | CLOUDMAIL ISN'T INSTALLED | Install the cloudmail package to see your mail here. | Install Cloudmail…"
+  installs 5
+  ln -s "$work/cloudmail" "$work/bin/cloudmail"
   inbox "[$(thread '<b>Dana</b> <img src=x>' dana@example.com 'Lunch on Thursday?' 2000),$(thread 'Book Club' club@example.net '<i>November</i> pick' 1000)]"
   screener "[$(sender new@example.com)]"
-  looks=0
-  start
-  shows 15 'ok lit timed | 󰇮 2 | Cloudmail: 2 unread, 1 sender waiting'
+  look
+  shows 8 'ok lit timed | 󰇮 2 | Cloudmail: 2 unread, 1 sender waiting'
   reads 8 'Cloudmail | 2 UNREAD, 1 SENDER WAITING | <b>Dana</b> <img src=x> | Lunch on Thursday? | Book Club | <i>November</i> pick | Open Screener'
   fails inbox not_configured auth
-  looks=1
   look
   shows 8 'setup dim | 󱏤 | Cloudmail: No account set up'
   reads 8 'Cloudmail | NO ACCOUNT SET UP | Open Cloudmail | Open Cloudmail to set it up.'
   plain
-  if grep -E 'Failed to load|is not installed|unavailable|TypeError|ReferenceError|is not a type|Unable to assign|non-existent property' "$work/log"; then
-    echo "check-plugin: the widget did not load cleanly on the Omarchy shell at $real" >&2
-    exit 1
-  fi
+  clean "on the Omarchy shell at $real"
   echo "check-plugin: also passed on the Omarchy shell at $real"
 else
   echo "check-plugin: no Omarchy shell at $real, so only the stand-ins were tried"

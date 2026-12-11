@@ -18,5 +18,6 @@
   "card.missing": "Install the cloudmail package to see your mail here.",
   "card.setup": "Open Cloudmail to set it up.",
   "card.open": "Open Cloudmail",
+  "card.install": "Install Cloudmail…",
   "card.screener": "Open Screener"
 }
