@@ -269,7 +269,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "cloudmail"
-version = "0.13.1"
+version = "0.13.2"
 dependencies = [
  "aws-lc-rs",
  "base64",
@@ -286,7 +286,7 @@ dependencies = [
 
 [[package]]
 name = "cloudmail-api"
-version = "0.13.1"
+version = "0.13.2"
 dependencies = [
  "base64",
  "chrono",
@@ -303,7 +303,7 @@ dependencies = [
 
 [[package]]
 name = "cloudmail-gtk"
-version = "0.13.1"
+version = "0.13.2"
 dependencies = [
  "ammonia",
  "cloudmail-api",
