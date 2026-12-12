@@ -65,8 +65,17 @@ BarWidget {
     // and marks that turn the direction of the text around are dropped
     var flat = text.replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "")
       .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\s]+/g, " ").trim()
+    if (flat.length <= lineLength) return flat
     var letters = Array.from(flat.slice(0, lineLength * 4))
     return letters.length > lineLength ? letters.slice(0, lineLength - 1).join("") + "…" : flat
+  }
+
+  function sameThreads(a, b) {
+    if (a.length !== b.length) return false
+    for (let i = 0; i < a.length; i++) {
+      if (a[i].from !== b[i].from || a[i].subject !== b[i].subject) return false
+    }
+    return true
   }
 
   // One of check.sh's two answers: { ok, data } when the command worked, else { ok: false, code, kind }
@@ -108,18 +117,29 @@ BarWidget {
       stand = "trouble"
       return
     }
-    var found = []
+    var top = []
     var count = 0
-    var newest = inbox.data.slice(0, asked).filter(function(t) { return t && typeof t === "object" && !Array.isArray(t) && t.unread !== false })
-    newest.sort(function(a, b) { return (Number(b.last_at) || 0) - (Number(a.last_at) || 0) })
-    for (let i = 0; i < newest.length; i++) {
+    var limit = Math.min(inbox.data.length, asked)
+    for (let i = 0; i < limit; i++) {
+      const t = inbox.data[i]
+      if (!t || typeof t !== "object" || Array.isArray(t) || t.unread === false) continue
       count++
-      if (found.length >= threadsShown) continue
-      const from = newest[i].from && typeof newest[i].from === "object" ? newest[i].from : {}
-      found.push({ from: line(from.name) || line(from.email), subject: line(newest[i].subject) })
+      const at = Number(t.last_at) || 0
+      if (top.length < threadsShown || at > top[top.length - 1].at) {
+        let pos = top.length
+        while (pos > 0 && at > top[pos - 1].at) pos--
+        top.splice(pos, 0, { at: at, t: t })
+        if (top.length > threadsShown) top.pop()
+      }
+    }
+    var found = []
+    for (let i = 0; i < top.length; i++) {
+      const t = top[i].t
+      const from = t.from && typeof t.from === "object" ? t.from : {}
+      found.push({ from: line(from.name) || line(from.email), subject: line(t.subject) })
     }
     var screener = parts.length > 5 ? answer(parts[3], parts[4], parts[5]) : { ok: false }
-    threads = found
+    if (!sameThreads(threads, found)) threads = found
     unread = count
     waiting = screener.ok ? Math.min(screener.data.length, asked) : 0
     partial = !screener.ok
@@ -128,7 +148,7 @@ BarWidget {
   }
 
   function forget() {
-    threads = []
+    if (threads.length > 0) threads = []
     unread = 0
     waiting = 0
     partial = false
