@@ -30,6 +30,7 @@
   border-left: 2px solid transparent;
   border-radius: 0;
   padding: 12px 16px;
+  transition: none;
 }
 .threadlist > row:dir(rtl) { border-left: none; border-right: 2px solid transparent; }
 .threadlist > row:hover { background: alpha(@om_text, 0.04); }

@@ -11,18 +11,22 @@ use gtk::{gdk, gio, glib, glib::clone, pango, prelude::*};
 use omui::icons::name;
 use omui::tr;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use webkit6::prelude::*;
 
-use crate::api::{
-    Address, Client, Draft as Saved, Identities, Label, PendingSender, SearchQuery, ThreadDetail, ThreadSummary,
-};
+use crate::api::{Client, Draft as Saved, Identities, Label, PendingSender, SearchQuery, ThreadDetail, ThreadSummary};
 use crate::config::{self, Config};
 use crate::util::{self, Draft};
 
 const PAGE: u32 = 50;
+/// Bounded LRU cache of fetched conversations so switching back and forth with j/k is instantaneous.
+const THREAD_CACHE_CAP: usize = 48;
+/// Two uncached opens closer than this coalesce into one request after `OPEN_COALESCE_DELAY`,
+/// so holding j/k through a list doesn't flood the worker with cancelled fetches.
+const OPEN_RAPID_WINDOW: Duration = Duration::from_millis(120);
+const OPEN_COALESCE_DELAY: Duration = Duration::from_millis(50);
 
 /// How long an archive or a delete can be taken back from its toast.
 const UNDO_SECONDS: u32 = 6;
@@ -188,6 +192,9 @@ impl View {
 /// A list's threads, and for the Screener its waiting senders.
 type Part = (Vec<ThreadSummary>, Vec<PendingSender>);
 
+/// Visible virtualized list slots keyed by `GtkListItem` pointer, so in-place summary updates rebind live rows.
+type RowPool = Rc<RefCell<HashMap<usize, (glib::WeakRef<gtk::ListItem>, rows::ThreadRowWidgets)>>>;
+
 /// Folders a thread can be archived from or brought back to the Inbox from.
 fn is_movable(folder: &str) -> bool {
     matches!(folder, "inbox" | "archive")
@@ -196,6 +203,20 @@ fn is_movable(folder: &str) -> bool {
 struct Seen {
     inbox: HashMap<String, i64>,
     screener: HashSet<String>,
+}
+
+/// Everything `html::thread` depends on for the conversation on show; if none of it changed,
+/// the WebView keeps its page and scroll position without reloading.
+#[derive(PartialEq)]
+struct RenderKey {
+    thread_id: String,
+    starred: bool,
+    labels: Vec<Label>,
+    message_ids: Vec<String>,
+    remote_images: bool,
+    tokens: omui::Tokens,
+    radius: i32,
+    language: String,
 }
 
 pub struct Ui {
@@ -228,6 +249,12 @@ pub struct Ui {
     senders: RefCell<Vec<PendingSender>>,
     screener_threads: RefCell<Vec<ThreadSummary>>,
     current: RefCell<Option<ThreadDetail>>,
+    /// Recently opened conversations (newest at the back), reused when the list summary's `last_at` and
+    /// `message_count` still match.
+    thread_cache: RefCell<VecDeque<ThreadDetail>>,
+    last_render: RefCell<Option<RenderKey>>,
+    last_open_at: Cell<Option<Instant>>,
+    open_timer: RefCell<Option<glib::SourceId>>,
     /// The user's labels as last heard, with their counts, and the one whose conversations are on show (View::Label).
     labels: RefCell<Vec<Label>>,
     label: RefCell<Option<Label>>,
@@ -261,7 +288,12 @@ pub struct Ui {
     sidebar: gtk::Box,
     paned: gtk::Paned,
     compact: Cell<Option<bool>>,
-    list: gtk::ListBox,
+    thread_store: gio::ListStore,
+    thread_selection: gtk::SingleSelection,
+    list_view: gtk::ListView,
+    list_ctx: Rc<RefCell<rows::ListRenderCtx>>,
+    row_pool: RowPool,
+    screener_list: gtk::ListBox,
     scroller: gtk::ScrolledWindow,
     /// What the list's place says while it has no rows ("Loading…", "Inbox zero."), written again after a switch of
     /// language, as `title` and `subtitle` are.
@@ -303,7 +335,10 @@ impl Live {
         omui::i18n::on_change(&label, move || {
             if let Some(label) = weak.upgrade() {
                 let text = write.borrow().clone();
-                label.set_label(&text());
+                let rendered = text();
+                if label.label().as_str() != rendered {
+                    label.set_label(&rendered);
+                }
             }
         });
         Self { label, text }
@@ -312,7 +347,10 @@ impl Live {
     /// Writes `text()` into the label, and again whenever the language changes.
     pub fn set(&self, text: impl Fn() -> String + 'static) {
         let text: Rc<dyn Fn() -> String> = Rc::new(text);
-        self.label.set_label(&text());
+        let rendered = text();
+        if self.label.label().as_str() != rendered {
+            self.label.set_label(&rendered);
+        }
         *self.text.borrow_mut() = text;
     }
 
@@ -565,9 +603,73 @@ impl Ui {
         trouble.add_css_class("trouble");
         trouble.set_visible(false);
         middle.append(&trouble);
-        let list = gtk::ListBox::new();
-        list.set_selection_mode(gtk::SelectionMode::Single);
-        list.add_css_class("threadlist");
+        let thread_store = gio::ListStore::new::<glib::BoxedAnyObject>();
+        let thread_selection = gtk::SingleSelection::builder()
+            .model(&thread_store)
+            .autoselect(false)
+            .can_unselect(true)
+            .selected(gtk::INVALID_LIST_POSITION)
+            .build();
+        let list_ctx = Rc::new(RefCell::new(rows::ListRenderCtx::default()));
+        let row_pool: RowPool = Rc::new(RefCell::new(HashMap::new()));
+        let factory = gtk::SignalListItemFactory::new();
+        {
+            let row_pool = row_pool.clone();
+            factory.connect_setup(move |_, item| {
+                let Some(list_item) = item.downcast_ref::<gtk::ListItem>() else {
+                    return;
+                };
+                let widgets = rows::ThreadRowWidgets::new();
+                list_item.set_child(Some(&widgets.body));
+                row_pool
+                    .borrow_mut()
+                    .insert(list_item.as_ptr() as usize, (list_item.downgrade(), widgets));
+            });
+        }
+        {
+            let row_pool = row_pool.clone();
+            let list_ctx = list_ctx.clone();
+            factory.connect_bind(move |_, item| {
+                let Some(list_item) = item.downcast_ref::<gtk::ListItem>() else {
+                    return;
+                };
+                let Some(obj) = list_item.item().and_downcast::<glib::BoxedAnyObject>() else {
+                    return;
+                };
+                let pool = row_pool.borrow();
+                if let Some((_, widgets)) = pool.get(&(list_item.as_ptr() as usize)) {
+                    let thread = obj.borrow::<ThreadSummary>();
+                    widgets.bind(&thread, &list_ctx.borrow());
+                }
+            });
+        }
+        {
+            let row_pool = row_pool.clone();
+            factory.connect_teardown(move |_, item| {
+                let Some(list_item) = item.downcast_ref::<gtk::ListItem>() else {
+                    return;
+                };
+                row_pool.borrow_mut().remove(&(list_item.as_ptr() as usize));
+                list_item.set_child(gtk::Widget::NONE);
+            });
+        }
+        let list_view = gtk::ListView::builder()
+            .model(&thread_selection)
+            .factory(&factory)
+            .single_click_activate(true)
+            .build();
+        list_view.add_css_class("threadlist");
+
+        let screener_list = gtk::ListBox::new();
+        screener_list.set_selection_mode(gtk::SelectionMode::Single);
+        screener_list.add_css_class("threadlist");
+        let screener_scroller = gtk::ScrolledWindow::builder()
+            .child(&screener_list)
+            .vexpand(true)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .build();
+        screener_scroller.add_css_class("threadlist");
+
         let empty = Live::new(
             gtk::Label::builder()
                 .wrap(true)
@@ -578,15 +680,16 @@ impl Ui {
         empty.label.add_css_class("empty");
         empty.label.set_valign(gtk::Align::Start);
         let scroller = gtk::ScrolledWindow::builder()
-            .child(&list)
+            .child(&list_view)
             .vexpand(true)
             .hscrollbar_policy(gtk::PolicyType::Never)
             .build();
         scroller.add_css_class("threadlist");
-        // ListBox::remove_all() also drops a placeholder, so the empty state is a stack page.
+        // Separate pages for the virtualized thread list, the Screener's sender cards, and the empty state.
         let list_stack = gtk::Stack::new();
         list_stack.set_vexpand(true);
         list_stack.add_named(&scroller, Some("list"));
+        list_stack.add_named(&screener_scroller, Some("screener"));
         list_stack.add_named(&empty.label, Some("empty"));
         middle.append(&list_stack);
 
@@ -722,6 +825,10 @@ impl Ui {
             senders: RefCell::new(Vec::new()),
             screener_threads: RefCell::new(Vec::new()),
             current: RefCell::new(None),
+            thread_cache: RefCell::new(VecDeque::with_capacity(THREAD_CACHE_CAP)),
+            last_render: RefCell::new(None),
+            last_open_at: Cell::new(None),
+            open_timer: RefCell::new(None),
             labels: RefCell::new(Vec::new()),
             label: RefCell::new(None),
             label_nav,
@@ -743,7 +850,12 @@ impl Ui {
             sidebar,
             paned,
             compact: Cell::new(None),
-            list,
+            thread_store,
+            thread_selection,
+            list_view,
+            list_ctx,
+            row_pool,
+            screener_list,
             scroller,
             empty,
             list_stack,
@@ -816,25 +928,38 @@ impl Ui {
             ui,
             move |_| labels::manage(&ui)
         ));
-        ui.list.connect_row_selected(clone!(
+        ui.thread_selection.connect_selected_notify(clone!(
             #[weak]
             ui,
-            move |_, row| {
-                if ui.suppress.get() {
+            move |sel| {
+                if ui.suppress.get() || ui.view.get() == View::Screener {
                     return;
                 }
-                if let Some(row) = row {
-                    ui.open_index(row.index() as usize);
+                let pos = sel.selected();
+                if pos != gtk::INVALID_LIST_POSITION {
+                    ui.open_index(pos as usize);
                 }
             }
         ));
         // A click on a draft opens it, as Enter does; the keyboard's j and k only move along the list.
-        ui.list.connect_row_activated(clone!(
+        ui.list_view.connect_activate(clone!(
+            #[weak]
+            ui,
+            move |_, pos| {
+                if ui.view.get() == View::Drafts {
+                    ui.open_draft(pos as usize);
+                }
+            }
+        ));
+        ui.screener_list.connect_row_selected(clone!(
             #[weak]
             ui,
             move |_, row| {
-                if ui.view.get() == View::Drafts {
-                    ui.open_draft(row.index() as usize);
+                if ui.suppress.get() || ui.view.get() != View::Screener {
+                    return;
+                }
+                if let Some(row) = row {
+                    ui.open_index(row.index() as usize);
                 }
             }
         ));
@@ -1015,6 +1140,9 @@ impl Ui {
             ui,
             move |_| {
                 ui.stop_polling();
+                if let Some(timer) = ui.open_timer.take() {
+                    timer.remove();
+                }
                 let waiting: Vec<Rc<Deleting>> = ui.deleting.borrow().clone();
                 for delete in &waiting {
                     ui.send_delete(delete);
@@ -1086,6 +1214,7 @@ impl Ui {
         on("<Shift>r", |ui| {
             // Everything the trouble line can report on is asked again, so that a line saying the window could not
             // check for mail goes as soon as it can, rather than at the next tick of the poll.
+            ui.thread_cache.borrow_mut().clear();
             ui.load_list(false);
             ui.last_poll.set(Some(Instant::now()));
             ui.check_new();
@@ -1108,10 +1237,15 @@ impl Ui {
     fn relabel(self: &Rc<Self>) {
         self.set_trouble_text();
         let counts = self.counts.borrow().clone();
-        self.show_counts(&counts);
+        self.show_counts(&counts, true);
         // The rows carry dates and "(no subject)"; a load under way builds them itself.
         if self.client.is_some() && !self.list_loading.get() {
-            self.rebuild_rows();
+            if self.view.get() == View::Screener {
+                self.rebuild_screener_rows(true);
+            } else {
+                self.list_ctx.borrow_mut().lang_gen += 1;
+                self.rebind_visible_rows();
+            }
         }
         self.render_current();
     }
@@ -1142,8 +1276,15 @@ impl Ui {
         }
         self.open_thread(id, false);
         // The row follows what is opening, here or when the list arrives.
-        if !self.list_loading.get() {
-            self.rebuild_rows();
+        if !self.list_loading.get() && self.view.get() != View::Screener {
+            let had_focus = self.list_view.focus_child().is_some() || self.list_view.has_focus();
+            let target = self
+                .threads
+                .borrow()
+                .iter()
+                .position(|t| t.id == id)
+                .map_or(gtk::INVALID_LIST_POSITION, |i| i as u32);
+            self.select_thread_pos(target, had_focus);
         }
     }
 
@@ -1161,14 +1302,16 @@ impl Ui {
 
     /// Says in the window that something done in the background failed, or with `None` that it works again.
     fn set_trouble(&self, trouble: Trouble, error: Option<String>) {
-        {
+        let changed = {
             let mut troubles = self.troubles.borrow_mut();
             match error {
-                Some(error) => troubles.insert(trouble, error),
-                None => troubles.remove(&trouble),
-            };
+                Some(error) => troubles.insert(trouble, error.clone()).as_deref() != Some(error.as_str()),
+                None => troubles.remove(&trouble).is_some(),
+            }
+        };
+        if changed {
+            self.set_trouble_text();
         }
-        self.set_trouble_text();
     }
 
     fn set_trouble_text(&self) {
@@ -1246,7 +1389,7 @@ impl Ui {
     fn set_view(self: &Rc<Self>, view: View) {
         self.view.set(view);
         self.select_nav(view);
-        if view != View::Search {
+        if view != View::Search && !self.search.text().is_empty() {
             self.search.set_text("");
         }
         match self.label.borrow().as_ref().filter(|_| view == View::Label) {
@@ -1284,7 +1427,6 @@ impl Ui {
             *self.semantic_base.borrow_mut() = self.threads.borrow().clone();
         }
         let candidates = self.semantic_base.borrow().clone();
-        let records: Vec<_> = candidates.iter().map(|thread| serde_json::json!({"id":thread.id,"title":thread.subject,"text":format!("{} {}",thread.sender().unwrap_or_default(),thread.snippet).chars().take(4000).collect::<String>()})).collect();
         let generation = self.list_gen.get() + 1;
         self.list_gen.set(generation);
         self.view.set(View::Search);
@@ -1297,24 +1439,35 @@ impl Ui {
         let ui = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let worded = query.clone();
-            let ranked = gio::spawn_blocking(move || crate::recall_client::rank("cloudmail", &worded, &records, 20))
-                .await
-                .ok()
-                .flatten();
+            let outcome = gio::spawn_blocking(move || {
+                let records: Vec<_> = candidates
+                    .iter()
+                    .map(|thread| {
+                        let text: String = format!("{} {}", thread.sender_str().unwrap_or_default(), thread.snippet)
+                            .chars()
+                            .take(4000)
+                            .collect();
+                        serde_json::json!({"id": thread.id, "title": thread.subject, "text": text})
+                    })
+                    .collect();
+                let ranked = crate::recall_client::rank("cloudmail", &worded, &records, 20);
+                (ranked, candidates)
+            })
+            .await
+            .ok();
             let Some(ui) = ui.upgrade() else { return };
             if ui.list_gen.get() != generation {
                 return;
             }
-            match ranked {
-                Some(ids) => {
-                    *ui.threads.borrow_mut() = ids
-                        .iter()
-                        .filter_map(|id| candidates.iter().find(|thread| &thread.id == id).cloned())
-                        .collect();
-                    ui.rebuild_rows();
+            match outcome {
+                Some((Some(ids), candidates)) => {
+                    let mut by_id: HashMap<String, ThreadSummary> =
+                        candidates.into_iter().map(|t| (t.id.clone(), t)).collect();
+                    *ui.threads.borrow_mut() = ids.iter().filter_map(|id| by_id.remove(id)).collect();
+                    ui.sync_threads_view();
                     ui.subtitle.set(|| tr("Semantic matches in loaded mail · local Recall"));
                 }
-                None => {
+                _ => {
                     ui.start_search(query);
                     ui.shell
                         .toast(&tr("Recall unavailable or warming up; using mail’s text search"));
@@ -1324,18 +1477,38 @@ impl Ui {
     }
 
     fn exit_search(self: &Rc<Self>) {
-        self.search.set_text("");
+        if !self.search.text().is_empty() {
+            self.search.set_text("");
+        }
         if self.view.get() == View::Search {
             self.set_view(self.before_search.get());
         }
         self.list_focus();
     }
 
+    fn focus_thread_row(&self, pos: u32) {
+        if pos != gtk::INVALID_LIST_POSITION && pos < self.thread_store.n_items() {
+            self.list_view.scroll_to(pos, gtk::ListScrollFlags::FOCUS, None);
+            if !self.list_view.has_focus() && self.list_view.focus_child().is_none() {
+                self.list_view.grab_focus();
+            }
+        }
+    }
+
     fn list_focus(&self) {
-        match self.list.selected_row() {
-            Some(row) => row.grab_focus(),
-            None => self.list.grab_focus(),
-        };
+        if self.view.get() == View::Screener {
+            match self.screener_list.selected_row() {
+                Some(row) => row.grab_focus(),
+                None => self.screener_list.grab_focus(),
+            };
+        } else {
+            let pos = self.thread_selection.selected();
+            if pos != gtk::INVALID_LIST_POSITION && pos < self.thread_store.n_items() {
+                self.focus_thread_row(pos);
+            } else {
+                self.list_view.grab_focus();
+            }
+        }
     }
 
     fn load_list(self: &Rc<Self>, soft: bool) {
@@ -1351,7 +1524,11 @@ impl Ui {
             self.empty.set(|| tr("Loading…"));
             self.list_stack.set_visible_child_name("empty");
             self.suppress.set(true);
-            self.list.remove_all();
+            if view == View::Screener {
+                self.screener_list.remove_all();
+            } else {
+                self.thread_store.remove_all();
+            }
             self.suppress.set(false);
         }
         let query = self.query.borrow().clone();
@@ -1362,7 +1539,12 @@ impl Ui {
                     return Ok((client.search_threads(&refined)?, Vec::new(), None));
                 }
                 match view {
-                    View::Screener => Ok((client.threads("screener", None, None, 200)?, client.screener()?, None)),
+                    View::Screener => std::thread::scope(|s| {
+                        let senders = s.spawn(|| client.screener());
+                        let threads = client.threads("screener", None, None, 200);
+                        let senders = senders.join().map_err(|_| "background task crashed".to_string())?;
+                        Ok((threads?, senders?, None))
+                    }),
                     View::Search => Ok((client.threads("inbox", Some(&query), None, PAGE)?, Vec::new(), None)),
                     View::Drafts => match client.drafts() {
                         Ok(drafts) => Ok((drafts.iter().map(Saved::summary).collect(), Vec::new(), None)),
@@ -1388,8 +1570,11 @@ impl Ui {
                             ui.list_loading.set(false);
                             ui.oldest.set(threads.last().map(|t| t.last_at));
                             if view == View::Screener {
+                                let senders_changed = !soft || *ui.senders.borrow() != senders;
                                 *ui.screener_threads.borrow_mut() = threads;
                                 *ui.senders.borrow_mut() = senders;
+                                ui.set_trouble(Trouble::List, outdated);
+                                ui.rebuild_screener_rows(senders_changed);
                             } else {
                                 // Drafts come whole, not a page at a time.
                                 ui.exhausted.set(view == View::Drafts || threads.len() < PAGE as usize);
@@ -1398,9 +1583,9 @@ impl Ui {
                                 let deleting = ui.deleting.borrow();
                                 threads.retain(|t| !deleting.iter().any(|d| d.id == t.id));
                                 *ui.threads.borrow_mut() = threads;
+                                ui.set_trouble(Trouble::List, outdated);
+                                ui.sync_threads_view();
                             }
-                            ui.set_trouble(Trouble::List, outdated);
-                            ui.rebuild_rows();
                         }
                         Err(e) => {
                             ui.list_loading.set(false);
@@ -1455,12 +1640,20 @@ impl Ui {
                             if let Some(last) = more.last() {
                                 ui.oldest.set(Some(last.last_at));
                             }
-                            let known: HashSet<String> = ui.threads.borrow().iter().map(|t| t.id.clone()).collect();
-                            let sent = view == View::Sent;
-                            let default_email = ui.default_email();
-                            for t in more.into_iter().filter(|t| !known.contains(&t.id)) {
-                                ui.list.append(&rows::thread_row(&t, sent, default_email.as_deref()));
-                                ui.threads.borrow_mut().push(t);
+                            let mut threads = ui.threads.borrow_mut();
+                            let known: HashSet<&str> = threads.iter().map(|t| t.id.as_str()).collect();
+                            let mut added: Vec<ThreadSummary> =
+                                more.into_iter().filter(|t| !known.contains(t.id.as_str())).collect();
+                            drop(known);
+                            if !added.is_empty() {
+                                let objs: Vec<glib::BoxedAnyObject> =
+                                    added.iter().cloned().map(glib::BoxedAnyObject::new).collect();
+                                let pos = ui.thread_store.n_items();
+                                threads.append(&mut added);
+                                drop(threads);
+                                ui.thread_store.splice(pos, 0, &objs);
+                            } else {
+                                drop(threads);
                             }
                             ui.update_subtitle();
                         }
@@ -1471,12 +1664,58 @@ impl Ui {
         );
     }
 
-    fn rebuild_rows(self: &Rc<Self>) {
-        if self.client.is_none() {
-            return;
+    fn sync_list_ctx(&self) -> bool {
+        let view = self.view.get();
+        let drafts = view == View::Drafts;
+        // Mail you wrote is headed by whom it is to; the address it is from is no news.
+        let sent_view = view == View::Sent || drafts;
+        let default_email = self.default_email();
+        let mut ctx = self.list_ctx.borrow_mut();
+        let changed = ctx.drafts != drafts || ctx.sent_view != sent_view || ctx.default_email != default_email;
+        ctx.drafts = drafts;
+        ctx.sent_view = sent_view;
+        ctx.default_email = default_email;
+        changed
+    }
+
+    fn rebind_visible_rows(&self) {
+        let ctx = self.list_ctx.borrow();
+        let pool = self.row_pool.borrow();
+        for (item_ref, widgets) in pool.values() {
+            let Some(list_item) = item_ref.upgrade() else { continue };
+            let Some(obj) = list_item.item().and_downcast::<glib::BoxedAnyObject>() else {
+                continue;
+            };
+            let thread = obj.borrow::<ThreadSummary>();
+            widgets.bind(&thread, &ctx);
         }
-        let keep = self
-            .opening
+    }
+
+    fn rebind_row_at(&self, idx: usize) {
+        let pos = idx as u32;
+        let ctx = self.list_ctx.borrow();
+        let pool = self.row_pool.borrow();
+        for (item_ref, widgets) in pool.values() {
+            let Some(list_item) = item_ref.upgrade() else { continue };
+            if list_item.position() == pos {
+                if let Some(obj) = list_item.item().and_downcast::<glib::BoxedAnyObject>() {
+                    let thread = obj.borrow::<ThreadSummary>();
+                    widgets.bind(&thread, &ctx);
+                }
+                break;
+            }
+        }
+    }
+
+    /// Updates `thread_store` in place against `new_threads`: mutates changed rows in place (avoiding
+    /// `GtkSingleSelection` deselection), prepends newly arrived top items without shifting the rest, and splices
+    /// only the differing middle slice.
+    fn sync_thread_store(&self, new_threads: &[ThreadSummary]) {
+        sync_store(&self.thread_store, new_threads, |idx| self.rebind_row_at(idx));
+    }
+
+    fn keep_id(&self) -> Option<String> {
+        self.opening
             .borrow()
             .clone()
             .or_else(|| self.current.borrow().as_ref().map(|d| d.thread.id.clone()))
@@ -1484,78 +1723,124 @@ impl Ui {
                 (self.view.get() == View::Drafts)
                     .then(|| self.selected_draft.borrow().clone())
                     .flatten()
-            });
-        let had_focus = self.list.focus_child().is_some();
-        self.empty.label.remove_css_class("error");
+            })
+    }
+
+    fn select_thread_pos(&self, target: u32, focus: bool) {
         self.suppress.set(true);
-        self.list.remove_all();
-        let mut select = None;
-        if self.view.get() == View::Screener {
-            let screener_threads = self.screener_threads.borrow();
-            for (i, s) in self.senders.borrow().iter().enumerate() {
-                let r = rows::sender_row(s);
-                let key = s.email.clone();
-                r.approve.connect_clicked(clone!(
-                    #[weak(rename_to = ui)]
-                    self,
-                    #[strong]
-                    key,
-                    move |_| ui.decide(&key, "approved")
-                ));
-                r.block.connect_clicked(clone!(
-                    #[weak(rename_to = ui)]
-                    self,
-                    #[strong]
-                    key,
-                    move |_| ui.decide(&key, "blocked")
-                ));
-                self.list.append(&r.row);
-                let latest = latest_thread_for(&screener_threads, &s.email);
-                if keep.is_some() && latest.map(|t| &t.id) == keep.as_ref() {
-                    select = Some(i);
-                }
-            }
-            self.empty
-                .set(|| tr("The Screener is empty.\n\nNew senders show up here first."));
-        } else {
-            let drafts = self.view.get() == View::Drafts;
-            // Mail you wrote is headed by whom it is to; the address it is from is no news.
-            let sent = self.view.get() == View::Sent || drafts;
-            let default_email = self.default_email();
-            for (i, t) in self.threads.borrow().iter().enumerate() {
-                if drafts && t.from.is_none() {
-                    let nobody = Address {
-                        name: Some(tr("(no recipient yet)")),
-                        email: String::new(),
-                    };
-                    let t = ThreadSummary {
-                        from: Some(nobody),
-                        ..t.clone()
-                    };
-                    self.list.append(&rows::thread_row(&t, sent, default_email.as_deref()));
-                } else {
-                    self.list.append(&rows::thread_row(t, sent, default_email.as_deref()));
-                }
-                if keep.as_deref() == Some(t.id.as_str()) {
-                    select = Some(i);
-                }
-            }
-            let text: fn() -> String = match self.view.get() {
-                View::Inbox => || tr("Inbox zero.\n\nNothing needs you right now.\nPress c or Compose to write."),
-                View::Search => || tr("No matches."),
-                View::Starred => || tr("Nothing starred.\n\nPress s to star the conversation you are reading."),
-                View::Label => || tr("Nothing has this label.\n\nPress l to label the conversation you are reading."),
-                View::Drafts => || {
-                    tr(
-                        "No drafts.\n\nA message you save instead of sending waits here.\nEnter opens one to change or send it.",
-                    )
-                },
-                _ => || tr("Nothing here."),
-            };
-            self.empty.set(text);
+        if self.thread_selection.selected() != target {
+            self.thread_selection.set_selected(target);
         }
-        if let Some(row) = select.and_then(|i| self.list.row_at_index(i as i32)) {
-            self.list.select_row(Some(&row));
+        self.suppress.set(false);
+        if focus {
+            self.focus_thread_row(target);
+        }
+    }
+
+    fn set_empty_message(&self) {
+        let text: fn() -> String = match self.view.get() {
+            View::Screener => || tr("The Screener is empty.\n\nNew senders show up here first."),
+            View::Inbox => || tr("Inbox zero.\n\nNothing needs you right now.\nPress c or Compose to write."),
+            View::Search => || tr("No matches."),
+            View::Starred => || tr("Nothing starred.\n\nPress s to star the conversation you are reading."),
+            View::Label => || tr("Nothing has this label.\n\nPress l to label the conversation you are reading."),
+            View::Drafts => || {
+                tr(
+                    "No drafts.\n\nA message you save instead of sending waits here.\nEnter opens one to change or send it.",
+                )
+            },
+            _ => || tr("Nothing here."),
+        };
+        self.empty.set(text);
+    }
+
+    fn sync_threads_view(&self) {
+        if self.client.is_none() {
+            return;
+        }
+        let keep = self.keep_id();
+        let had_focus = self.list_view.focus_child().is_some() || self.list_view.has_focus();
+        self.empty.label.remove_css_class("error");
+        let ctx_changed = self.sync_list_ctx();
+        self.suppress.set(true);
+        let target = {
+            let threads = self.threads.borrow();
+            self.sync_thread_store(&threads);
+            keep.as_deref()
+                .and_then(|id| threads.iter().position(|t| t.id == id))
+                .map_or(gtk::INVALID_LIST_POSITION, |i| i as u32)
+        };
+        if ctx_changed {
+            self.rebind_visible_rows();
+        }
+        if self.thread_selection.selected() != target {
+            self.thread_selection.set_selected(target);
+        }
+        self.suppress.set(false);
+        self.set_empty_message();
+        self.update_subtitle();
+        if had_focus {
+            self.focus_thread_row(target);
+        }
+    }
+
+    fn rebuild_screener_rows(self: &Rc<Self>, force: bool) {
+        if self.client.is_none() {
+            return;
+        }
+        self.empty.label.remove_css_class("error");
+        self.set_empty_message();
+        if !force {
+            self.update_subtitle();
+            return;
+        }
+        let keep = self.keep_id();
+        let had_focus = self.screener_list.focus_child().is_some();
+        self.suppress.set(true);
+        self.screener_list.remove_all();
+        let mut select = None;
+        let screener_threads = self.screener_threads.borrow();
+        let mut latest_by_sender: HashMap<String, &ThreadSummary> = HashMap::new();
+        for t in screener_threads.iter() {
+            if let Some(from) = &t.from {
+                let key = from.email.to_ascii_lowercase();
+                latest_by_sender
+                    .entry(key)
+                    .and_modify(|cur| {
+                        if t.last_at > cur.last_at {
+                            *cur = t;
+                        }
+                    })
+                    .or_insert(t);
+            }
+        }
+        for (i, s) in self.senders.borrow().iter().enumerate() {
+            let r = rows::sender_row(s);
+            let key = s.email.clone();
+            r.approve.connect_clicked(clone!(
+                #[weak(rename_to = ui)]
+                self,
+                #[strong]
+                key,
+                move |_| ui.decide(&key, "approved")
+            ));
+            r.block.connect_clicked(clone!(
+                #[weak(rename_to = ui)]
+                self,
+                #[strong]
+                key,
+                move |_| ui.decide(&key, "blocked")
+            ));
+            self.screener_list.append(&r.row);
+            if keep.is_some() {
+                let latest = latest_by_sender.get(&s.email.to_ascii_lowercase()).copied();
+                if latest.map(|t| &t.id) == keep.as_ref() {
+                    select = Some(i);
+                }
+            }
+        }
+        if let Some(row) = select.and_then(|i| self.screener_list.row_at_index(i as i32)) {
+            self.screener_list.select_row(Some(&row));
             if had_focus {
                 row.grab_focus();
             }
@@ -1565,12 +1850,20 @@ impl Ui {
     }
 
     fn sync_empty(&self) {
-        let page = if self.list.row_at_index(0).is_some() {
+        let page = if self.view.get() == View::Screener {
+            if self.screener_list.row_at_index(0).is_some() {
+                "screener"
+            } else {
+                "empty"
+            }
+        } else if self.thread_store.n_items() > 0 {
             "list"
         } else {
             "empty"
         };
-        self.list_stack.set_visible_child_name(page);
+        if self.list_stack.visible_child_name().as_deref() != Some(page) {
+            self.list_stack.set_visible_child_name(page);
+        }
     }
 
     fn update_subtitle(&self) {
@@ -1590,9 +1883,62 @@ impl Ui {
     // ---- reading ----------------------------------------------------------
 
     fn clear_reader(&self) {
+        if let Some(timer) = self.open_timer.take() {
+            timer.remove();
+        }
         self.open_gen.set(self.open_gen.get() + 1);
+        *self.opening.borrow_mut() = None;
         *self.current.borrow_mut() = None;
-        self.reader_stack.set_visible_child_name("empty");
+        *self.last_render.borrow_mut() = None;
+        if self.reader_stack.visible_child_name().as_deref() != Some("empty") {
+            self.reader_stack.set_visible_child_name("empty");
+        }
+    }
+
+    fn cache_put(&self, detail: ThreadDetail) {
+        let mut cache = self.thread_cache.borrow_mut();
+        if let Some(pos) = cache.iter().position(|d| d.thread.id == detail.thread.id) {
+            cache.remove(pos);
+        }
+        if cache.len() >= THREAD_CACHE_CAP {
+            cache.pop_front();
+        }
+        cache.push_back(detail);
+    }
+
+    /// Returns a cached conversation if the active list still has its summary with the same `last_at` and
+    /// `message_count`, refreshing the cached summary metadata from the list so soft-refresh edits stay current.
+    fn cache_get(&self, id: &str) -> Option<ThreadDetail> {
+        let summary = if self.view.get() == View::Screener {
+            self.screener_threads.borrow().iter().find(|t| t.id == id).cloned()
+        } else {
+            self.threads.borrow().iter().find(|t| t.id == id).cloned()
+        }?;
+        let mut cache = self.thread_cache.borrow_mut();
+        let pos = cache.iter().position(|d| d.thread.id == id)?;
+        let fresh = {
+            let cached = &cache[pos];
+            cached.thread.last_at == summary.last_at && cached.thread.message_count == summary.message_count
+        };
+        if !fresh {
+            cache.remove(pos);
+            return None;
+        }
+        let mut detail = cache.remove(pos)?;
+        detail.thread = summary;
+        cache.push_back(detail.clone());
+        Some(detail)
+    }
+
+    fn cache_update_summary(&self, id: &str, change: impl Fn(&mut ThreadSummary)) {
+        let mut cache = self.thread_cache.borrow_mut();
+        if let Some(d) = cache.iter_mut().find(|d| d.thread.id == id) {
+            change(&mut d.thread);
+        }
+    }
+
+    fn cache_remove(&self, id: &str) {
+        self.thread_cache.borrow_mut().retain(|d| d.thread.id != id);
     }
 
     fn open_index(self: &Rc<Self>, idx: usize) {
@@ -1616,6 +1962,9 @@ impl Ui {
     }
 
     fn open_thread(self: &Rc<Self>, id: &str, force: bool) {
+        if let Some(timer) = self.open_timer.take() {
+            timer.remove();
+        }
         // Every open supersedes any load still in flight, including a quick j-then-k back to the
         // thread already shown; otherwise the late response would replace it under the highlight.
         let generation = self.open_gen.get() + 1;
@@ -1624,9 +1973,43 @@ impl Ui {
             *self.opening.borrow_mut() = None;
             return;
         }
+        if !force && let Some(detail) = self.cache_get(id) {
+            *self.opening.borrow_mut() = None;
+            self.last_open_at.set(Some(Instant::now()));
+            self.present_thread(detail);
+            return;
+        }
         let Some(client) = self.client.clone() else { return };
         *self.opening.borrow_mut() = Some(id.to_string());
+        let now = Instant::now();
+        let rapid = !force
+            && self
+                .last_open_at
+                .get()
+                .is_some_and(|prev| now.duration_since(prev) < OPEN_RAPID_WINDOW);
+        self.last_open_at.set(Some(now));
         let id = id.to_string();
+        if rapid {
+            let timer = glib::timeout_add_local_once(
+                OPEN_COALESCE_DELAY,
+                clone!(
+                    #[weak(rename_to = ui)]
+                    self,
+                    move || {
+                        ui.open_timer.borrow_mut().take();
+                        if ui.open_gen.get() == generation {
+                            ui.fetch_thread(client, id, generation, false);
+                        }
+                    }
+                ),
+            );
+            *self.open_timer.borrow_mut() = Some(timer);
+        } else {
+            self.fetch_thread(client, id, generation, force);
+        }
+    }
+
+    fn fetch_thread(self: &Rc<Self>, client: Client, id: String, generation: u64, force: bool) {
         util::run(
             move || client.thread(&id),
             clone!(
@@ -1639,27 +2022,30 @@ impl Ui {
                     *ui.opening.borrow_mut() = None;
                     match result {
                         Ok(detail) => {
-                            let unread = detail.thread.unread;
-                            let id = detail.thread.id.clone();
-                            *ui.current.borrow_mut() = Some(detail);
-                            ui.render_current();
-                            // A thread still waiting in the Screener stays unread until its sender is let in,
-                            // whether it was opened from there or by its ID (`cloudmail open`).
-                            let waiting = ui.view.get() == View::Screener
-                                || ui
-                                    .current
-                                    .borrow()
-                                    .as_ref()
-                                    .is_some_and(|d| d.thread.folder == "screener");
-                            if unread && !waiting {
-                                ui.set_unread(&id, false);
+                            if force {
+                                *ui.last_render.borrow_mut() = None;
                             }
+                            ui.cache_put(detail.clone());
+                            ui.present_thread(detail);
                         }
                         Err(e) => ui.shell.toast(&omui::tr!("Couldn't open conversation: {}", e)),
                     }
                 }
             ),
         );
+    }
+
+    fn present_thread(self: &Rc<Self>, detail: ThreadDetail) {
+        let unread = detail.thread.unread;
+        let id = detail.thread.id.clone();
+        let waiting = self.view.get() == View::Screener || detail.thread.folder == "screener";
+        *self.current.borrow_mut() = Some(detail);
+        self.render_current();
+        // A thread still waiting in the Screener stays unread until its sender is let in,
+        // whether it was opened from there or by its ID (`cloudmail open`).
+        if unread && !waiting {
+            self.set_unread(&id, false);
+        }
     }
 
     /// Opens the draft in row `idx` of Drafts in a compose window, where it is changed, sent or discarded; the
@@ -1760,9 +2146,7 @@ impl Ui {
         );
     }
 
-    fn render_current(&self) {
-        let current = self.current.borrow();
-        let Some(detail) = current.as_ref() else { return };
+    fn sync_reader_bar(&self, detail: &ThreadDetail) {
         let subject = util::subject_or_placeholder(&detail.thread.subject);
         // The full subject heads the message pane; the toolbar keeps only its buttons.
         self.reader_subject.set_tooltip_text(Some(&subject));
@@ -1772,6 +2156,12 @@ impl Ui {
         self.star_btn.set_visible(!detail.thread.starred);
         self.unstar_btn.set_visible(detail.thread.starred);
         self.forward_all_btn.set_visible(detail.messages.len() > 1);
+    }
+
+    fn render_current(&self) {
+        let current = self.current.borrow();
+        let Some(detail) = current.as_ref() else { return };
+        self.sync_reader_bar(detail);
         // Consent covers the messages that were on screen when L was pressed; moving to another
         // thread ends it, and a message that arrived since stays blocked until L is pressed again.
         if self
@@ -1787,10 +2177,29 @@ impl Ui {
             .borrow()
             .as_ref()
             .is_some_and(|(_, allowed)| detail.messages.iter().all(|m| allowed.contains(&m.id)));
+        let toks = tokens();
         let radius = omui::Theme::get().map_or(0, |theme| theme.radius());
-        let html = html::thread(detail, &tokens(), radius, images);
+        let key = RenderKey {
+            thread_id: detail.thread.id.clone(),
+            starred: detail.thread.starred,
+            labels: detail.thread.labels.clone(),
+            message_ids: detail.messages.iter().map(|m| m.id.clone()).collect(),
+            remote_images: images,
+            tokens: toks,
+            radius,
+            language: omui::i18n::language(),
+        };
+        if self.last_render.borrow().as_ref() == Some(&key)
+            && self.reader_stack.visible_child_name().as_deref() == Some("thread")
+        {
+            return;
+        }
+        let html = html::thread(detail, &key.tokens, radius, images);
+        *self.last_render.borrow_mut() = Some(key);
         self.webview.load_html(&html, Some("about:blank"));
-        self.reader_stack.set_visible_child_name("thread");
+        if self.reader_stack.visible_child_name().as_deref() != Some("thread") {
+            self.reader_stack.set_visible_child_name("thread");
+        }
     }
 
     fn load_images(&self) {
@@ -1878,49 +2287,88 @@ impl Ui {
     // ---- actions ----------------------------------------------------------
 
     fn selected_index(&self) -> Option<usize> {
-        self.list.selected_row().map(|r| r.index() as usize)
+        if self.view.get() == View::Screener {
+            self.screener_list.selected_row().map(|r| r.index() as usize)
+        } else {
+            let pos = self.thread_selection.selected();
+            (pos != gtk::INVALID_LIST_POSITION).then_some(pos as usize)
+        }
     }
 
     fn move_selection(&self, delta: i32) {
-        let count = if self.view.get() == View::Screener {
-            self.senders.borrow().len()
-        } else {
-            self.threads.borrow().len()
-        } as i32;
+        if self.view.get() == View::Screener {
+            let count = self.senders.borrow().len() as i32;
+            if count == 0 {
+                return;
+            }
+            let next = match self.selected_index() {
+                Some(i) => (i as i32 + delta).clamp(0, count - 1),
+                None => 0,
+            };
+            if let Some(row) = self.screener_list.row_at_index(next) {
+                self.screener_list.select_row(Some(&row));
+                row.grab_focus();
+            }
+            return;
+        }
+        let count = self.threads.borrow().len() as i32;
         if count == 0 {
             return;
         }
         let next = match self.selected_index() {
             Some(i) => (i as i32 + delta).clamp(0, count - 1),
             None => 0,
-        };
-        if let Some(row) = self.list.row_at_index(next) {
-            self.list.select_row(Some(&row));
-            row.grab_focus();
+        } as u32;
+        if self.thread_selection.selected() != next {
+            self.thread_selection.set_selected(next);
         }
+        self.focus_thread_row(next);
     }
 
     fn remove_row(self: &Rc<Self>, idx: usize) {
-        if let Some(row) = self.list.row_at_index(idx as i32) {
-            self.suppress.set(true);
-            self.list.remove(&row);
-            self.suppress.set(false);
-        }
-        let next = self
-            .list
-            .row_at_index(idx as i32)
-            .or_else(|| idx.checked_sub(1).and_then(|i| self.list.row_at_index(i as i32)));
-        match next {
-            Some(row) => {
-                self.list.select_row(Some(&row));
-                row.grab_focus();
+        if self.view.get() == View::Screener {
+            if let Some(row) = self.screener_list.row_at_index(idx as i32) {
+                self.suppress.set(true);
+                self.screener_list.remove(&row);
+                self.suppress.set(false);
             }
-            None => {
-                self.clear_reader();
-                self.list.grab_focus();
+            let next = self.screener_list.row_at_index(idx as i32).or_else(|| {
+                idx.checked_sub(1)
+                    .and_then(|i| self.screener_list.row_at_index(i as i32))
+            });
+            match next {
+                Some(row) => {
+                    self.screener_list.select_row(Some(&row));
+                    row.grab_focus();
+                }
+                None => {
+                    self.clear_reader();
+                    self.screener_list.grab_focus();
+                }
             }
+            self.update_subtitle();
+            return;
         }
+        self.suppress.set(true);
+        if (idx as u32) < self.thread_store.n_items() {
+            self.thread_store.remove(idx as u32);
+        }
+        let len = self.thread_store.n_items();
+        let next = if len == 0 {
+            gtk::INVALID_LIST_POSITION
+        } else {
+            (idx as u32).min(len - 1)
+        };
+        self.thread_selection.set_selected(next);
+        self.suppress.set(false);
         self.update_subtitle();
+        if next != gtk::INVALID_LIST_POSITION {
+            self.focus_thread_row(next);
+            self.open_index(next as usize);
+        } else {
+            self.clear_reader();
+            self.list_view.grab_focus();
+        }
     }
 
     /// Deletes the open conversation, after asking: it is deleted for good.
@@ -1972,11 +2420,11 @@ impl Ui {
             view: self.view.get(),
             left_view: true,
         });
-        if let Some(idx) = idx {
-            self.remove_row(idx);
-        }
         if self.current.borrow().as_ref().is_some_and(|d| d.thread.id == id) {
             self.clear_reader();
+        }
+        if let Some(idx) = idx {
+            self.remove_row(idx);
         }
         let text = tr("Deleted");
         let delete = Rc::new(Deleting {
@@ -2019,6 +2467,7 @@ impl Ui {
         if !self.settle_delete(delete) {
             return;
         }
+        self.cache_remove(&delete.id);
         let Some(client) = self.client.clone() else { return };
         let id = delete.id.clone();
         util::write(
@@ -2055,27 +2504,57 @@ impl Ui {
     fn put_back(self: &Rc<Self>, taken: &Taken) {
         let thread = &taken.thread;
         if taken.left_view {
-            {
+            let pos = {
                 let mut threads = self.threads.borrow_mut();
-                if !threads.iter().any(|t| t.id == thread.id) {
+                if let Some(existing) = threads.iter().position(|t| t.id == thread.id) {
+                    existing
+                } else {
                     let at = taken.index.min(threads.len());
                     threads.insert(at, thread.clone());
+                    self.suppress.set(true);
+                    self.thread_store
+                        .insert(at as u32, &glib::BoxedAnyObject::new(thread.clone()));
+                    self.suppress.set(false);
+                    at
                 }
-            }
-            self.rebuild_rows();
-            let index = self.threads.borrow().iter().position(|t| t.id == thread.id);
-            if let Some(row) = index.and_then(|i| self.list.row_at_index(i as i32)) {
-                self.list.select_row(Some(&row));
-                row.grab_focus();
-            }
+            };
+            self.update_subtitle();
+            self.select_thread_pos(pos as u32, true);
+            self.open_index(pos);
         } else {
-            for t in self.threads.borrow_mut().iter_mut().filter(|t| t.id == thread.id) {
-                t.folder = thread.folder.clone();
+            self.update_thread_folder(&thread.id, &thread.folder);
+        }
+    }
+
+    /// Updates a conversation's summary in `threads`, the virtualized `thread_store` (rebinding its visible row
+    /// when `rebind` is true), and `thread_cache`.
+    fn mutate_thread_summary(&self, id: &str, rebind: bool, change: impl Fn(&mut ThreadSummary)) {
+        let mut idx = None;
+        for (i, t) in self.threads.borrow_mut().iter_mut().enumerate() {
+            if t.id == id {
+                change(t);
+                idx = Some(i);
             }
-            if let Some(d) = self.current.borrow_mut().as_mut().filter(|d| d.thread.id == thread.id) {
-                d.thread.folder = thread.folder.clone();
+        }
+        if self.view.get() != View::Screener
+            && let Some(i) = idx
+            && let Some(obj) = self.thread_store.item(i as u32).and_downcast::<glib::BoxedAnyObject>()
+        {
+            change(&mut obj.borrow_mut::<ThreadSummary>());
+            if rebind {
+                self.rebind_row_at(i);
             }
-            self.render_current();
+        }
+        self.cache_update_summary(id, &change);
+    }
+
+    /// Updates a conversation's folder in place (e.g. archiving or undoing from Search/Starred/Label)
+    /// without reloading WebKit, since the rendered message body does not depend on the folder.
+    fn update_thread_folder(&self, id: &str, folder: &str) {
+        self.mutate_thread_summary(id, false, |t| t.folder = folder.to_string());
+        if let Some(d) = self.current.borrow_mut().as_mut().filter(|d| d.thread.id == id) {
+            d.thread.folder = folder.to_string();
+            self.sync_reader_bar(d);
         }
     }
 
@@ -2117,11 +2596,7 @@ impl Ui {
             self.clear_reader();
             self.remove_row(idx);
         } else {
-            self.threads.borrow_mut()[idx].folder = new_folder.to_string();
-            if let Some(d) = self.current.borrow_mut().as_mut().filter(|d| d.thread.id == id) {
-                d.thread.folder = new_folder.to_string();
-            }
-            self.render_current();
+            self.update_thread_folder(&id, new_folder);
         }
         let text = if folder == "archive" {
             tr("Archived")
@@ -2206,16 +2681,7 @@ impl Ui {
 
     fn set_unread(self: &Rc<Self>, id: &str, unread: bool) {
         let Some(client) = self.client.clone() else { return };
-        // The Screener's rows are senders, so only a thread list has a row to restyle.
-        if self.view.get() != View::Screener
-            && let Some(i) = self.threads.borrow().iter().position(|t| t.id == id)
-            && let Some(row) = self.list.row_at_index(i as i32)
-        {
-            rows::set_row_unread(&row, unread);
-        }
-        for t in self.threads.borrow_mut().iter_mut().filter(|t| t.id == id) {
-            t.unread = unread;
-        }
+        self.mutate_thread_summary(id, true, |t| t.unread = unread);
         if let Some(d) = self.current.borrow_mut().as_mut().filter(|d| d.thread.id == id) {
             d.thread.unread = unread;
         }
@@ -2394,10 +2860,11 @@ impl Ui {
 
     pub fn after_send(self: &Rc<Self>, thread_id: Option<&str>) {
         self.refresh_counts();
-        if let Some(thread_id) = thread_id
-            && self.current.borrow().as_ref().is_some_and(|d| d.thread.id == thread_id)
-        {
-            self.open_thread(thread_id, true);
+        if let Some(thread_id) = thread_id {
+            self.cache_remove(thread_id);
+            if self.current.borrow().as_ref().is_some_and(|d| d.thread.id == thread_id) {
+                self.open_thread(thread_id, true);
+            }
         }
         // The list on show again: Sent and the Inbox have the message, and a sent draft marks nothing any more.
         self.drafts_changed();
@@ -2415,8 +2882,8 @@ impl Ui {
                         ui.set_trouble(Trouble::Addresses, None);
                         *ui.identities.borrow_mut() = Some(ids);
                         // A load still in flight will build its rows with the identities in place.
-                        if ui.view.get() != View::Screener && !ui.list_loading.get() {
-                            ui.rebuild_rows();
+                        if ui.view.get() != View::Screener && !ui.list_loading.get() && ui.sync_list_ctx() {
+                            ui.rebind_visible_rows();
                         }
                     }
                     // Without them a reply cannot pick the address it came to, and From is empty.
@@ -2430,7 +2897,7 @@ impl Ui {
 
     fn refresh_counts(self: &Rc<Self>) {
         let Some(client) = self.client.clone() else {
-            self.show_counts(&Default::default());
+            self.show_counts(&Default::default(), false);
             return;
         };
         util::run(
@@ -2441,7 +2908,7 @@ impl Ui {
                 move |result: Result<crate::api::Counts, String>| match result {
                     Ok(c) => {
                         ui.set_trouble(Trouble::Counts, None);
-                        ui.show_counts(&c);
+                        ui.show_counts(&c, false);
                     }
                     // The badges keep their last numbers, which may no longer be right.
                     Err(e) => ui.set_trouble(Trouble::Counts, Some(e)),
@@ -2451,7 +2918,10 @@ impl Ui {
     }
 
     /// The badges and title, from the worker's counts.
-    fn show_counts(&self, c: &crate::api::Counts) {
+    fn show_counts(&self, c: &crate::api::Counts, force: bool) {
+        if !force && *self.counts.borrow() == *c {
+            return;
+        }
         *self.counts.borrow_mut() = c.clone();
         let set = |i: usize, n: i64| {
             self.badges[i].set_label(&omui::i18n::format_int(n));
@@ -2517,7 +2987,14 @@ impl Ui {
         self.refresh_counts();
         self.load_labels();
         util::run(
-            move || Ok::<_, cloudmail_api::Error>((client.threads("inbox", None, None, 25)?, client.screener()?)),
+            move || -> Result<Part, String> {
+                std::thread::scope(|s| {
+                    let screener = s.spawn(|| client.screener());
+                    let inbox = client.threads("inbox", None, None, 25);
+                    let screener = screener.join().map_err(|_| "background task crashed".to_string())?;
+                    Ok((inbox?, screener?))
+                })
+            },
             clone!(
                 #[weak(rename_to = ui)]
                 self,
@@ -2609,6 +3086,7 @@ impl Ui {
 
     /// A label was renamed, recoloured or deleted: the sidebar, the list's chips and the page on show follow.
     pub(super) fn labels_changed(self: &Rc<Self>) {
+        self.thread_cache.borrow_mut().clear();
         self.load_labels();
         if self.client.is_some() && !self.list_loading.get() {
             self.load_list(true);
@@ -2708,22 +3186,7 @@ impl Ui {
 
     /// Changes a thread in the list and on show, and draws its row and its page again.
     pub(super) fn update_thread(&self, id: &str, change: impl Fn(&mut ThreadSummary)) {
-        let index = self.threads.borrow().iter().position(|t| t.id == id);
-        for t in self.threads.borrow_mut().iter_mut().filter(|t| t.id == id) {
-            change(t);
-        }
-        if self.view.get() != View::Screener
-            && let Some(i) = index
-            && let Some(row) = self.list.row_at_index(i as i32)
-        {
-            let sent = matches!(self.view.get(), View::Sent);
-            let default_email = self.default_email();
-            let fresh = rows::thread_row(&self.threads.borrow()[i], sent, default_email.as_deref());
-            // The row stays, selected or not, with what the fresh one shows.
-            let child = fresh.child();
-            fresh.set_child(gtk::Widget::NONE);
-            row.set_child(child.as_ref());
-        }
+        self.mutate_thread_summary(id, true, &change);
         let shown = {
             let mut current = self.current.borrow_mut();
             match current.as_mut().filter(|d| d.thread.id == id) {
@@ -2871,6 +3334,90 @@ fn parse_search(query: &str) -> Option<SearchQuery> {
     }
     q.words = words.join(" ");
     (q.starred || q.label.is_some()).then_some(q)
+}
+
+fn update_if_same_id(
+    store: &gio::ListStore,
+    idx: usize,
+    target: &ThreadSummary,
+    on_update: &mut impl FnMut(usize),
+) -> bool {
+    let Some(obj) = store.item(idx as u32).and_downcast::<glib::BoxedAnyObject>() else {
+        return false;
+    };
+    if obj.borrow::<ThreadSummary>().id != target.id {
+        return false;
+    }
+    if *obj.borrow::<ThreadSummary>() != *target {
+        *obj.borrow_mut::<ThreadSummary>() = target.clone();
+        on_update(idx);
+    }
+    true
+}
+
+fn sync_store(store: &gio::ListStore, new_threads: &[ThreadSummary], mut on_update: impl FnMut(usize)) {
+    let old_len = store.n_items() as usize;
+    let new_len = new_threads.len();
+    if old_len == 0 {
+        if new_len > 0 {
+            let objs: Vec<glib::BoxedAnyObject> = new_threads.iter().cloned().map(glib::BoxedAnyObject::new).collect();
+            store.splice(0, 0, &objs);
+        }
+        return;
+    }
+    if new_len == 0 {
+        store.remove_all();
+        return;
+    }
+
+    let first_old = store
+        .item(0)
+        .and_downcast::<glib::BoxedAnyObject>()
+        .map(|obj| obj.borrow::<ThreadSummary>().id.clone());
+    if let Some(first_old) = first_old
+        && first_old != new_threads[0].id
+        && let Some(prepend) = new_threads.iter().take(16).position(|t| t.id == first_old)
+    {
+        let objs: Vec<glib::BoxedAnyObject> = new_threads[..prepend]
+            .iter()
+            .cloned()
+            .map(glib::BoxedAnyObject::new)
+            .collect();
+        store.splice(0, 0, &objs);
+    }
+
+    let old_len = store.n_items() as usize;
+    let mut prefix = 0usize;
+    let min_len = old_len.min(new_len);
+    while prefix < min_len && update_if_same_id(store, prefix, &new_threads[prefix], &mut on_update) {
+        prefix += 1;
+    }
+
+    let mut suffix = 0usize;
+    let rem_old = old_len - prefix;
+    let rem_new = new_len - prefix;
+    let max_suffix = rem_old.min(rem_new);
+    while suffix < max_suffix
+        && update_if_same_id(
+            store,
+            old_len - 1 - suffix,
+            &new_threads[new_len - 1 - suffix],
+            &mut on_update,
+        )
+    {
+        suffix += 1;
+    }
+
+    let remove_n = rem_old - suffix;
+    let add_n = rem_new - suffix;
+    if remove_n > 0 || add_n > 0 {
+        let objs: Vec<glib::BoxedAnyObject> = new_threads[prefix..prefix + add_n]
+            .iter()
+            .cloned()
+            .map(glib::BoxedAnyObject::new)
+            .collect();
+        store.splice(prefix as u32, remove_n as u32, &objs);
+    }
 }
 
 fn latest_thread_for<'a>(threads: &'a [ThreadSummary], email: &str) -> Option<&'a ThreadSummary> {
@@ -3021,5 +3568,82 @@ mod tests {
         assert_eq!(attachment_file_name(r"a\b/c.txt"), "a_b_c.txt");
         assert_eq!(attachment_file_name(" .. "), "attachment");
         assert_eq!(attachment_file_name(" . "), "attachment");
+    }
+
+    #[test]
+    fn thread_store_diff_preserves_and_updates_items() {
+        let make = |id: &str, subject: &str, unread: bool| ThreadSummary {
+            id: id.into(),
+            subject: subject.into(),
+            unread,
+            ..Default::default()
+        };
+        let ids = |store: &gio::ListStore| -> Vec<(String, String, bool)> {
+            (0..store.n_items())
+                .map(|i| {
+                    let obj = store.item(i).and_downcast::<glib::BoxedAnyObject>().unwrap();
+                    let t = obj.borrow::<ThreadSummary>();
+                    (t.id.clone(), t.subject.clone(), t.unread)
+                })
+                .collect()
+        };
+
+        let store = gio::ListStore::new::<glib::BoxedAnyObject>();
+        let splices = Rc::new(Cell::new(0usize));
+        {
+            let splices = splices.clone();
+            store.connect_items_changed(move |_, _, _, _| splices.set(splices.get() + 1));
+        }
+
+        // Initial populate: 1 splice.
+        let v1 = vec![
+            make("t1", "One", true),
+            make("t2", "Two", false),
+            make("t3", "Three", true),
+        ];
+        let mut updates = Vec::new();
+        sync_store(&store, &v1, |i| updates.push(i));
+        assert_eq!(splices.get(), 1);
+        assert!(updates.is_empty());
+        assert_eq!(ids(&store).len(), 3);
+
+        // Unchanged refresh: 0 splices, 0 updates.
+        sync_store(&store, &v1, |i| updates.push(i));
+        assert_eq!(splices.get(), 1);
+        assert!(updates.is_empty());
+
+        // In-place field mutation on middle row: 0 splices, 1 update.
+        let mut v2 = v1.clone();
+        v2[1].unread = true;
+        v2[1].subject = "Two!".into();
+        sync_store(&store, &v2, |i| updates.push(i));
+        assert_eq!(splices.get(), 1);
+        assert_eq!(updates, vec![1]);
+        assert_eq!(ids(&store)[1], ("t2".into(), "Two!".into(), true));
+
+        // Prepend new item at top + drop last (sliding Inbox page): 2 minimal splices, middle items intact.
+        updates.clear();
+        let v3 = vec![make("t0", "Zero", true), v2[0].clone(), v2[1].clone()];
+        sync_store(&store, &v3, |i| updates.push(i));
+        assert_eq!(
+            ids(&store),
+            vec![
+                ("t0".into(), "Zero".into(), true),
+                ("t1".into(), "One".into(), true),
+                ("t2".into(), "Two!".into(), true),
+            ]
+        );
+
+        // Remove middle item: 1 splice.
+        let v4 = vec![v3[0].clone(), v3[2].clone()];
+        sync_store(&store, &v4, |i| updates.push(i));
+        assert_eq!(
+            ids(&store),
+            vec![("t0".into(), "Zero".into(), true), ("t2".into(), "Two!".into(), true),]
+        );
+
+        // Empty list clears cleanly.
+        sync_store(&store, &[], |i| updates.push(i));
+        assert_eq!(store.n_items(), 0);
     }
 }

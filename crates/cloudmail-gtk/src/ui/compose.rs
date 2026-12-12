@@ -478,8 +478,7 @@ fn request(c: &Compose) -> SendRequest {
 /// otherwise than the worker keeps it stays as it is there. But for Bcc, always sent as the window shows it, the one
 /// list a recipient never sees: whatever the draft held (a draft kept on disk before the window showed Bcc, a change
 /// made elsewhere since), the message goes to no one the window did not show.
-fn changes(c: &Compose) -> DraftEdit {
-    let now = fields(c);
+fn changes_from(c: &Compose, now: &[String; 5]) -> DraftEdit {
     let was = c.initial.borrow();
     let changed = |i: usize| now[i].trim() != was[i].trim();
     DraftEdit {
@@ -495,6 +494,11 @@ fn changes(c: &Compose) -> DraftEdit {
             .then(|| c.kept.borrow().iter().map(|a| a.id.clone()).collect()),
         add: c.attachments.borrow().clone(),
     }
+}
+
+fn changes(c: &Compose) -> DraftEdit {
+    let now = fields(c);
+    changes_from(c, &now)
 }
 
 /// The draft in Drafts is now `saved`: what the window holds is what is kept there.
@@ -538,19 +542,33 @@ fn send_message(c: &Rc<Compose>, ui: &Rc<Ui>) {
         return;
     }
     let Some(client) = ui.client.clone() else { return };
-    let to = util::split_addresses(&c.to.text());
+    let now = fields(c);
+    let to = util::split_addresses(&now[0]);
     if to.is_empty() {
         c.error.set(|| tr("Add at least one recipient."));
         c.to.grab_focus();
         return;
     }
-    let text = body_text(c);
-    if text.trim().is_empty() {
+    if now[4].trim().is_empty() {
         c.error.set(|| tr("The message is empty."));
         return;
     }
-    let req = request(c);
-    let draft = c.remote.borrow().clone().map(|id| (id, changes(c)));
+    let work = match c.remote.borrow().clone() {
+        Some(id) => Err((id, changes_from(c, &now))),
+        None => {
+            let [_, cc, bcc, subject, text] = now;
+            Ok(SendRequest {
+                from: from_now(c),
+                to,
+                cc: util::split_addresses(&cc),
+                bcc: util::split_addresses(&bcc),
+                subject,
+                text,
+                reply_to_message_id: c.reply_to_message_id.clone(),
+                attachments: c.attachments.borrow().clone(),
+            })
+        }
+    };
     c.error.set_plain("");
     c.save_failed.set(false);
     c.sending.set(true);
@@ -560,9 +578,9 @@ fn send_message(c: &Rc<Compose>, ui: &Rc<Ui>) {
     // the app has been started again with a new one, or a failure would have nowhere to be said.
     util::write(
         move || {
-            Ok::<_, String>(match draft {
-                Some((id, edit)) => send_saved(&client, id, &edit),
-                None => (None, client.send(&req).map_err(|e| e.to_string())),
+            Ok::<_, String>(match work {
+                Err((id, edit)) => send_saved(&client, id, &edit),
+                Ok(req) => (None, client.send(&req).map_err(|e| e.to_string())),
             })
         },
         clone!(

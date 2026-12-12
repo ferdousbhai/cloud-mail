@@ -2,68 +2,103 @@
 //! warning, the note about remote images) are in the language of the moment, and the page reads the way the
 //! language does; the messages themselves are shown as they came, each in the direction of its own text.
 
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::collections::hash_map::DefaultHasher;
+use std::fmt::Write as _;
+use std::hash::{Hash, Hasher};
+
 use omui::tr;
 
 use crate::api::{Address, Message, ThreadDetail};
 use crate::format::{long_time, size};
-use crate::util::{escape_html, format_addresses, html_to_text, subject_or_placeholder};
+use crate::util::{escape_html, escape_html_into, format_addresses, subject_or_placeholder};
 
 pub const ATTACHMENT_SCHEME: &str = "cloudmail-attachment:";
 
-/// `radius` is the theme's rounding (`Theme::radius`), which the page's cards and tags take as the window's own do.
-pub fn thread(detail: &ThreadDetail, t: &omui::Tokens, radius: i32, remote_images: bool) -> String {
-    let img_src = if remote_images { "data: https: http:" } else { "data:" };
-    let last = detail.messages.len().saturating_sub(1);
-    let mut body = String::new();
-    let mut blocked_remote = false;
-    for (i, m) in detail.messages.iter().enumerate() {
-        let open = i == last || (i + 1 == last && detail.messages.len() <= 3);
-        body.push_str(&message(m, open, &mut blocked_remote));
-    }
-    // The subject is the sender's text, isolated so that its direction is its own.
-    // A star before it for a starred thread, and the thread's labels under it, each in its colour.
-    let star = if detail.thread.starred {
-        format!(
-            r#"<span class="star" title="{0}">★</span> "#,
-            escape_html(&tr("Starred"))
-        )
-    } else {
-        String::new()
-    };
-    let mut heading = format!(
-        r#"<h1 class="subject">{star}<bdi>{}</bdi></h1>"#,
-        escape_html(&subject_or_placeholder(&detail.thread.subject))
-    );
-    if !detail.thread.labels.is_empty() {
-        heading.push_str(r#"<div class="labels">"#);
-        for l in &detail.thread.labels {
-            heading.push_str(&format!(
-                r#"<span class="chip"><span style="color: {}">●</span> <bdi>{}</bdi></span>"#,
-                super::rows::safe_color(&l.color),
-                escape_html(&l.name)
-            ));
+struct CachedStyle {
+    tokens: omui::Tokens,
+    radius: i32,
+    css: String,
+}
+
+struct SanitizedEntry {
+    hash: u64,
+    raw: String,
+    clean: String,
+    has_remote: bool,
+}
+
+struct SanitizeCache {
+    entries: VecDeque<SanitizedEntry>,
+    total_bytes: usize,
+}
+
+impl SanitizeCache {
+    const MAX_ENTRIES: usize = 64;
+    const MAX_BYTES: usize = 8 * 1024 * 1024;
+
+    const fn new() -> Self {
+        Self {
+            entries: VecDeque::new(),
+            total_bytes: 0,
         }
-        heading.push_str("</div>");
     }
-    let note = if blocked_remote && !remote_images {
-        // The key is put in after the sentence is escaped, so a translation places it where its language does.
-        let sentence = escape_html(&omui::tr!(
-            "Remote images are blocked to stop tracking. Press {} to load them.",
-            KEY_MARK
-        ));
-        format!(r#"<div class="note">{}</div>"#, sentence.replace(KEY_MARK, "<b>L</b>"))
-    } else {
-        String::new()
-    };
-    let language = escape_html(&omui::i18n::language());
-    let direction = if omui::i18n::is_rtl() { "rtl" } else { "ltr" };
-    // The window's corners: a card takes the rounding, a tag at most 4 px of it.
-    let small = radius.min(4);
-    format!(
-        r#"<!doctype html><html lang="{language}" dir="{direction}"><head><meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src {img_src}; style-src 'unsafe-inline'; font-src 'none'">
-<style>
-html, body {{ background: {bg}; color: {fg}; }}
+
+    fn get_or_clean(&mut self, html: &str) -> (String, bool) {
+        let mut hasher = DefaultHasher::new();
+        html.hash(&mut hasher);
+        let hash = hasher.finish();
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|e| e.hash == hash && e.raw.len() == html.len() && e.raw == html)
+        {
+            let entry = self.entries.remove(pos).expect("found");
+            let res = (entry.clean.clone(), entry.has_remote);
+            self.entries.push_front(entry);
+            return res;
+        }
+        let has_remote = has_remote_images(html);
+        let clean = sanitize(html);
+        let entry_bytes = html.len() + clean.len();
+        if entry_bytes <= Self::MAX_BYTES / 2 {
+            while self.entries.len() >= Self::MAX_ENTRIES || self.total_bytes + entry_bytes > Self::MAX_BYTES {
+                let Some(old) = self.entries.pop_back() else {
+                    break;
+                };
+                self.total_bytes = self.total_bytes.saturating_sub(old.raw.len() + old.clean.len());
+            }
+            self.total_bytes += entry_bytes;
+            self.entries.push_front(SanitizedEntry {
+                hash,
+                raw: html.to_owned(),
+                clean: clean.clone(),
+                has_remote,
+            });
+        }
+        (clean, has_remote)
+    }
+}
+
+thread_local! {
+    static STYLE_CACHE: RefCell<Option<CachedStyle>> = const { RefCell::new(None) };
+    static SANITIZE_CACHE: RefCell<SanitizeCache> = const { RefCell::new(SanitizeCache::new()) };
+}
+
+fn theme_css(t: &omui::Tokens, radius: i32) -> String {
+    STYLE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(cached) = cache.as_ref()
+            && cached.radius == radius
+            && cached.tokens == *t
+        {
+            return cached.css.clone();
+        }
+        // The window's corners: a card takes the rounding, a tag at most 4 px of it.
+        let small = radius.min(4);
+        let css = format!(
+            r#"html, body {{ background: {bg}; color: {fg}; }}
 body {{ margin: 0; padding: 18px 22px 60px; font: 10.5pt "JetBrainsMono Nerd Font", "JetBrains Mono", monospace; }}
 a {{ color: {accent}; }}
 .subject {{ color: {fg}; font-size: 13pt; font-weight: bold; margin: 0 0 16px; overflow-wrap: anywhere; }}
@@ -101,37 +136,154 @@ details[open] .preview {{ display: none; }}
   margin-block-start: 6px; margin-inline-end: 8px;
   color: {fg}; text-decoration: none; background: {raised}; }}
 .att:hover {{ border-color: {accent}; color: {fg}; }}
-.att small {{ color: {dim}; }}
-</style></head><body>{heading}{note}{body}</body></html>"#,
-        bg = t.background,
-        fg = t.text,
-        dim = t.dim_text,
-        raised = t.muted,
-        // omui's separators: the border colour at 60% over the background.
-        rule = omui::blend(&t.background, &t.border, 0.6),
-        border = t.border,
-        accent = t.accent,
-        danger = t.danger,
-        inner = (radius - 1).max(0),
-    )
+.att small {{ color: {dim}; }}"#,
+            bg = t.background,
+            fg = t.text,
+            dim = t.dim_text,
+            raised = t.muted,
+            // omui's separators: the border colour at 60% over the background.
+            rule = omui::blend(&t.background, &t.border, 0.6),
+            border = t.border,
+            accent = t.accent,
+            danger = t.danger,
+            inner = (radius - 1).max(0),
+        );
+        *cache = Some(CachedStyle {
+            tokens: t.clone(),
+            radius,
+            css: css.clone(),
+        });
+        css
+    })
+}
+
+/// `radius` is the theme's rounding (`Theme::radius`), which the page's cards and tags take as the window's own do.
+pub fn thread(detail: &ThreadDetail, t: &omui::Tokens, radius: i32, remote_images: bool) -> String {
+    let img_src = if remote_images { "data: https: http:" } else { "data:" };
+    let last = detail.messages.len().saturating_sub(1);
+    let est_body: usize = detail
+        .messages
+        .iter()
+        .map(|m| {
+            m.html
+                .as_ref()
+                .map_or(0, String::len)
+                .max(m.text.as_ref().map_or(0, String::len))
+                + 512
+        })
+        .sum();
+    let mut body = String::with_capacity(est_body);
+    let mut blocked_remote = false;
+    for (i, m) in detail.messages.iter().enumerate() {
+        let open = i == last || (i + 1 == last && detail.messages.len() <= 3);
+        message_into(m, open, &mut blocked_remote, &mut body);
+    }
+
+    let css = theme_css(t, radius);
+    let language = escape_html(&omui::i18n::language());
+    let direction = if omui::i18n::is_rtl() { "rtl" } else { "ltr" };
+
+    let mut page = String::with_capacity(css.len() + body.len() + 512);
+    let _ = write!(
+        page,
+        r#"<!doctype html><html lang="{language}" dir="{direction}"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src {img_src}; style-src 'unsafe-inline'; font-src 'none'">
+<style>
+{css}
+</style></head><body>"#
+    );
+    // The subject is the sender's text, isolated so that its direction is its own.
+    // A star before it for a starred thread, and the thread's labels under it, each in its colour.
+    page.push_str(r#"<h1 class="subject">"#);
+    if detail.thread.starred {
+        page.push_str(r#"<span class="star" title=""#);
+        escape_html_into(&tr("Starred"), &mut page);
+        page.push_str(r#"">★</span> "#);
+    }
+    page.push_str("<bdi>");
+    escape_html_into(&subject_or_placeholder(&detail.thread.subject), &mut page);
+    page.push_str("</bdi></h1>");
+    if !detail.thread.labels.is_empty() {
+        page.push_str(r#"<div class="labels">"#);
+        for l in &detail.thread.labels {
+            page.push_str(r#"<span class="chip"><span style="color: "#);
+            page.push_str(super::rows::safe_color(&l.color));
+            page.push_str(r#"">●</span> <bdi>"#);
+            escape_html_into(&l.name, &mut page);
+            page.push_str("</bdi></span>");
+        }
+        page.push_str("</div>");
+    }
+    if blocked_remote && !remote_images {
+        // The key is put in after the sentence is escaped, so a translation places it where its language does.
+        let sentence = escape_html(&omui::tr!(
+            "Remote images are blocked to stop tracking. Press {} to load them.",
+            KEY_MARK
+        ));
+        page.push_str(r#"<div class="note">"#);
+        page.push_str(&sentence.replace(KEY_MARK, "<b>L</b>"));
+        page.push_str("</div>");
+    }
+    page.push_str(&body);
+    page.push_str("</body></html>");
+    page
 }
 
 /// Stands for the key in the note about remote images while the sentence is escaped.
 const KEY_MARK: &str = "\u{1}";
 
 fn addr_list(list: &[Address]) -> String {
-    list.iter()
-        .map(|a| escape_html(&a.display()))
-        .collect::<Vec<_>>()
-        .join(", ")
+    let mut out = String::new();
+    for (i, a) in list.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        escape_html_into(a.display_str(), &mut out);
+    }
+    out
 }
 
+/// Collapsed single-line preview of a message's text (at most `max_chars` characters), without converting a whole
+/// HTML newsletter to text.
+fn preview_text(m: &Message, max_chars: usize) -> String {
+    if let Some(t) = m.text.as_deref().filter(|t| !t.trim().is_empty()) {
+        let mut out = String::with_capacity(max_chars.min(t.len()));
+        let mut count = 0usize;
+        for word in t.split_whitespace() {
+            if !out.is_empty() {
+                if count >= max_chars {
+                    break;
+                }
+                out.push(' ');
+                count += 1;
+            }
+            for ch in word.chars() {
+                if count >= max_chars {
+                    return out;
+                }
+                out.push(ch);
+                count += 1;
+            }
+        }
+        return out;
+    }
+    match &m.html {
+        Some(h) => cloudmail_api::text::html_preview(h, max_chars),
+        None => String::new(),
+    }
+}
+
+#[cfg(test)]
 fn message(m: &Message, open: bool, blocked_remote: &mut bool) -> String {
-    let mut rcpt = String::new();
-    let mut rcpt_full = String::new();
+    let mut out = String::new();
+    message_into(m, open, blocked_remote, &mut out);
+    out
+}
+
+fn message_into(m: &Message, open: bool, blocked_remote: &mut bool, out: &mut String) {
     // The words are the app's, escaped once translated; the addresses are escaped on their own.
-    let mut parts = Vec::new();
-    let mut full = Vec::new();
+    let mut parts = Vec::with_capacity(2);
+    let mut full = Vec::with_capacity(2);
     if !m.to.is_empty() {
         parts.push(escape_html(&omui::tr!("to {}", KEY_MARK)).replace(KEY_MARK, &addr_list(&m.to)));
         full.push(omui::tr!("To: {}", format_addresses(&m.to)));
@@ -140,36 +292,40 @@ fn message(m: &Message, open: bool, blocked_remote: &mut bool) -> String {
         parts.push(escape_html(&omui::tr!("cc {}", KEY_MARK)).replace(KEY_MARK, &addr_list(&m.cc)));
         full.push(omui::tr!("Cc: {}", format_addresses(&m.cc)));
     }
-    rcpt.push_str(&parts.join(" · "));
-    rcpt_full.push_str(&full.join("\n"));
-    // HTML-only mail (most newsletters) previews its text rendering.
-    let preview: String = m
-        .plain_text()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(160)
-        .collect();
-    let header = format!(
-        r#"<div class="hdr"><div><bdi class="from">{name}</bdi> <bdi class="addr">&lt;{email}&gt;</bdi>{warn}<div class="rcpt" title="{rcpt_full}">{rcpt}</div><div class="preview" dir="auto">{preview}</div></div><div class="date">{date}</div></div>"#,
-        name = escape_html(&m.from.display()),
-        email = escape_html(&m.from.email),
-        warn = if m.unverified() {
-            format!(
-                r#" <span class="warn" title="{}">⚠ {}</span>"#,
-                escape_html(&tr(
-                    "The sender's domain didn't authenticate this message (no DMARC pass, and no aligned DKIM or SPF): the From address may be forged."
-                )),
-                escape_html(&tr("sender not verified"))
-            )
-        } else {
-            String::new()
-        },
-        date = escape_html(&long_time(m.date)),
-        preview = escape_html(&preview),
-        rcpt_full = escape_html(&rcpt_full),
-    );
+    let rcpt = parts.join(" · ");
+    let rcpt_full = full.join("\n");
+    let preview = preview_text(m, 160);
+
+    out.push_str(if open {
+        r#"<details class="msg" open><summary><div class="hdr"><div><bdi class="from">"#
+    } else {
+        r#"<details class="msg"><summary><div class="hdr"><div><bdi class="from">"#
+    });
+    escape_html_into(m.from.display_str(), out);
+    out.push_str(r#"</bdi> <bdi class="addr">&lt;"#);
+    escape_html_into(&m.from.email, out);
+    out.push_str("&gt;</bdi>");
+    if m.unverified() {
+        out.push_str(r#" <span class="warn" title=""#);
+        escape_html_into(
+            &tr(
+                "The sender's domain didn't authenticate this message (no DMARC pass, and no aligned DKIM or SPF): the From address may be forged.",
+            ),
+            out,
+        );
+        out.push_str(r#"">⚠ "#);
+        escape_html_into(&tr("sender not verified"), out);
+        out.push_str("</span>");
+    }
+    out.push_str(r#"<div class="rcpt" title=""#);
+    escape_html_into(&rcpt_full, out);
+    out.push_str(r#"">"#);
+    out.push_str(&rcpt);
+    out.push_str(r#"</div><div class="preview" dir="auto">"#);
+    escape_html_into(&preview, out);
+    out.push_str(r#"</div></div><div class="date">"#);
+    escape_html_into(&long_time(m.date), out);
+    out.push_str("</div></div></summary>");
 
     // The white card is for designed mail (newsletters, receipts). A personal note that
     // also carries a trivial HTML part, including everything sent from here, reads
@@ -182,90 +338,108 @@ fn message(m: &Message, open: bool, blocked_remote: &mut bool) -> String {
         (Some(html), None) => !html.trim().is_empty(),
         _ => false,
     };
-    let content = match (&m.html, &m.text) {
+    match (&m.html, &m.text) {
         (Some(html), _) if use_html => {
-            if has_remote_images(html) {
+            let (clean, has_remote) = SANITIZE_CACHE.with(|cache| cache.borrow_mut().get_or_clean(html));
+            if has_remote {
                 *blocked_remote = true;
             }
-            format!(
-                r#"<div class="frame"><div class="paper" dir="auto"><template shadowrootmode="open"><style>:host {{ display: block; }} img {{ max-width: 100%; height: auto; }} table {{ max-width: 100%; }}</style>{}</template></div></div>"#,
-                sanitize(html)
-            )
+            out.push_str(
+                r#"<div class="frame"><div class="paper" dir="auto"><template shadowrootmode="open"><style>:host { display: block; } img { max-width: 100%; height: auto; } table { max-width: 100%; }</style>"#,
+            );
+            out.push_str(&clean);
+            out.push_str("</template></div></div>");
         }
-        (_, Some(text)) => plain(text),
-        _ => format!(
-            r#"<div class="plain addr">{}</div>"#,
-            escape_html(&tr("(empty message)"))
-        ),
-    };
+        (_, Some(text)) => plain_into(text, out),
+        _ => {
+            out.push_str(r#"<div class="plain addr">"#);
+            escape_html_into(&tr("(empty message)"), out);
+            out.push_str("</div>");
+        }
+    }
 
-    let atts: Vec<String> = m
-        .attachments
-        .iter()
-        .filter(|a| !a.inline)
-        .map(|a| {
-            format!(
-                r#"<a class="att" href="{ATTACHMENT_SCHEME}{id}">&#xf0c6; <bdi>{name}</bdi> <small>{size}</small></a>"#,
-                id = escape_html(&a.id),
-                name = escape_html(&a.filename),
-                size = escape_html(&size(a.size)),
-            )
-        })
-        .collect();
-    let atts = if atts.is_empty() {
-        String::new()
-    } else {
-        format!(r#"<div class="atts">{}</div>"#, atts.join(""))
-    };
-
-    format!(
-        r#"<details class="msg"{open}><summary>{header}</summary>{content}{atts}</details>"#,
-        open = if open { " open" } else { "" },
-    )
+    let mut has_atts = false;
+    for a in m.attachments.iter().filter(|a| !a.inline) {
+        if !has_atts {
+            out.push_str(r#"<div class="atts">"#);
+            has_atts = true;
+        }
+        out.push_str(r#"<a class="att" href=""#);
+        out.push_str(ATTACHMENT_SCHEME);
+        escape_html_into(&a.id, out);
+        out.push_str(r#"">&#xf0c6; <bdi>"#);
+        escape_html_into(&a.filename, out);
+        out.push_str("</bdi> <small>");
+        escape_html_into(&size(a.size), out);
+        out.push_str("</small></a>");
+    }
+    if has_atts {
+        out.push_str("</div>");
+    }
+    out.push_str("</details>");
 }
 
 /// A text part that only points elsewhere ("view this email in your browser") while the
 /// HTML carries the message.
 fn is_stub(text: &str, html: &str) -> bool {
     let text_len = text.trim().chars().count();
-    let html_len = html_to_text(html).trim().chars().count();
-    html_len > 200 && html_len > text_len * 2
+    cloudmail_api::text::html_text_exceeds(html, 200.max(text_len * 2))
+}
+
+#[inline]
+fn starts_with_ci(bytes: &[u8], needle: &[u8]) -> bool {
+    bytes.len() >= needle.len() && bytes[..needle.len()].eq_ignore_ascii_case(needle)
 }
 
 /// Whether an HTML part has real layout or imagery, as opposed to text in a few divs.
 fn is_designed(html: &str) -> bool {
-    let lower = html.to_ascii_lowercase();
-    [
-        "<table",
-        "<img",
-        "<style",
-        "background",
-        "bgcolor",
-        "<h1",
-        "<h2",
-        "<h3",
-        "<hr",
-        "<font",
-        "<button",
-        "<svg",
-    ]
-    .iter()
-    .any(|tag| lower.contains(tag))
+    const TAGS: [&[u8]; 10] = [
+        b"<table", b"<img", b"<style", b"<h1", b"<h2", b"<h3", b"<hr", b"<font", b"<button", b"<svg",
+    ];
+    let bytes = html.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'<' {
+            let tail = &bytes[i..];
+            if TAGS.iter().any(|t| starts_with_ci(tail, t)) {
+                return true;
+            }
+        } else if matches!(b, b'b' | b'B') {
+            let tail = &bytes[i..];
+            if starts_with_ci(tail, b"background") || starts_with_ci(tail, b"bgcolor") {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn has_remote_images(html: &str) -> bool {
-    let lower = html.to_ascii_lowercase();
-    [
-        "src=\"http",
-        "src='http",
-        "src=http",
-        "url(http",
-        "url('http",
-        "url(\"http",
-        "background=\"http",
-    ]
-    .iter()
-    .any(|p| lower.contains(p))
+    let bytes = html.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b's' | b'S' => {
+                let tail = &bytes[i..];
+                if starts_with_ci(tail, b"src=\"http")
+                    || starts_with_ci(tail, b"src='http")
+                    || starts_with_ci(tail, b"src=http")
+                {
+                    return true;
+                }
+            }
+            b'u' | b'U' => {
+                let tail = &bytes[i..];
+                if starts_with_ci(tail, b"url(http")
+                    || starts_with_ci(tail, b"url('http")
+                    || starts_with_ci(tail, b"url(\"http")
+                {
+                    return true;
+                }
+            }
+            b'b' | b'B' if starts_with_ci(&bytes[i..], b"background=\"http") => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// JavaScript is disabled, so this only needs to keep the markup from escaping
@@ -307,61 +481,81 @@ fn sanitize(html: &str) -> String {
         .to_string()
 }
 
+#[cfg(test)]
 fn plain(text: &str) -> String {
     let mut out = String::new();
+    plain_into(text, &mut out);
+    out
+}
+
+fn plain_into(text: &str, out: &mut String) {
     let mut quoted: Vec<&str> = Vec::new();
     let flush = |out: &mut String, quoted: &mut Vec<&str>| {
         if quoted.is_empty() {
             return;
         }
-        out.push_str(&format!(
-            r#"<details class="quoted"><summary>•••</summary>{}</details>"#,
-            plain_block(quoted)
-        ));
+        out.push_str(r#"<details class="quoted"><summary>•••</summary>"#);
+        plain_block_into(quoted, out);
+        out.push_str("</details>");
         quoted.clear();
     };
     let mut normal: Vec<&str> = Vec::new();
-    let lines: Vec<&str> = text.trim_end().lines().collect();
-    for (i, line) in lines.iter().enumerate() {
-        let next_quoted = lines.get(i + 1).is_some_and(|l| l.starts_with('>'));
+    let mut lines = text.trim_end().lines().peekable();
+    while let Some(line) = lines.next() {
+        let next_quoted = lines.peek().is_some_and(|l| l.starts_with('>'));
         let is_attribution = line.trim_end().ends_with("wrote:") && next_quoted;
         if line.starts_with('>') || (is_attribution && quoted.is_empty()) {
             if !normal.is_empty() {
-                out.push_str(&plain_block(&normal));
+                plain_block_into(&normal, out);
                 normal.clear();
             }
             quoted.push(line);
         } else {
-            flush(&mut out, &mut quoted);
+            flush(out, &mut quoted);
             normal.push(line);
         }
     }
-    flush(&mut out, &mut quoted);
+    flush(out, &mut quoted);
     if !normal.is_empty() {
-        out.push_str(&plain_block(&normal));
+        plain_block_into(&normal, out);
     }
+}
+
+fn plain_block_into(lines: &[&str], out: &mut String) {
+    out.push_str(r#"<div class="plain" dir="auto">"#);
+    let mut escaped = String::with_capacity(lines.iter().map(|l| l.len() + 1).sum());
+    for (i, line) in lines.iter().enumerate() {
+        if i > 0 {
+            escaped.push('\n');
+        }
+        escape_html_into(line, &mut escaped);
+    }
+    linkify_into(&escaped, out);
+    out.push_str("</div>");
+}
+
+#[cfg(test)]
+fn linkify(escaped: &str) -> String {
+    let mut out = String::with_capacity(escaped.len());
+    linkify_into(escaped, &mut out);
     out
 }
 
-fn plain_block(lines: &[&str]) -> String {
-    format!(
-        r#"<div class="plain" dir="auto">{}</div>"#,
-        linkify(&escape_html(&lines.join("\n")))
-    )
-}
-
 /// Wraps http(s) URLs in already-escaped text with anchors.
-fn linkify(escaped: &str) -> String {
-    let mut out = String::with_capacity(escaped.len());
+fn linkify_into(escaped: &str, out: &mut String) {
     let mut rest = escaped;
     loop {
-        let next = ["https://", "http://"].iter().filter_map(|p| rest.find(p)).min();
-        let Some(start) = next else {
+        let Some(pos) = rest.find("http") else {
             out.push_str(rest);
             break;
         };
-        out.push_str(&rest[..start]);
-        let tail = &rest[start..];
+        let tail = &rest[pos..];
+        if !tail.starts_with("https://") && !tail.starts_with("http://") {
+            out.push_str(&rest[..pos + 4]);
+            rest = &rest[pos + 4..];
+            continue;
+        }
+        out.push_str(&rest[..pos]);
         let mut end = tail.find(|c: char| c.is_whitespace() || c == '<').unwrap_or(tail.len());
         // The text is escaped, so a quote or angle bracket after the URL is an entity.
         if let Some(entity) = ["&quot;", "&gt;", "&lt;"]
@@ -372,24 +566,38 @@ fn linkify(escaped: &str) -> String {
             end = entity;
         }
         let url = trim_url(&tail[..end]);
-        out.push_str(&format!(r#"<a href="{url}">{url}</a>"#));
+        out.push_str(r#"<a href=""#);
+        out.push_str(url);
+        out.push_str(r#"">"#);
+        out.push_str(url);
+        out.push_str("</a>");
         rest = &tail[url.len()..];
     }
-    out
 }
 
 /// A URL without the punctuation, quote or unmatched closing bracket of the sentence around it.
 /// The worker's `trimUrl` (worker/src/util.ts) does the same for plain-text mail it sends.
 fn trim_url(mut url: &str) -> &str {
-    while let Some(c) = url.chars().last() {
-        let open = match c {
-            ')' => Some('('),
-            ']' => Some('['),
-            '}' => Some('{'),
+    while let Some(&b) = url.as_bytes().last() {
+        let open = match b {
+            b')' => Some(b'('),
+            b']' => Some(b'['),
+            b'}' => Some(b'{'),
             _ => None,
         };
-        let unmatched = open.is_some_and(|o| url.matches(c).count() > url.matches(o).count());
-        if !".,;:!?'*".contains(c) && !unmatched {
+        let unmatched = open.is_some_and(|o| {
+            let mut opens = 0usize;
+            let mut closes = 0usize;
+            for &x in url.as_bytes() {
+                if x == o {
+                    opens += 1;
+                } else if x == b {
+                    closes += 1;
+                }
+            }
+            closes > opens
+        });
+        if !matches!(b, b'.' | b',' | b';' | b':' | b'!' | b'?' | b'\'' | b'*') && !unmatched {
             break;
         }
         url = &url[..url.len() - 1];

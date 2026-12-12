@@ -1,4 +1,4 @@
-pub use cloudmail_api::text::{format_addresses, html_to_text, quote, reply_subject, split_addresses, unused_path};
+pub use cloudmail_api::text::{format_addresses, quote, reply_subject, split_addresses, unused_path};
 use gtk::{gio, glib};
 
 /// Runs `work` on a worker thread and hands its result to `done` on the GTK main loop.
@@ -141,11 +141,31 @@ pub fn subject_or_placeholder(subject: &str) -> String {
     }
 }
 
+pub fn escape_html_into(s: &str, out: &mut String) {
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let rep = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            _ => continue,
+        };
+        out.push_str(&s[start..i]);
+        out.push_str(rep);
+        start = i + 1;
+    }
+    out.push_str(&s[start..]);
+}
+
 pub fn escape_html(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+    if !s.bytes().any(|b| matches!(b, b'&' | b'<' | b'>' | b'"')) {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len() + 16);
+    escape_html_into(s, &mut out);
+    out
 }
 
 #[cfg(test)]
