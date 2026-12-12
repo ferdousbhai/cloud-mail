@@ -11,7 +11,7 @@ use crate::drafts::{draft_crumbs, show_human, show_markdown};
 use crate::mail::{
     addresses, attachments, confirm, each, missing, plural, read_stdin, sent_response, thread_crumbs, with_attachments,
 };
-use crate::output::{self, CliError, CliResult, Response, crumb, dim};
+use crate::output::{self, CliError, CliResult, Mode, Response, crumb, dim};
 use crate::render::{self, clean_line, pad};
 
 const LABELS_HINT: &str = "list labels with `cloudmail label list`";
@@ -21,11 +21,18 @@ fn listed(ctx: &Ctx, q: &SearchQuery, summary: String) -> CliResult {
     let threads = ctx.client()?.search_threads(q)?;
     let summary = format!("{} {summary}", plural(threads.len(), "thread"));
     crate::sources::say(crate::sources::How::Listed, &threads);
-    Ok(Response::new(&threads, summary)
-        .human(render::threads(&threads, true))
-        .markdown(render::threads_markdown(&threads))
-        .ids(threads.iter().map(|t| t.id.clone()).collect())
-        .crumbs(thread_crumbs()))
+    let mut resp = match ctx.mode {
+        Mode::Json | Mode::Quiet => Response::new(&threads, summary),
+        _ => Response::from_value(serde_json::Value::Null, summary),
+    }
+    .crumbs(thread_crumbs());
+    match ctx.mode {
+        Mode::Human => resp = resp.human(render::threads(&threads, true)),
+        Mode::Markdown => resp = resp.markdown(render::threads_markdown(&threads)),
+        Mode::Ids | Mode::Count => resp = resp.ids(threads.into_iter().map(|t| t.id).collect()),
+        Mode::Json | Mode::Quiet => {}
+    }
+    Ok(resp)
 }
 
 pub fn starred(ctx: &Ctx, a: &StarredArgs) -> CliResult {

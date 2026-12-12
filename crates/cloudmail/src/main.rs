@@ -80,12 +80,25 @@ fn main() {
     if let Some(home) = agent_skill::home() {
         agent_skill::refresh(&home, &docs::AGENT_SKILL);
     }
-    let cmd = docs::with_examples(Cli::command());
-    let matches = match cmd.try_get_matches() {
+    let matches = match Cli::command().try_get_matches() {
         Ok(m) => m,
         Err(e) => {
             use clap::error::ErrorKind;
-            if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) {
+            if matches!(
+                e.kind(),
+                ErrorKind::DisplayHelp | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+            ) {
+                let err = docs::with_examples(Cli::command())
+                    .try_get_matches()
+                    .expect_err("help request returns DisplayHelp");
+                let _ = err.print();
+                std::process::exit(if e.kind() == ErrorKind::DisplayHelp {
+                    exit::OK
+                } else {
+                    exit::FAILURE
+                });
+            }
+            if e.kind() == ErrorKind::DisplayVersion {
                 let _ = e.print();
                 std::process::exit(exit::OK);
             }

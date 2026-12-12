@@ -1,5 +1,7 @@
 use serde::Serialize;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, IgnoredAny};
+use std::fmt::Write as _;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::config::Config;
@@ -21,11 +23,15 @@ pub struct ThreadQuery {
     pub unread: bool,
 }
 
+struct ClientInner {
+    base: String,
+    auth_header: String,
+    agent: ureq::Agent,
+}
+
 #[derive(Clone)]
 pub struct Client {
-    base: String,
-    token: String,
-    agent: ureq::Agent,
+    inner: Arc<ClientInner>,
 }
 
 type HttpResult = std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error>;
@@ -45,6 +51,8 @@ fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .http_status_as_error(false)
         .timeout_global(Some(Duration::from_secs(60)))
+        .max_idle_connections(16)
+        .max_idle_connections_per_host(8)
         .build()
         .into()
 }
@@ -52,9 +60,11 @@ fn agent() -> ureq::Agent {
 impl Client {
     pub fn new(config: &Config) -> Self {
         Self {
-            base: config.api_url.trim_end_matches('/').to_string(),
-            token: config.api_token.clone(),
-            agent: agent(),
+            inner: Arc::new(ClientInner {
+                base: config.api_url.trim_end_matches('/').to_string(),
+                auth_header: format!("Bearer {}", config.api_token),
+                agent: agent(),
+            }),
         }
     }
 
@@ -67,15 +77,18 @@ impl Client {
     }
 
     pub fn base_url(&self) -> &str {
-        &self.base
+        &self.inner.base
     }
 
     fn url(&self, path: &str) -> String {
-        format!("{}{}", self.base, path)
+        let mut out = String::with_capacity(self.inner.base.len() + path.len());
+        out.push_str(&self.inner.base);
+        out.push_str(path);
+        out
     }
 
-    pub(crate) fn auth(&self) -> String {
-        format!("Bearer {}", self.token)
+    pub(crate) fn auth(&self) -> &str {
+        &self.inner.auth_header
     }
 
     fn finish(resp: HttpResult) -> Result<Raw> {
@@ -129,7 +142,8 @@ impl Client {
 
     fn get_raw(&self, path: &str) -> Result<Raw> {
         Self::finish(
-            self.agent
+            self.inner
+                .agent
                 .get(self.url(path))
                 .header("Authorization", self.auth())
                 .call(),
@@ -145,20 +159,21 @@ impl Client {
     }
 
     fn post<T: DeserializeOwned>(&self, path: &str, body: &impl Serialize) -> Result<T> {
-        self.send_json(self.agent.post(self.url(path)), body)
+        self.send_json(self.inner.agent.post(self.url(path)), body)
     }
 
     fn put<T: DeserializeOwned>(&self, path: &str, body: &impl Serialize) -> Result<T> {
-        self.send_json(self.agent.put(self.url(path)), body)
+        self.send_json(self.inner.agent.put(self.url(path)), body)
     }
 
     fn patch<T: DeserializeOwned>(&self, path: &str, body: &impl Serialize) -> Result<T> {
-        self.send_json(self.agent.patch(self.url(path)), body)
+        self.send_json(self.inner.agent.patch(self.url(path)), body)
     }
 
     fn delete(&self, path: &str) -> Result<()> {
         Self::finish(
-            self.agent
+            self.inner
+                .agent
                 .delete(self.url(path))
                 .header("Authorization", self.auth())
                 .call(),
@@ -196,15 +211,19 @@ impl Client {
             threads: Vec<ThreadSummary>,
         }
         let folder = if q.folder.is_empty() { "inbox" } else { &q.folder };
-        let mut path = format!("/api/threads?folder={}&limit={}", Self::enc(folder), q.limit.max(1));
+        let mut path = String::with_capacity(64);
+        path.push_str("/api/threads?folder=");
+        crate::text::percent_encode_into(folder, &mut path);
+        let _ = write!(path, "&limit={}", q.limit.max(1));
         if let Some(text) = q.q.as_deref().filter(|s| !s.trim().is_empty()) {
-            path.push_str(&format!("&q={}", Self::enc(text)));
+            path.push_str("&q=");
+            crate::text::percent_encode_into(text, &mut path);
         }
         if let Some(b) = q.before {
-            path.push_str(&format!("&before={b}"));
+            let _ = write!(path, "&before={b}");
         }
         if let Some(s) = q.since {
-            path.push_str(&format!("&since={s}"));
+            let _ = write!(path, "&since={s}");
         }
         if q.unread {
             path.push_str("&unread=1");
@@ -222,13 +241,18 @@ impl Client {
             #[serde(default)]
             refinements: Vec<String>,
         }
-        let mut path = format!("/api/threads?folder=all&limit={}", q.limit.max(1));
+        let mut path = String::with_capacity(64);
+        let _ = write!(path, "/api/threads?folder=all&limit={}", q.limit.max(1));
         if !q.words.trim().is_empty() {
-            path.push_str(&format!("&q={}", Self::enc(q.words.trim())));
+            path.push_str("&q=");
+            crate::text::percent_encode_into(q.words.trim(), &mut path);
         }
         let params = q.worker_params();
         for (name, value) in &params {
-            path.push_str(&format!("&{name}={}", Self::enc(value)));
+            path.push('&');
+            path.push_str(name);
+            path.push('=');
+            crate::text::percent_encode_into(value, &mut path);
         }
         let found = self.get::<Threads>(&path)?;
         if let Some((missing, _)) = params
@@ -250,7 +274,7 @@ impl Client {
 
     /// Moves a thread to "inbox" or "archive".
     pub fn move_thread(&self, id: &str, folder: &str) -> Result<()> {
-        self.post::<serde_json::Value>(
+        self.post::<IgnoredAny>(
             &format!("/api/threads/{}/move", Self::enc(id)),
             &serde_json::json!({ "folder": folder }),
         )
@@ -258,7 +282,7 @@ impl Client {
     }
 
     pub fn set_unread(&self, id: &str, unread: bool) -> Result<()> {
-        self.post::<serde_json::Value>(
+        self.post::<IgnoredAny>(
             &format!("/api/threads/{}/read", Self::enc(id)),
             &serde_json::json!({ "unread": unread }),
         )
@@ -367,7 +391,7 @@ impl Client {
 
     /// Stars or unstars a thread.
     pub fn star_thread(&self, id: &str, starred: bool) -> Result<()> {
-        self.post::<serde_json::Value>(
+        self.post::<IgnoredAny>(
             &format!("/api/threads/{}/star", Self::enc(id)),
             &serde_json::json!({ "starred": starred }),
         )
@@ -501,7 +525,8 @@ impl Client {
     pub fn unshare_mailbox(&self, email: &str, user: &str) -> Result<Mailbox> {
         let path = format!("/api/mailboxes/{}/members/{}", Self::enc(email), Self::enc(user));
         Self::decode::<MailboxEnvelope>(Self::finish(
-            self.agent
+            self.inner
+                .agent
                 .delete(self.url(&path))
                 .header("Authorization", self.auth())
                 .call(),
@@ -629,7 +654,7 @@ impl Client {
 
     /// Lets the Google account `email` sign in to the web client as `user` (admin).
     pub fn allow_web_login(&self, email: &str, user: &str) -> Result<()> {
-        self.put::<serde_json::Value>(
+        self.put::<IgnoredAny>(
             &format!("/api/web/logins/{}", Self::enc(email)),
             &serde_json::json!({ "user": user }),
         )

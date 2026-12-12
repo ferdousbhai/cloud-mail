@@ -62,6 +62,9 @@ pub fn migrate_file(path: &Path) -> io::Result<bool> {
 /// the new name kept once where both were there; or `None` when the old name is in none of them. Group headers,
 /// comments and every other entry stay as they are.
 pub fn rename_entries(text: &str) -> Option<String> {
+    if !text.contains(OLD_DESKTOP_FILE) {
+        return None;
+    }
     let mut changed = false;
     let lines: Vec<String> = text
         .split_inclusive('\n')

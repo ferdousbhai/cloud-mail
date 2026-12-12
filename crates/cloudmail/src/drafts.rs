@@ -3,7 +3,7 @@
 
 use serde_json::json;
 
-use cloudmail_api::text::{format_addresses, human_size, long_time, short_time};
+use cloudmail_api::text::{Clock, format_addresses, human_size, long_time};
 use cloudmail_api::{Draft, DraftEdit, ErrorKind, SendRequest};
 
 use crate::Ctx;
@@ -12,7 +12,7 @@ use crate::mail::{
     ReplyTo, addresses, attachments, body, confirm, each_item, missing, plural, reply_request, sent_response,
     with_attachments,
 };
-use crate::output::{self, CliError, CliResult, Response, bold, crumb, dim};
+use crate::output::{self, CliError, CliResult, Mode, Response, bold, crumb, dim};
 use crate::render::{self, clean, clean_line, md, pad, truncate};
 use crate::sources::{self, How};
 
@@ -112,54 +112,7 @@ fn create(ctx: &Ctx, a: &DraftCreateArgs) -> CliResult {
 fn list(ctx: &Ctx) -> CliResult {
     let drafts = ctx.client()?.drafts()?;
     sources::say_drafts(How::Listed, &drafts);
-    let rows: Vec<_> = drafts.iter().map(Draft::summary).collect();
-    // A listing gives each draft's first words; `draft show` reads one whole.
-    let data: Vec<serde_json::Value> = drafts
-        .iter()
-        .zip(&rows)
-        .map(|(d, row)| {
-            let mut v = serde_json::to_value(d).unwrap_or_default();
-            if let Some(o) = v.as_object_mut() {
-                o.remove("text");
-                o.insert("snippet".into(), json!(row.snippet));
-            }
-            v
-        })
-        .collect();
-    let id_w = drafts.iter().map(|d| d.id.chars().count()).max().unwrap_or(0);
-    let subject_w = render::width().saturating_sub(id_w + 22 + 10 + 6).max(20);
-    let human = drafts
-        .iter()
-        .map(|d| {
-            let to = if d.to_line().is_empty() {
-                "(no recipient)".to_string()
-            } else {
-                d.to_line()
-            };
-            let mut subject = clean_line(&d.subject);
-            if !d.attachments.is_empty() {
-                subject.push_str(" 📎");
-            }
-            format!(
-                "  {} {} {} {}",
-                dim(&pad(&d.id, id_w)),
-                pad(&truncate(&clean_line(&to), 22), 22),
-                pad(&truncate(&subject, subject_w), subject_w),
-                dim(&short_time(d.updated_at)),
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    let mut markdown = String::from("| ID | To | Subject | Saved |\n|---|---|---|---|");
-    for d in &drafts {
-        markdown.push_str(&format!(
-            "\n| `{}` | {} | {} | {} |",
-            d.id,
-            md(&d.to_line()),
-            md(&d.subject),
-            short_time(d.updated_at)
-        ));
-    }
+    let summary = plural(drafts.len(), "draft");
     let crumbs = vec![
         crumb("show", "cloudmail draft show <draft-id>", "Read a draft whole"),
         crumb(
@@ -174,11 +127,73 @@ fn list(ctx: &Ctx) -> CliResult {
             "Write a new draft",
         ),
     ];
-    Ok(Response::new(&data, plural(drafts.len(), "draft"))
-        .human(human)
-        .markdown(markdown)
-        .ids(drafts.iter().map(|d| d.id.clone()).collect())
-        .crumbs(crumbs))
+    let mut resp = match ctx.mode {
+        Mode::Json | Mode::Quiet => {
+            // A listing gives each draft's first words; `draft show` reads one whole.
+            let data: Vec<serde_json::Value> = drafts
+                .iter()
+                .map(|d| {
+                    let mut v = serde_json::to_value(d).unwrap_or_default();
+                    if let Some(o) = v.as_object_mut() {
+                        o.remove("text");
+                        o.insert("snippet".into(), json!(cloudmail_api::text::snippet(&d.text, 200)));
+                    }
+                    v
+                })
+                .collect();
+            Response::new(&data, summary)
+        }
+        _ => Response::from_value(serde_json::Value::Null, summary),
+    }
+    .crumbs(crumbs);
+    match ctx.mode {
+        Mode::Human => {
+            let clock = Clock::now();
+            let id_w = drafts.iter().map(|d| d.id.chars().count()).max().unwrap_or(0);
+            let subject_w = render::width().saturating_sub(id_w + 22 + 10 + 6).max(20);
+            let human = drafts
+                .iter()
+                .map(|d| {
+                    let to_line = d.to_line();
+                    let to = if to_line.is_empty() {
+                        "(no recipient)"
+                    } else {
+                        to_line.as_str()
+                    };
+                    let mut subject = clean_line(&d.subject);
+                    if !d.attachments.is_empty() {
+                        subject.push_str(" 📎");
+                    }
+                    format!(
+                        "  {} {} {} {}",
+                        dim(&pad(&d.id, id_w)),
+                        pad(&truncate(&clean_line(to), 22), 22),
+                        pad(&truncate(&subject, subject_w), subject_w),
+                        dim(&clock.short_time(d.updated_at)),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            resp = resp.human(human);
+        }
+        Mode::Markdown => {
+            let clock = Clock::now();
+            let mut markdown = String::from("| ID | To | Subject | Saved |\n|---|---|---|---|");
+            for d in &drafts {
+                markdown.push_str(&format!(
+                    "\n| `{}` | {} | {} | {} |",
+                    d.id,
+                    md(&d.to_line()),
+                    md(&d.subject),
+                    clock.short_time(d.updated_at)
+                ));
+            }
+            resp = resp.markdown(markdown);
+        }
+        Mode::Ids | Mode::Count => resp = resp.ids(drafts.into_iter().map(|d| d.id).collect()),
+        Mode::Json | Mode::Quiet => {}
+    }
+    Ok(resp)
 }
 
 fn show(ctx: &Ctx, id: &str) -> CliResult {

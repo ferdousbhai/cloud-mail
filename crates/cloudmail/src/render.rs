@@ -1,7 +1,8 @@
 //! Human-readable rendering for terminals.
 
-use cloudmail_api::text::{format_addresses, human_size, long_time, short_time};
+use cloudmail_api::text::{Clock, format_addresses, human_size, long_time};
 use cloudmail_api::{Mailbox, PendingSender, Sender, ThreadDetail, ThreadSummary};
+use std::fmt::Write as _;
 
 use crate::output::{bold, dim};
 
@@ -14,12 +15,44 @@ pub fn width() -> usize {
 }
 
 pub fn truncate(s: &str, max: usize) -> String {
-    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    if s.chars().count() <= max {
-        return s;
+    if max == 0 {
+        return String::new();
     }
-    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
-    out.push('…');
+    let mut out = String::with_capacity(max.min(s.len()) + 3);
+    let mut count = 0usize;
+    let mut cut_at = 0usize;
+    let mut pending_space = false;
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            if count > 0 {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            if count == max {
+                out.truncate(cut_at);
+                out.push('…');
+                return out;
+            }
+            if count + 1 == max {
+                cut_at = out.len();
+            }
+            out.push(' ');
+            count += 1;
+            pending_space = false;
+        }
+        if count == max {
+            out.truncate(cut_at);
+            out.push('…');
+            return out;
+        }
+        if count + 1 == max {
+            cut_at = out.len();
+        }
+        out.push(ch);
+        count += 1;
+    }
     out
 }
 
@@ -28,7 +61,12 @@ pub fn pad(s: &str, w: usize) -> String {
     if n >= w {
         s.to_string()
     } else {
-        format!("{s}{}", " ".repeat(w - n))
+        let mut out = String::with_capacity(s.len() + (w - n));
+        out.push_str(s);
+        for _ in 0..(w - n) {
+            out.push(' ');
+        }
+        out
     }
 }
 
@@ -36,6 +74,12 @@ pub fn pad(s: &str, w: usize) -> String {
 /// the cursor, rewrite earlier lines such as the sender warning, set the clipboard or title)
 /// become `?`. Newlines and tabs stay.
 pub fn clean(s: &str) -> String {
+    if !s
+        .bytes()
+        .any(|b| (b < 0x20 && b != b'\n' && b != b'\t') || b == 0x7f || b == 0xc2)
+    {
+        return s.to_owned();
+    }
     s.chars()
         .map(|c| {
             if c.is_control() && c != '\n' && c != '\t' {
@@ -49,53 +93,76 @@ pub fn clean(s: &str) -> String {
 
 /// `clean` for one-line fields, where a newline would also break the layout.
 pub fn clean_line(s: &str) -> String {
-    clean(s).replace(['\n', '\t'], " ")
+    if !s.bytes().any(|b| b < 0x20 || b == 0x7f || b == 0xc2) {
+        return s.to_owned();
+    }
+    s.chars()
+        .map(|c| {
+            if c == '\n' || c == '\t' {
+                ' '
+            } else if c.is_control() {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 pub fn threads(list: &[ThreadSummary], show_folder: bool) -> String {
+    let clock = Clock::now();
     let w = width();
     let id_w = list.iter().map(|t| t.id.chars().count()).max().unwrap_or(0);
     let from_w = 22;
     let when_w = 10;
     let folder_w = if show_folder { 10 } else { 0 };
     let subject_w = w.saturating_sub(id_w + from_w + when_w + folder_w + 8).max(20);
-    list.iter()
-        .map(|t| {
-            let mark = match (t.unread, t.starred) {
-                (_, true) => "★",
-                (true, false) => "●",
-                (false, false) => " ",
-            };
-            let from = clean_line(&t.sender().unwrap_or_default());
-            let mut subject = clean_line(&t.subject);
-            for l in t.labels.iter().rev() {
-                subject = format!("[{}] {subject}", clean_line(&l.name));
-            }
-            if t.has_attachments {
-                subject.push_str(" 📎");
-            }
-            if t.message_count > 1 {
-                subject.push_str(&format!(" ({})", t.message_count));
-            }
-            if t.has_draft {
-                subject.push_str(" ✎ draft");
-            }
-            let folder = if show_folder {
-                pad(&clean_line(&t.folder), folder_w)
-            } else {
-                String::new()
-            };
-            let line = format!(
-                "{mark} {} {folder}{} {} {}",
-                dim(&pad(&t.id, id_w)),
-                pad(&truncate(&from, from_w), from_w),
-                pad(&truncate(&subject, subject_w), subject_w),
-                dim(&short_time(t.last_at)),
-            );
-            if t.unread { bold(&line) } else { line }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut out = String::with_capacity(list.len() * (w + 16));
+    for (idx, t) in list.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let mark = match (t.unread, t.starred) {
+            (_, true) => "★",
+            (true, false) => "●",
+            (false, false) => " ",
+        };
+        let from = clean_line(t.sender_str().unwrap_or_default());
+        let mut subject = String::with_capacity(t.subject.len() + t.labels.len() * 12 + 16);
+        for l in &t.labels {
+            subject.push('[');
+            subject.push_str(&clean_line(&l.name));
+            subject.push_str("] ");
+        }
+        subject.push_str(&clean_line(&t.subject));
+        if t.has_attachments {
+            subject.push_str(" 📎");
+        }
+        if t.message_count > 1 {
+            let _ = write!(subject, " ({})", t.message_count);
+        }
+        if t.has_draft {
+            subject.push_str(" ✎ draft");
+        }
+        let folder = if show_folder {
+            pad(&clean_line(&t.folder), folder_w)
+        } else {
+            String::new()
+        };
+        let line = format!(
+            "{mark} {} {folder}{} {} {}",
+            dim(&pad(&t.id, id_w)),
+            pad(&truncate(&from, from_w), from_w),
+            pad(&truncate(&subject, subject_w), subject_w),
+            dim(&clock.short_time(t.last_at)),
+        );
+        if t.unread {
+            out.push_str(&bold(&line));
+        } else {
+            out.push_str(&line);
+        }
+    }
+    out
 }
 
 pub fn thread(detail: &ThreadDetail, html: bool) -> String {
@@ -180,14 +247,15 @@ pub fn md(s: &str) -> String {
 
 /// A list of threads as a Markdown table.
 pub fn threads_markdown(list: &[ThreadSummary]) -> String {
-    let mut out = String::from("| ID | From | Subject | Folder | Date |\n|---|---|---|---|---|");
+    let mut out = String::with_capacity(list.len() * 120 + 64);
+    out.push_str("| ID | From | Subject | Folder | Date |\n|---|---|---|---|---|");
     for t in list {
         let mut subject = md(&t.subject);
         if t.unread {
             subject = format!("**{subject}**");
         }
         if t.message_count > 1 {
-            subject.push_str(&format!(" ({})", t.message_count));
+            let _ = write!(subject, " ({})", t.message_count);
         }
         if t.has_draft {
             subject.push_str(" (draft waiting)");
@@ -198,13 +266,14 @@ pub fn threads_markdown(list: &[ThreadSummary]) -> String {
         for l in t.labels.iter().rev() {
             subject = format!("`{}` {subject}", clean_line(&l.name).replace(['`', '|'], ""));
         }
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             "\n| `{}` | {} | {subject} | {} | {} |",
             clean_line(&t.id).replace(['`', '|'], ""),
-            md(&t.sender().unwrap_or_default()),
+            md(t.sender_str().unwrap_or_default()),
             md(&t.folder),
             md(&long_time(t.last_at)),
-        ));
+        );
     }
     out
 }
@@ -242,6 +311,7 @@ pub fn thread_markdown(detail: &ThreadDetail) -> String {
 }
 
 pub fn screener(list: &[PendingSender]) -> String {
+    let clock = Clock::now();
     let w = width();
     list.iter()
         .map(|s| {
@@ -257,7 +327,7 @@ pub fn screener(list: &[PendingSender]) -> String {
                 pad(&truncate(&who, 40), 40),
                 truncate(&subject, w.saturating_sub(62).max(20)),
                 dim(&count),
-                dim(&short_time(s.last_at))
+                dim(&clock.short_time(s.last_at))
             )
         })
         .collect::<Vec<_>>()
@@ -269,6 +339,7 @@ pub fn decided(list: &[Sender]) -> String {
     if list.is_empty() {
         return "No decisions yet".into();
     }
+    let clock = Clock::now();
     let mut out = Vec::new();
     for (status, title) in [("blocked", "Blocked"), ("approved", "Approved")] {
         let rows: Vec<&Sender> = list.iter().filter(|d| d.status == status).collect();
@@ -280,7 +351,7 @@ pub fn decided(list: &[Sender]) -> String {
         }
         out.push(bold(&format!("{title} ({})", rows.len())));
         for d in rows {
-            let when = d.decided_at.map(short_time).unwrap_or_default();
+            let when = d.decided_at.map(|ms| clock.short_time(ms)).unwrap_or_default();
             out.push(format!(
                 "  {}  {}  {}",
                 pad(&truncate(&clean_line(&d.email), 36), 36),

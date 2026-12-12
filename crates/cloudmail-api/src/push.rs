@@ -135,7 +135,7 @@ impl Client {
         };
 
         let mut request = ws_url.into_client_request().map_err(network)?;
-        let auth = HeaderValue::from_str(&self.auth())
+        let auth = HeaderValue::from_str(self.auth())
             .map_err(|_| Error::new(ErrorKind::Config, "the API token holds characters a header can't"))?;
         request.headers_mut().insert("Authorization", auth);
         let ws = match tungstenite::client::client(request, stream) {

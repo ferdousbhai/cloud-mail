@@ -3,6 +3,7 @@
 pub use cloudmail_api::text::shell_arg;
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::io::{IsTerminal, Write};
 
 use cloudmail_api::{Error as ApiError, ErrorKind};
@@ -169,6 +170,14 @@ impl Response {
         }
     }
 
+    pub fn from_value(data: Value, summary: impl Into<String>) -> Self {
+        Self {
+            data,
+            summary: summary.into(),
+            ..Default::default()
+        }
+    }
+
     pub fn silent() -> Self {
         Self {
             silent: true,
@@ -202,6 +211,7 @@ impl Response {
         self
     }
 
+    #[cfg(test)]
     pub fn envelope(&self) -> Value {
         let mut v = json!({
             "ok": true,
@@ -228,25 +238,60 @@ impl Response {
         if self.silent {
             return;
         }
-        let text = match mode {
-            Mode::Json => pretty(&self.envelope()),
-            Mode::Quiet => pretty(&self.data),
-            Mode::Count => self.count().to_string(),
+        match mode {
+            Mode::Json => {
+                #[derive(Serialize)]
+                struct EnvelopeRef<'a> {
+                    ok: bool,
+                    data: &'a Value,
+                    summary: &'a str,
+                    breadcrumbs: &'a [Breadcrumb],
+                    #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
+                    meta: &'a serde_json::Map<String, Value>,
+                }
+                let raw = serde_json::to_string_pretty(&EnvelopeRef {
+                    ok: true,
+                    data: &self.data,
+                    summary: &self.summary,
+                    breadcrumbs: &self.breadcrumbs,
+                    meta: &self.meta,
+                })
+                .unwrap_or_default();
+                write_line(&json_safe(&raw));
+            }
+            Mode::Quiet => {
+                let raw = serde_json::to_string_pretty(&self.data).unwrap_or_default();
+                write_line(&json_safe(&raw));
+            }
+            Mode::Count => write_line(&self.count().to_string()),
             Mode::Ids => match &self.ids {
                 // IDs can be addresses a sender chose, so they get the same terminal treatment.
-                Some(ids) => ids
-                    .iter()
-                    .map(|id| terminal_safe(id).replace(['\n', '\t'], " "))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
+                Some(ids) => {
+                    let mut out = String::with_capacity(ids.len() * 24);
+                    for (i, id) in ids.iter().enumerate() {
+                        if i > 0 {
+                            out.push('\n');
+                        }
+                        let safe = terminal_safe(id);
+                        if safe.contains(['\n', '\t']) {
+                            out.push_str(&safe.replace(['\n', '\t'], " "));
+                        } else {
+                            out.push_str(&safe);
+                        }
+                    }
+                    write_line(&out);
+                }
                 // The command has already run (it may have changed something), so say so rather than fail.
                 None => {
                     eprintln!("note: this command has no IDs to list; printing its result instead");
-                    pretty(&self.data)
+                    let raw = serde_json::to_string_pretty(&self.data).unwrap_or_default();
+                    write_line(&json_safe(&raw));
                 }
             },
             // A command with no table or document of its own prints its usual text, which is Markdown too.
-            Mode::Markdown if self.markdown.is_some() => terminal_safe(self.markdown.as_deref().unwrap_or_default()),
+            Mode::Markdown if self.markdown.is_some() => {
+                write_line(&terminal_safe(self.markdown.as_deref().unwrap_or_default()));
+            }
             Mode::Human | Mode::Markdown => {
                 let mut out = terminal_safe(if self.human.trim().is_empty() {
                     &self.summary
@@ -257,18 +302,22 @@ impl Response {
                     out.push_str("\n\n");
                     out.push_str(&dim("Next:"));
                     for b in &self.breadcrumbs {
-                        out.push_str(&format!(
-                            "\n  {}  {}",
-                            terminal_safe(&b.command),
-                            dim(&terminal_safe(&b.description))
-                        ));
+                        out.push_str("\n  ");
+                        out.push_str(&terminal_safe(&b.command));
+                        out.push_str("  ");
+                        out.push_str(&dim(&terminal_safe(&b.description)));
                     }
                 }
-                out
+                write_line(&out);
             }
-        };
-        write_line(&text);
+        }
     }
+}
+
+#[inline]
+fn has_unsafe_terminal_bytes(s: &str) -> bool {
+    s.bytes()
+        .any(|b| (b < 0x20 && b != b'\n' && b != b'\t') || b == 0x7f || b == 0xc2)
 }
 
 /// Text for a terminal. Anything from the server (subjects, names, filenames, error messages)
@@ -276,15 +325,32 @@ impl Response {
 /// warning, set the clipboard or the title. Only this program's own styling (dim, bold, reset)
 /// survives; every other control character except newline and tab becomes `?`.
 pub fn terminal_safe(s: &str) -> String {
+    if !has_unsafe_terminal_bytes(s) {
+        return s.to_owned();
+    }
     const STYLE: [&str; 3] = ["\x1b[2m", "\x1b[1m", "\x1b[0m"];
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
-    while let Some(c) = rest.chars().next() {
-        if let Some(code) = STYLE.iter().find(|code| rest.starts_with(**code)) {
+    while !rest.is_empty() {
+        let next = rest
+            .bytes()
+            .position(|b| (b < 0x20 && b != b'\n' && b != b'\t') || b == 0x7f || b == 0xc2);
+        let Some(pos) = next else {
+            out.push_str(rest);
+            break;
+        };
+        if pos > 0 {
+            out.push_str(&rest[..pos]);
+            rest = &rest[pos..];
+        }
+        if rest.as_bytes()[0] == 0x1b
+            && let Some(code) = STYLE.iter().find(|code| rest.starts_with(**code))
+        {
             out.push_str(code);
             rest = &rest[code.len()..];
             continue;
         }
+        let c = rest.chars().next().expect("non-empty");
         out.push(if c.is_control() && c != '\n' && c != '\t' {
             '?'
         } else {
@@ -296,28 +362,39 @@ pub fn terminal_safe(s: &str) -> String {
 }
 
 pub fn pretty(v: &Value) -> String {
-    json_safe(&serde_json::to_string_pretty(v).unwrap_or_default())
+    json_safe(&serde_json::to_string_pretty(v).unwrap_or_default()).into_owned()
 }
 
 /// JSON with DEL and the C1 controls escaped as `\u00XX`. serde_json leaves U+007F–U+009F raw,
 /// and terminals act on C1 codes (U+009B is CSI), so a sender's subject could drive a terminal
 /// that shows `--json` output. These characters only occur inside strings, so the JSON is the same.
-pub fn json_safe(json: &str) -> String {
+pub fn json_safe(json: &str) -> Cow<'_, str> {
+    if !json.bytes().any(|b| b == 0x7f || b == 0xc2) {
+        return Cow::Borrowed(json);
+    }
     let mut out = String::with_capacity(json.len());
-    for c in json.chars() {
+    let mut rest = json;
+    while let Some(pos) = rest.bytes().position(|b| b == 0x7f || b == 0xc2) {
+        out.push_str(&rest[..pos]);
+        rest = &rest[pos..];
+        let c = rest.chars().next().expect("non-empty");
         if ('\u{7f}'..='\u{9f}').contains(&c) {
-            out.push_str(&format!("\\u{:04x}", c as u32));
+            use std::fmt::Write as _;
+            let _ = write!(out, "\\u{:04x}", c as u32);
         } else {
             out.push(c);
         }
+        rest = &rest[c.len_utf8()..];
     }
-    out
+    out.push_str(rest);
+    Cow::Owned(out)
 }
 
 fn write_line(text: &str) {
     if !text.is_empty() {
         // Ignore EPIPE (e.g. `cloudmail inbox | head`).
-        let _ = writeln!(std::io::stdout(), "{text}");
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(text.as_bytes()).and_then(|()| out.write_all(b"\n"));
     }
 }
 

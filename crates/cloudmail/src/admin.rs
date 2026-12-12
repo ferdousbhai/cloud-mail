@@ -77,11 +77,19 @@ pub fn orientation() -> Response {
 
 pub fn status(ctx: &Ctx) -> CliResult {
     let client = ctx.client()?;
-    let counts = client.counts()?;
-    let mailboxes = client.mailboxes(false)?;
-    let settings = client.settings(None)?;
-    // A worker from before users has no /api/me.
-    let me = client.me().ok();
+    let (counts, mailboxes, settings, me) = std::thread::scope(|s| {
+        let mailboxes = s.spawn(|| client.mailboxes(false));
+        let settings = s.spawn(|| client.settings(None));
+        // A worker from before users has no /api/me.
+        let me = s.spawn(|| client.me().ok());
+        let counts = client.counts();
+        let panic_err = || cloudmail_api::Error::new(ErrorKind::Network, "worker thread panicked");
+        let counts = counts?;
+        let mailboxes = mailboxes.join().unwrap_or_else(|_| Err(panic_err()))?;
+        let settings = settings.join().unwrap_or_else(|_| Err(panic_err()))?;
+        let me = me.join().ok().flatten();
+        Ok::<_, cloudmail_api::Error>((counts, mailboxes, settings, me))
+    })?;
     let summary = format!(
         "{} unread of {} in the Inbox, {} in the Screener",
         counts.inbox_unread, counts.inbox, counts.screener

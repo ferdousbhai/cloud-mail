@@ -90,14 +90,12 @@ const TYPES: &[(&str, &str)] = &[
 
 /// The MIME type for a file name, by its extension; `application/octet-stream` when unknown.
 pub fn mime_type(filename: &str) -> &'static str {
-    let ext = Path::new(filename)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let Some(ext) = Path::new(filename).extension().and_then(|e| e.to_str()) else {
+        return "application/octet-stream";
+    };
     TYPES
         .iter()
-        .find(|(e, _)| *e == ext)
+        .find(|(e, _)| ext.eq_ignore_ascii_case(e))
         .map_or("application/octet-stream", |(_, t)| t)
 }
 

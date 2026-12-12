@@ -15,7 +15,7 @@ use cloudmail_api::{
 
 use crate::Ctx;
 use crate::cli::*;
-use crate::output::{self, CliError, CliResult, Kind, Response, crumb, exit};
+use crate::output::{self, CliError, CliResult, Kind, Mode, Response, crumb, exit};
 use crate::render;
 
 /// Names the missing object in a not-found error.
@@ -94,15 +94,20 @@ pub fn list(ctx: &Ctx, folder: Folder, a: &ListArgs) -> CliResult {
             crumb("approve", "cloudmail screener approve <email>", "Screen a sender in"),
         );
     }
-    let human = render::threads(&threads, folder == Folder::All);
     crate::sources::say(crate::sources::How::Listed, &threads);
-    let ids = threads.iter().map(|t| t.id.clone()).collect();
-    Ok(Response::new(&threads, summary)
-        .human(human)
-        .markdown(render::threads_markdown(&threads))
-        .ids(ids)
-        .crumbs(crumbs)
-        .meta("folder", folder.as_str()))
+    let mut resp = match ctx.mode {
+        Mode::Json | Mode::Quiet => Response::new(&threads, summary),
+        _ => Response::from_value(serde_json::Value::Null, summary),
+    }
+    .crumbs(crumbs)
+    .meta("folder", folder.as_str());
+    match ctx.mode {
+        Mode::Human => resp = resp.human(render::threads(&threads, folder == Folder::All)),
+        Mode::Markdown => resp = resp.markdown(render::threads_markdown(&threads)),
+        Mode::Ids | Mode::Count => resp = resp.ids(threads.into_iter().map(|t| t.id).collect()),
+        Mode::Json | Mode::Quiet => {}
+    }
+    Ok(resp)
 }
 
 /// What `search` was asked, and in words for the summary.
@@ -176,16 +181,19 @@ pub fn search(ctx: &Ctx, a: &SearchArgs) -> CliResult {
     let (q, said) = search_query(a, cloudmail_api::search::now_ms())?;
     let threads = ctx.client()?.search_threads(&q)?;
     let summary = format!("{} matching {said}", plural(threads.len(), "thread"));
-    let human = render::threads(&threads, true);
     crate::sources::say(crate::sources::How::Listed, &threads);
-    let ids = threads.iter().map(|t| t.id.clone()).collect();
-    let markdown = render::threads_markdown(&threads);
-    let mut r = Response::new(&threads, summary)
-        .human(human)
-        .markdown(markdown)
-        .ids(ids)
-        .crumbs(thread_crumbs())
-        .meta("query", &q.words);
+    let mut r = match ctx.mode {
+        Mode::Json | Mode::Quiet => Response::new(&threads, summary),
+        _ => Response::from_value(serde_json::Value::Null, summary),
+    }
+    .crumbs(thread_crumbs())
+    .meta("query", &q.words);
+    match ctx.mode {
+        Mode::Human => r = r.human(render::threads(&threads, true)),
+        Mode::Markdown => r = r.markdown(render::threads_markdown(&threads)),
+        Mode::Ids | Mode::Count => r = r.ids(threads.into_iter().map(|t| t.id).collect()),
+        Mode::Json | Mode::Quiet => {}
+    }
     let refinements: serde_json::Map<String, serde_json::Value> = q
         .worker_params()
         .into_iter()
@@ -258,28 +266,33 @@ pub fn thread(ctx: &Ctx, cmd: ThreadCommand) -> CliResult {
                     ),
                 );
             }
-            let ids = detail.messages.iter().map(|m| m.id.clone()).collect();
-            let mut data = serde_json::to_value(&detail).unwrap_or_default();
-            if !html {
-                // Keep the envelope small for agents; --html includes the original markup.
-                for m in data["messages"].as_array_mut().into_iter().flatten() {
-                    if m["text"].as_str().is_none_or(|t| t.trim().is_empty())
-                        && let Some(h) = m["html"].as_str()
-                    {
-                        m["text"] = json!(html_to_text(h));
+            let mut resp = match ctx.mode {
+                Mode::Json | Mode::Quiet => {
+                    let mut data = serde_json::to_value(&detail).unwrap_or_default();
+                    if !html {
+                        // Keep the envelope small for agents; --html includes the original markup.
+                        for m in data["messages"].as_array_mut().into_iter().flatten() {
+                            if m["text"].as_str().is_none_or(|t| t.trim().is_empty())
+                                && let Some(h) = m["html"].as_str()
+                            {
+                                m["text"] = json!(html_to_text(h));
+                            }
+                            m["has_html"] = json!(!m["html"].is_null());
+                            m.as_object_mut().map(|o| o.remove("html"));
+                        }
                     }
-                    m["has_html"] = json!(!m["html"].is_null());
-                    m.as_object_mut().map(|o| o.remove("html"));
+                    Response::from_value(data, summary)
                 }
+                _ => Response::from_value(serde_json::Value::Null, summary),
             }
-            Ok(Response {
-                data,
-                ..Response::new((), summary)
+            .crumbs(crumbs);
+            match ctx.mode {
+                Mode::Human => resp = resp.human(render::thread(&detail, html)),
+                Mode::Markdown => resp = resp.markdown(render::thread_markdown(&detail)),
+                Mode::Ids | Mode::Count => resp = resp.ids(detail.messages.into_iter().map(|m| m.id).collect()),
+                Mode::Json | Mode::Quiet => {}
             }
-            .human(render::thread(&detail, html))
-            .markdown(render::thread_markdown(&detail))
-            .ids(ids)
-            .crumbs(crumbs))
+            Ok(resp)
         }
         ThreadCommand::Archive { ids } => each(&ids, "archived", |id| client.move_thread(id, "archive")),
         ThreadCommand::Unarchive { ids } => each(&ids, "moved to the Inbox", |id| client.move_thread(id, "inbox")),
@@ -364,23 +377,29 @@ pub fn screener(ctx: &Ctx, cmd: Option<ScreenerCommand>) -> CliResult {
             } else {
                 format!("{} waiting in the Screener", plural(senders.len(), "sender"))
             };
-            let ids = senders.iter().map(|s| s.email.clone()).collect();
-            Ok(Response::new(&senders, summary)
-                .human(render::screener(&senders))
-                .ids(ids)
-                .crumbs(vec![
-                    crumb(
-                        "approve",
-                        "cloudmail screener approve <email>",
-                        "Screen a sender in; their mail moves to the Inbox",
-                    ),
-                    crumb("block", "cloudmail screener block <email>", "Screen a sender out"),
-                    crumb(
-                        "threads",
-                        "cloudmail threads list --folder screener",
-                        "See the waiting threads",
-                    ),
-                ]))
+            let mut resp = match ctx.mode {
+                Mode::Json | Mode::Quiet => Response::new(&senders, summary),
+                _ => Response::from_value(serde_json::Value::Null, summary),
+            }
+            .crumbs(vec![
+                crumb(
+                    "approve",
+                    "cloudmail screener approve <email>",
+                    "Screen a sender in; their mail moves to the Inbox",
+                ),
+                crumb("block", "cloudmail screener block <email>", "Screen a sender out"),
+                crumb(
+                    "threads",
+                    "cloudmail threads list --folder screener",
+                    "See the waiting threads",
+                ),
+            ]);
+            match ctx.mode {
+                Mode::Human | Mode::Markdown => resp = resp.human(render::screener(&senders)),
+                Mode::Ids | Mode::Count => resp = resp.ids(senders.into_iter().map(|s| s.email).collect()),
+                Mode::Json | Mode::Quiet => {}
+            }
+            Ok(resp)
         }
         ScreenerCommand::Approve { emails } => decide(client, &emails, "approved"),
         ScreenerCommand::Block { emails } => decide(client, &emails, "blocked"),
@@ -424,12 +443,18 @@ pub fn senders(ctx: &Ctx, a: &SendersArgs) -> CliResult {
     let client = ctx.client()?;
     let search = a.search.as_deref().map(str::to_lowercase);
     // Blocked first, each as the worker lists it: the most recent first.
-    let mut list = Vec::new();
-    for status in ["blocked", "approved"] {
-        if a.status.is_none_or(|s| s.as_str() == status) {
-            list.extend(client.senders(status)?);
-        }
-    }
+    let mut list = match a.status {
+        Some(status) => client.senders(status.as_str())?,
+        None => std::thread::scope(|s| {
+            let blocked = s.spawn(|| client.senders("blocked"));
+            let approved = client.senders("approved");
+            let mut blocked = blocked
+                .join()
+                .unwrap_or_else(|_| Err(cloudmail_api::Error::new(ErrorKind::Network, "worker thread panicked")))?;
+            blocked.extend(approved?);
+            Ok::<_, cloudmail_api::Error>(blocked)
+        })?,
+    };
     list.retain(|d| {
         search
             .as_ref()
@@ -437,8 +462,16 @@ pub fn senders(ctx: &Ctx, a: &SendersArgs) -> CliResult {
     });
     let count = |s: &str| list.iter().filter(|d| d.status == s).count();
     let summary = format!("{} approved, {} blocked", count("approved"), count("blocked"));
-    let ids = list.iter().map(|d| d.email.clone()).collect();
-    Ok(Response::new(&list, summary).human(render::decided(&list)).ids(ids))
+    let mut resp = match ctx.mode {
+        Mode::Json | Mode::Quiet => Response::new(&list, summary),
+        _ => Response::from_value(serde_json::Value::Null, summary),
+    };
+    match ctx.mode {
+        Mode::Human | Mode::Markdown => resp = resp.human(render::decided(&list)),
+        Mode::Ids | Mode::Count => resp = resp.ids(list.into_iter().map(|d| d.email).collect()),
+        Mode::Json | Mode::Quiet => {}
+    }
+    Ok(resp)
 }
 
 // ---------- sending ----------
@@ -694,11 +727,18 @@ pub(crate) struct ReplyTo<'a> {
 
 /// A reply to a thread's latest incoming message, with its text: addressed, quoted and threaded.
 pub(crate) fn reply_request(client: &Client, a: &ReplyTo, text: &BodyArgs, empty: &str) -> CliResult<SendRequest> {
-    let detail =
-        client
-            .thread(a.thread_id)
-            .map_err(missing("thread", a.thread_id, "list threads with `cloudmail inbox`"))?;
-    let ids = client.identities()?;
+    let (detail, ids) = std::thread::scope(|s| {
+        let ids = s.spawn(|| client.identities());
+        let detail =
+            client
+                .thread(a.thread_id)
+                .map_err(missing("thread", a.thread_id, "list threads with `cloudmail inbox`"));
+        let ids = ids
+            .join()
+            .unwrap_or_else(|_| Err(cloudmail_api::Error::new(ErrorKind::Network, "worker thread panicked")))
+            .map_err(CliError::from);
+        Ok::<_, CliError>((detail?, ids?))
+    })?;
     let (identities, default) = (ids.identities, ids.default);
     let own: Vec<String> = identities.iter().map(|i| i.email.to_ascii_lowercase()).collect();
     if let Some(f) = a.from
@@ -882,12 +922,13 @@ pub fn watch(ctx: &Ctx, a: &WatchArgs) -> CliResult {
         let mut before = top.iter().map(|t| t.last_at).min().map(|oldest| oldest + 1);
         // Only page further back if the entire first page is still newer than `since`.
         if full && top.iter().all(|t| t.last_at > since) {
+            let mut seen: HashSet<String> = changed.iter().map(|x| x.id.clone()).collect();
             while let Some(b) = before {
                 let page = fetch(Some(since), Some(b), PAGE)?;
                 let page_full = page.len() == PAGE as usize;
                 let next = page.iter().map(|t| t.last_at).min().map(|oldest| oldest + 1);
                 for t in page {
-                    if t.last_at > since && !changed.iter().any(|x| x.id == t.id) {
+                    if t.last_at > since && seen.insert(t.id.clone()) {
                         changed.push(t);
                     }
                 }
@@ -1113,50 +1154,54 @@ impl Watch {
 }
 
 fn emit(t: &ThreadSummary, machine: bool) {
-    let line = if machine {
-        output::json_safe(&json!({ "event": "thread", "thread": t }).to_string())
+    if machine {
+        let raw = json!({ "event": "thread", "thread": t }).to_string();
+        write_watch_line(&output::json_safe(&raw));
     } else {
-        let from = t.sender().unwrap_or_default();
+        let from = t.sender_str().unwrap_or_default();
         let line = format!(
             "{}  {:<8}  {}  {}  ",
             short_time(t.last_at),
             t.folder,
-            render::truncate(&from, 24),
+            render::truncate(from, 24),
             t.subject
         );
-        format!("{}{}", render::clean_line(&line), output::dim(&render::clean(&t.id)))
-    };
-    write_watch_line(&line);
+        write_watch_line(&format!(
+            "{}{}",
+            render::clean_line(&line),
+            output::dim(&render::clean(&t.id))
+        ));
+    }
 }
 
 fn emit_deleted(id: &str, folder: &str, at: i64, machine: bool) {
-    let line = if machine {
-        output::json_safe(&json!({ "event": "deleted", "id": id, "folder": folder, "at": at }).to_string())
+    if machine {
+        let raw = json!({ "event": "deleted", "id": id, "folder": folder, "at": at }).to_string();
+        write_watch_line(&output::json_safe(&raw));
     } else {
-        format!(
+        write_watch_line(&format!(
             "{}  {:<8}  deleted  {}",
             short_time(at),
             render::clean(folder),
             output::dim(&render::clean(id))
-        )
-    };
-    write_watch_line(&line);
+        ));
+    }
 }
 
 fn emit_updated(t: &ThreadSummary, machine: bool) {
-    let line = if machine {
-        output::json_safe(&json!({ "event": "updated", "thread": t }).to_string())
+    if machine {
+        let raw = json!({ "event": "updated", "thread": t }).to_string();
+        write_watch_line(&output::json_safe(&raw));
     } else {
         let state = if t.unread { "unread" } else { "read" };
-        format!(
+        write_watch_line(&format!(
             "{}  {:<8}  {state:<7}  {}  {}",
             short_time(t.last_at),
             render::clean(&t.folder),
             render::clean_line(&t.subject),
             output::dim(&render::clean(&t.id))
-        )
-    };
-    write_watch_line(&line);
+        ));
+    }
 }
 
 fn write_watch_line(line: &str) {

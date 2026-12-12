@@ -1,13 +1,30 @@
-use chrono::{Datelike, Local, TimeZone};
+use chrono::{DateTime, Datelike, Local, TimeZone};
 use std::path::PathBuf;
 
 use crate::Address;
 
+/// Snapshot of local time so formatting a list of timestamps only asks the system clock once.
+#[derive(Clone, Copy)]
+pub struct Clock(DateTime<Local>);
+
+impl Clock {
+    pub fn now() -> Self {
+        Self(Local::now())
+    }
+
+    pub fn short_time(self, ms: i64) -> String {
+        short_time_at(ms, self.0)
+    }
+}
+
 pub fn short_time(ms: i64) -> String {
+    short_time_at(ms, Local::now())
+}
+
+fn short_time_at(ms: i64, now: DateTime<Local>) -> String {
     let Some(t) = Local.timestamp_millis_opt(ms).single() else {
         return String::new();
     };
-    let now = Local::now();
     let age = now.signed_duration_since(t);
     if t.date_naive() == now.date_naive() {
         t.format("%H:%M").to_string()
@@ -62,8 +79,9 @@ pub fn format_addresses(list: &[Address]) -> String {
 
 pub fn reply_subject(subject: &str) -> String {
     let s = subject.trim();
-    let lower = s.to_ascii_lowercase();
-    if lower.starts_with("re:") || lower.starts_with("re :") {
+    if s.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("re:"))
+        || s.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("re :"))
+    {
         s.to_string()
     } else {
         format!("Re: {s}")
@@ -71,78 +89,289 @@ pub fn reply_subject(subject: &str) -> String {
 }
 
 pub fn quote(text: &str, who: &str, date_ms: i64) -> String {
-    let mut out = format!("\n\nOn {}, {who} wrote:\n", long_time(date_ms));
-    for line in text.trim_end().lines() {
-        let sep = if line.is_empty() || line.starts_with('>') {
-            ""
-        } else {
-            " "
-        };
-        out.push_str(&format!(">{sep}{line}\n"));
+    let trimmed = text.trim_end();
+    let mut out = String::with_capacity(trimmed.len() + who.len() + 64);
+    out.push_str("\n\nOn ");
+    out.push_str(&long_time(date_ms));
+    out.push_str(", ");
+    out.push_str(who);
+    out.push_str(" wrote:\n");
+    for line in trimmed.lines() {
+        out.push('>');
+        if !line.is_empty() && !line.starts_with('>') {
+            out.push(' ');
+        }
+        out.push_str(line);
+        out.push('\n');
     }
     out
 }
 
 /// The first words of a message's own text: what it quotes, and a signature, left out.
 pub fn snippet(text: &str, max: usize) -> String {
-    let mut words: Vec<&str> = Vec::new();
+    if max == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(max.min(text.len()));
+    let mut chars = 0usize;
     for line in text.lines().map(str::trim) {
         if line == "--" || (line.starts_with("On ") && line.ends_with("wrote:")) {
             break;
         }
-        if !line.starts_with('>') {
-            words.extend(line.split_whitespace());
+        if line.starts_with('>') {
+            continue;
+        }
+        for word in line.split_whitespace() {
+            if !out.is_empty() {
+                if chars >= max {
+                    return out;
+                }
+                out.push(' ');
+                chars += 1;
+            }
+            for ch in word.chars() {
+                if chars >= max {
+                    return out;
+                }
+                out.push(ch);
+                chars += 1;
+            }
         }
     }
-    words.join(" ").chars().take(max).collect()
+    out
+}
+
+/// Decodes the HTML entity at the start of `s` (`s` starts with `&`), returning `(replacement, bytes_consumed)`.
+#[inline]
+fn decode_entity(s: &str) -> Option<(&'static str, usize)> {
+    const ENTITIES: [(&str, &str); 7] = [
+        ("&nbsp;", " "),
+        ("&lt;", "<"),
+        ("&gt;", ">"),
+        ("&quot;", "\""),
+        ("&#39;", "'"),
+        ("&apos;", "'"),
+        ("&amp;", "&"),
+    ];
+    for (pat, rep) in ENTITIES {
+        if s.starts_with(pat) {
+            return Some((rep, pat.len()));
+        }
+    }
+    None
+}
+
+/// Extracts tag name (after optional `/`) and whether it is a closing or self-closing tag, without allocating.
+#[inline]
+fn parse_tag(raw: &str) -> (&str, bool, bool) {
+    let t = raw.trim();
+    let closing = t.starts_with('/');
+    let self_closing = t.ends_with('/');
+    let rest = t.trim_start_matches('/');
+    let end = rest
+        .bytes()
+        .position(|b| !b.is_ascii_alphanumeric())
+        .unwrap_or(rest.len());
+    (&rest[..end], closing, self_closing)
+}
+
+#[inline]
+fn is_skip_tag(name: &str) -> bool {
+    name.eq_ignore_ascii_case("style") || name.eq_ignore_ascii_case("script") || name.eq_ignore_ascii_case("head")
+}
+
+#[inline]
+fn is_block_tag(name: &str) -> bool {
+    matches!(name.len(), 1..=5)
+        && (name.eq_ignore_ascii_case("br")
+            || name.eq_ignore_ascii_case("p")
+            || name.eq_ignore_ascii_case("div")
+            || name.eq_ignore_ascii_case("tr")
+            || name.eq_ignore_ascii_case("li")
+            || name.eq_ignore_ascii_case("h1")
+            || name.eq_ignore_ascii_case("h2")
+            || name.eq_ignore_ascii_case("h3")
+            || name.eq_ignore_ascii_case("table"))
+}
+
+/// Walks visible text segments and block boundaries of `html` in a single pass, decoding entities without
+/// allocating. Passes `Some(text)` for decoded text slices and `None` for block tag boundaries; returns early
+/// when `visit` returns `true`.
+#[inline]
+fn walk_html(html: &str, mut visit: impl FnMut(Option<&str>) -> bool) -> bool {
+    let mut skip = false;
+    let mut rest = html;
+    let emit_chunk = |mut chunk: &str, visit: &mut dyn FnMut(Option<&str>) -> bool| -> bool {
+        while !chunk.is_empty() {
+            if let Some(amp) = chunk.find('&') {
+                if amp > 0 && visit(Some(&chunk[..amp])) {
+                    return true;
+                }
+                let after = &chunk[amp..];
+                let (rep, len) = decode_entity(after).unwrap_or(("&", 1));
+                if visit(Some(rep)) {
+                    return true;
+                }
+                chunk = &after[len..];
+            } else {
+                return visit(Some(chunk));
+            }
+        }
+        false
+    };
+    while !rest.is_empty() {
+        if let Some(lt) = rest.find('<') {
+            if !skip && lt > 0 && emit_chunk(&rest[..lt], &mut visit) {
+                return true;
+            }
+            let after_lt = &rest[lt + 1..];
+            let Some(gt) = after_lt.find('>') else {
+                break;
+            };
+            let (name, closing, self_closing) = parse_tag(&after_lt[..gt]);
+            if is_skip_tag(name) {
+                skip = !closing && !self_closing;
+            }
+            if is_block_tag(name) && visit(None) {
+                return true;
+            }
+            rest = &after_lt[gt + 1..];
+        } else {
+            if !skip {
+                return emit_chunk(rest, &mut visit);
+            }
+            break;
+        }
+    }
+    false
 }
 
 /// Very small HTML → text for quoting HTML-only mails.
 pub fn html_to_text(html: &str) -> String {
-    let mut out = String::new();
-    let mut in_tag = false;
-    let mut tag = String::new();
-    let mut skip = false;
-    for ch in html.chars() {
-        if in_tag {
-            if ch == '>' {
-                in_tag = false;
-                let t = tag.trim().to_ascii_lowercase();
-                let name: String = t
-                    .trim_start_matches('/')
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric())
-                    .collect();
-                if matches!(name.as_str(), "style" | "script" | "head") {
-                    skip = !t.starts_with('/') && !t.ends_with('/');
-                }
-                if matches!(
-                    name.as_str(),
-                    "br" | "p" | "div" | "tr" | "li" | "h1" | "h2" | "h3" | "table"
-                ) {
-                    out.push('\n');
-                }
-                tag.clear();
-            } else {
-                tag.push(ch);
-            }
-        } else if ch == '<' {
-            in_tag = true;
-        } else if !skip {
-            out.push(ch);
+    let mut raw = String::with_capacity((html.len() / 2).min(65_536));
+    walk_html(html, |event| {
+        match event {
+            Some(text) => raw.push_str(text),
+            None => raw.push('\n'),
         }
+        false
+    });
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_blank = false;
+    let mut first = true;
+    for line in raw.lines().map(str::trim_end) {
+        let blank = line.trim().is_empty();
+        if blank && prev_blank {
+            continue;
+        }
+        if !first {
+            out.push('\n');
+        }
+        first = false;
+        out.push_str(line);
+        prev_blank = blank;
     }
-    let out = out
-        .replace("&nbsp;", " ")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&");
-    let mut lines: Vec<&str> = out.lines().map(str::trim_end).collect();
-    lines.dedup_by(|a, b| a.trim().is_empty() && b.trim().is_empty());
-    lines.join("\n").trim().to_string()
+    let trimmed = out.trim();
+    if trimmed.len() == out.len() {
+        out
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Single-line whitespace-collapsed text preview of HTML, stopping after `max_chars` characters.
+pub fn html_preview(html: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(max_chars.min(html.len()));
+    let mut count = 0usize;
+    let mut pending_space = false;
+    walk_html(html, |event| match event {
+        None => {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            false
+        }
+        Some(text) => {
+            for ch in text.chars() {
+                if ch.is_whitespace() {
+                    if !out.is_empty() {
+                        pending_space = true;
+                    }
+                } else {
+                    if pending_space {
+                        if count >= max_chars {
+                            return true;
+                        }
+                        out.push(' ');
+                        count += 1;
+                        pending_space = false;
+                    }
+                    if count >= max_chars {
+                        return true;
+                    }
+                    out.push(ch);
+                    count += 1;
+                }
+            }
+            false
+        }
+    });
+    out
+}
+
+/// Whether `html_to_text(html).trim().chars().count() > min_chars`, stopping early once exceeded.
+pub fn html_text_exceeds(html: &str, min_chars: usize) -> bool {
+    let mut seen_non_ws = false;
+    let mut total_before_trailing_ws = 0usize;
+    let mut pending_line_ws = 0usize;
+    let mut current_line_has_content = false;
+    let mut pending_newlines = 0usize;
+    let mut prev_blank = false;
+    let mut feed_char = |ch: char| -> bool {
+        if ch == '\n' {
+            if !seen_non_ws {
+                return false;
+            }
+            if current_line_has_content {
+                pending_newlines = 1;
+                prev_blank = false;
+            } else if !prev_blank {
+                pending_newlines += 1;
+                prev_blank = true;
+            }
+            pending_line_ws = 0;
+            current_line_has_content = false;
+            return false;
+        }
+        if ch == '\r' {
+            return false;
+        }
+        if ch.is_whitespace() {
+            if seen_non_ws {
+                pending_line_ws += 1;
+            }
+            return false;
+        }
+        if seen_non_ws && !current_line_has_content {
+            total_before_trailing_ws += pending_newlines;
+            pending_newlines = 0;
+        }
+        if seen_non_ws {
+            total_before_trailing_ws += pending_line_ws;
+        }
+        pending_line_ws = 0;
+        seen_non_ws = true;
+        current_line_has_content = true;
+        total_before_trailing_ws += 1;
+        total_before_trailing_ws > min_chars
+    };
+    walk_html(html, |event| match event {
+        None => feed_char('\n'),
+        Some(text) => text.chars().any(&mut feed_char),
+    }) || total_before_trailing_ws > min_chars
 }
 
 pub fn human_size(bytes: i64) -> String {
@@ -197,10 +426,10 @@ pub fn shell_arg(s: &str) -> String {
     }
 }
 
-/// Percent-encodes a URL path segment or query value (RFC 3986 unreserved bytes pass through).
-pub fn percent_encode(s: &str) -> String {
+/// Percent-encodes a URL path segment or query value into `out` (RFC 3986 unreserved bytes pass through).
+pub fn percent_encode_into(s: &str, out: &mut String) {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(s.len());
+    out.reserve(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
             out.push(b as char);
@@ -210,6 +439,12 @@ pub fn percent_encode(s: &str) -> String {
             out.push(HEX[(b & 0xf) as usize] as char);
         }
     }
+}
+
+/// Percent-encodes a URL path segment or query value (RFC 3986 unreserved bytes pass through).
+pub fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    percent_encode_into(s, &mut out);
     out
 }
 
@@ -297,6 +532,18 @@ mod tests {
             html_to_text("<script src=\"x\"/>&amp;lt;b&amp;gt; &apos;ok&apos;"),
             "&lt;b&gt; 'ok'"
         );
+        // Bounded preview and length check match html_to_text.
+        let sample = "<style>x{}</style><p>Hi &amp; bye</p><p>second   line &nbsp; here</p>";
+        let expected_preview: String = html_to_text(sample).split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(html_preview(sample, 160), expected_preview);
+        assert_eq!(
+            html_preview(sample, 8),
+            expected_preview.chars().take(8).collect::<String>()
+        );
+        let exact_len = html_to_text(sample).trim().chars().count();
+        assert!(html_text_exceeds(sample, exact_len - 1));
+        assert!(!html_text_exceeds(sample, exact_len));
+        assert!(!html_text_exceeds("<style>ignore me</style><p>  </p>", 0));
     }
 
     #[test]

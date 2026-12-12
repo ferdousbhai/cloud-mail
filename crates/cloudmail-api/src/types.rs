@@ -17,8 +17,12 @@ impl Address {
         self.name.as_deref().map(str::trim).filter(|n| !n.is_empty())
     }
 
+    pub fn display_str(&self) -> &str {
+        self.trimmed_name().unwrap_or(&self.email)
+    }
+
     pub fn display(&self) -> String {
-        self.trimmed_name().map_or_else(|| self.email.clone(), str::to_string)
+        self.display_str().to_string()
     }
 
     /// "Name <email>" suitable for an address field.
@@ -28,7 +32,7 @@ impl Address {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
 #[serde(default)]
 pub struct ThreadSummary {
     pub id: String,
@@ -80,8 +84,12 @@ pub struct ForwardRequest {
 }
 
 impl ThreadSummary {
+    pub fn sender_str(&self) -> Option<&str> {
+        self.from.as_ref().map(Address::display_str)
+    }
+
     pub fn sender(&self) -> Option<String> {
-        self.from.as_ref().map(Address::display)
+        self.sender_str().map(str::to_string)
     }
 
     pub fn is_from(&self, email: &str) -> bool {
@@ -166,7 +174,7 @@ pub struct MessageAuth {
     pub verified: Option<bool>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct PendingSender {
     pub email: String,
@@ -184,8 +192,16 @@ impl PendingSender {
         }
     }
 
+    pub fn display_str(&self) -> &str {
+        self.name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .unwrap_or(&self.email)
+    }
+
     pub fn display(&self) -> String {
-        self.address().display()
+        self.display_str().to_string()
     }
 }
 
@@ -198,7 +214,7 @@ pub struct Sender {
     pub decided_at: Option<i64>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct Counts {
     pub screener: i64,
