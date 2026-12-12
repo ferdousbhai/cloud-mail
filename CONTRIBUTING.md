@@ -1,106 +1,47 @@
 # Contributing to Cloudmail
 
-Thanks for taking a look. Issues and pull requests are welcome at
-[github.com/ferdousbhai/cloud-mail](https://github.com/ferdousbhai/cloud-mail).
+Issues and pull requests: [github.com/ferdousbhai/cloud-mail](https://github.com/ferdousbhai/cloud-mail).
+Architecture index and coding invariants: [AGENTS.md](AGENTS.md).
 
 ## Development
 
-You need Rust 1.89+ (1.95+ for the desktop app, `cloudmail-gtk`), Bun and Node.js with npm, and for the desktop app
-GTK 4 and WebKitGTK 6.0.
+Requirements: Rust 1.89+ (1.95+ for `cloudmail-gtk`), Bun, Node.js 22.18+ with npm, and (for the desktop app) GTK 4.16+ and WebKitGTK 6.0.
 
 ```sh
 cd worker && npm ci
-bun run types                        # cf workers types, from cloudflare.config.ts
+bun run types                        # generate Worker types via cf from cloudflare.config.ts
 bun test && bun run typecheck
-
-bin/check                            # everything: rustfmt, clippy, Rust tests, worker tests and types, packaging
+bin/check                            # fmt, clippy, Rust tests, GTK QA, worker, bar widget, packaging, link check
 ```
 
-Set `git config core.hooksPath .githooks` to run `bin/check` before every branch push (`NO_CHECK=1` skips it).
-GitHub runs the same script in an Arch Linux container on every push (`.github/workflows/check.yml`). Missing GTK 4
-or WebKitGTK 6.0 fails `bin/check` rather than skipping the desktop app; set `CLOUDMAIL_CHECK_NO_GTK=1` to check the
-rest without them. The bar widget (`bin/check-plugin`) requires Omarchy's Quickshell in the same way, so pass
-`CLOUDMAIL_CHECK_NO_SHELL=1` where Quickshell is absent (as GitHub does). GitHub also builds Arch packages on version
-tags and standalone CLI archives once a release is published.
+- Enable the pre-push hook once per clone: `git config core.hooksPath .githooks` (`NO_CHECK=1` skips it).
+- Missing GTK4/WebKitGTK or Omarchy's Quickshell fails `bin/check` instead of silently skipping; pass `CLOUDMAIL_CHECK_NO_GTK=1` or `CLOUDMAIL_CHECK_NO_SHELL=1` to opt out (CI sets the latter).
+- Both `.githooks/pre-push` and `main` pushes in `.github/workflows/check.yml` run `bin/check --changed`, selecting groups from `bin/check-changed.rules`. Unmatched paths, `CHECK_ALL=1`, PRs, tags, manual runs, and the nightly run check everything.
+- Tests never touch real accounts or your session bus: CLI tests (`crates/cloudmail/tests/cli.rs`) run an in-process mock worker and private `dbus-daemon` (`crates/cloudmail/tests/support`); GTK QA uses `crates/cloudmail-gtk/dev/fake-worker` on Broadway.
 
-The push hook and CI pushes to `main` run `bin/check --changed`, selecting only the check groups affected by changed
-paths in `bin/check-changed.rules` and printing which groups ran or were skipped. Unmatched paths and `CHECK_ALL=1`
-run everything, as do version tags, pull requests, manual workflow runs, and the nightly run on `main`.
+## Worker and first-run OAuth
 
-## The worker
-
-The worker deploys with Cloudflare's `cf` CLI from `worker/cloudflare.config.ts`, which reads the
-install's names and IDs from `worker/install.json`. `cloudmail setup` writes that file and it is not
-committed (an install made before cf has a generated `wrangler.jsonc` instead; setup carries its
-names over). `cf` builds the worker through Cloudflare's Vite plugin (`worker/vite.config.ts`); Wrangler
-is not used, as a command, a config file or a dependency.
-Mail that can't be parsed or stored is never bounced: the raw message is kept in R2 under `failed/`.
-
-The Deploy to Cloudflare button ([docs/deploy.md](docs/deploy.md)) deploys `worker/` from a fork with Workers
-Builds, whose deploy command is the `deploy` script in `worker/package.json` (`cf deploy`). There is no install.json
-there, so the config's defaults stand in and `cf deploy` creates the D1 database and R2 bucket they name. Nothing
-runs `cf d1 migrations apply` in that build, so the Worker applies its own migrations on its first request
-(`src/migrate.ts`, with SQL bundled via Vite's `import.meta.glob` in `src/migrations.ts`; it keeps cf's `d1_migrations` record, so the two never
-apply a file twice). The Worker then sets itself up at `/setup` (`src/firstrun.ts`, `src/provision.ts`), signing
-its owner in to Cloudflare with OAuth.
-
-That sign-in uses one OAuth client on the maintainer's Cloudflare account (*Manage Account › OAuth clients*). It is a
-public client: authorization code with PKCE, token authentication `none`, grant type `authorization_code`, response
-type `code`, the one redirect URL `https://ferdousbhai.com/cloudmail-oauth`, and the scopes in `OAUTH.scopes` in
-`src/firstrun.ts`, all required. Its client ID goes in `OAUTH.clientId`, and it needs a logo, a client URL and the
-domain check before it can be made public. The redirect page is `site/cloudmail-oauth.html` with
-`site/cloudmail-oauth.js`. They are published on that site as `/cloudmail-oauth.html` and `/cloudmail-oauth.js`
-(its CSP allows scripts from `'self'`), and change only with it.
-
-Packages install the worker source under `/usr/share/cloudmail/worker`. `cloudmail setup` copies it
-to `~/.local/share/cloudmail/worker` and deploys from there.
-
-## Tests
-
-`crates/cloudmail-api` is the worker's `Client`, shared by the CLI and the app. Tests and headless runs never touch
-a real account: the CLI's tests (`crates/cloudmail/tests/cli.rs`) answer as the worker from an in-process HTTP
-server, and the app's QA from `crates/cloudmail-gtk/dev/fake-worker`, both with made-up mail. The CLI tests never
-reach the real session bus: each that needs one starts a private `dbus-daemon` (the `dbus` package) with a stand-in
-for the Secret Service (`crates/cloudmail/tests/support`); every other test runs with no session bus at all.
+- The Worker builds and deploys via Cloudflare's `cf` CLI and `@cloudflare/vite-plugin` (`worker/cloudflare.config.ts`, `worker/vite.config.ts`); Wrangler is not used. `cloudmail setup` writes untracked `worker/install.json` (and copies packaged worker source from `/usr/share/cloudmail/worker` to `~/.local/share/cloudmail/worker`).
+- The Deploy to Cloudflare button ([docs/deploy.md](docs/deploy.md)) forks `worker/` into Workers Builds (`cf deploy`). Without `install.json`, default names create the D1 database and R2 bucket, and the Worker applies its own bundled SQL migrations on first request (`src/migrate.ts`, recording in `d1_migrations` so `cf d1 migrations apply` never double-applies).
+- First-run browser setup (`/setup`) authenticates through one public PKCE OAuth client on the maintainer's Cloudflare account (*Manage Account › OAuth clients*: grant `authorization_code`, response `code`, token auth `none`, redirect `https://ferdousbhai.com/cloudmail-oauth`, scopes in `OAUTH.scopes` in `worker/src/firstrun.ts`, client ID in `OAUTH.clientId`). The redirect page `site/cloudmail-oauth.{html,js}` is hosted at `/cloudmail-oauth.{html,js}` (strict `'self'` script CSP) and must stay in sync with `firstrun.ts`.
 
 ## Releasing
 
-Bump `version` in `Cargo.toml` and `pkgver` in the PKGBUILD. `CHANGELOG.md` holds what changed since the last
-release that its notes must say: put it in the tag's message and empty the section. If `packaging/repo/install.sh` changed
-since the last release, point the install commands in the README and `skills/cloudmail/SKILL.md` at
-this version and the file's new SHA-256 (`packaging/repo/test.sh` says which pages; `bin/release`
-refuses a release whose pages name an install.sh that is not its own). Commit, then push an annotated
-tag whose message is the release notes:
+1. Bump `version` in `Cargo.toml` and `pkgver` in `packaging/aur/cloudmail/PKGBUILD`.
+2. Move release notes from `CHANGELOG.md` into the tag message and empty the unreleased section.
+3. If `packaging/repo/install.sh` changed since the last release, update the pinned version and SHA-256 in `README.md` and `skills/cloudmail/SKILL.md` (`packaging/repo/test.sh` and `bin/release` enforce this).
+4. Commit and push an annotated tag:
 
 ```sh
-git config core.hooksPath .githooks          # once per clone
-git tag -a v0.3.2 -F notes.md --cleanup=verbatim && git push origin main v0.3.2
+git tag -a v0.14.0 -F notes.md --cleanup=verbatim && git push origin main v0.14.0
 ```
 
-Pushing the tag is the release: the pre-push hook starts `bin/release-on-tag` in the background.
-It drafts the GitHub release from the tag's message, then runs `bin/release`. The native
-package workflow, which runs only for version tags, builds and tests unsigned x86_64 and aarch64 packages, and GitHub
-attests each package's provenance: that workflow, this repository, the tag and its commit. The aarch64 one is built in
-Arch Linux ARM's root filesystem, which `bin/arch-arm-image` imports only once its signature verifies against the Arch
-Linux ARM Build System key the repository pins (`packaging/archlinuxarm.asc`). The workflows' Actions are pinned by
-commit. The release command
-waits for the tag's own Check run, which is always the full check, and for that exact commit's successful package run, verifies each artifact's source commit and
-package metadata, refuses a package without that attestation (`gh attestation verify`), and signs the packages and both
-repository databases locally. The private
-signing key never goes to GitHub. `[cloudmail]` serves x86_64; `[cloudmail-aarch64]` serves ARM,
-and the installer chooses the native repository automatically.
+Pushing a version tag triggers `.githooks/pre-push` -> `bin/release-on-tag` in the background (`CLOUDMAIL_NO_AUTO_RELEASE=1` disables it; logs go to `~/.local/state/cloudmail/release-<version>.log`):
 
-After publication, GitHub verifies the exact release on native Arch and Arch Linux ARM
-runners. Failed verification reports an error without deleting a release or tag. Run
-`bin/verify-release <version> <architecture>` manually on a matching native host; ARM requires
-`ARM_BUILD_IMAGE` pointing to an Arch Linux ARM Docker image, which `bin/arch-arm-image <name>` makes. `bin/build-package <architecture>`
-builds an unsigned package locally with the same native-container process used by CI.
+- Drafts the GitHub release from the tag message, then runs `bin/release <version>`.
+- Waits for the tag's full `Check` run and native `packages.yml` build (`x86_64` + `aarch64`; ARM uses Arch Linux ARM's rootfs verified against `packaging/archlinuxarm.asc` via `bin/arch-arm-image`; workflow Actions are commit-pinned).
+- Verifies commit, package metadata, and GitHub build provenance (`gh attestation verify`) for both architectures before signing packages and repo DBs (`[cloudmail]`, `[cloudmail-aarch64]`) with the local offline GPG key.
+- Publishes the release, updates the `omarchy-pkgs` PR if open, and sends a desktop notification.
+- After publication, `verify-release.yml` tests the live release on native x86_64 and ARM runners, and `release-binaries.yml` builds and attaches static musl CLI archives + `SHA256SUMS` (also runnable manually to backfill a tag).
 
-The release hook then moves the omarchy-pkgs pull request to the new version (while open).
-A desktop notification reports the outcome; the log is in
-`~/.local/state/cloudmail/release-<version>.log`. `bin/release <version> [CI-run-id]` also works
-by hand, and `CLOUDMAIL_NO_AUTO_RELEASE=1 git push …` pushes a tag without releasing it.
-
-When the release is published, the `release-binaries` GitHub Actions workflow builds the `cloudmail`
-CLI for Linux (x86_64 and aarch64, static musl) and attaches the archives and a `SHA256SUMS` file
-to it. Run it by hand from the Actions tab, giving a tag, to backfill an older release.
+Manual tools: `bin/release <version> [CI-run-id]`, `bin/build-package <arch>`, `bin/verify-release <version> <arch>` (ARM needs `ARM_BUILD_IMAGE` from `bin/arch-arm-image <name>`).

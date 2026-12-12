@@ -1,90 +1,44 @@
 # Cloudmail
 
-Email for people and organizations on their own domains, run entirely from their own Cloudflare
-account. It has a HEY-style **Screener**, a fast native Linux app, a browser client, and a CLI that
-AI agents can drive without any special setup.
+Self-hosted email on your own domains, running entirely inside your Cloudflare account (Email Routing, Email Service, D1, R2, Durable Objects): no mail server, no IMAP, no third-party mail provider. Ships with a HEY-style **Screener**, a fast native Linux desktop app (GTK4 + WebKitGTK), a browser PWA, an Omarchy bar widget, a JSON-first CLI, and a remote MCP server for AI agents.
 
-No command line? [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/ferdousbhai/cloud-mail/tree/main/worker)
-gives you your own Cloudmail on your own Cloudflare account, set up from its own page and read in the browser
-([how](docs/deploy.md)).
+No command line? [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/ferdousbhai/cloud-mail/tree/main/worker) deploys Cloudmail to your Cloudflare account and configures it from a browser ([guide](docs/deploy.md)).
 
-<sub>Not affiliated with [maillab/cloud-mail](https://github.com/maillab/cloud-mail) ("Cloud Mail")
-or [CloudMailin](https://www.cloudmailin.com). Different projects that happen to have similar names.</sub>
+<sub>Not affiliated with [maillab/cloud-mail](https://github.com/maillab/cloud-mail) or [CloudMailin](https://www.cloudmailin.com).</sub>
 
 <p align="center">
   <img src="docs/images/cloudmail-inbox.webp" alt="Cloudmail in the Tokyo Night theme: the sidebar, an inbox of four conversations, and an open receipt" width="49%">
   <img src="docs/images/cloudmail-screener.webp" alt="The Screener: two new senders, each with Yes and No" width="49%">
 </p>
 
-## Who it's for
+## Architecture
 
-- You own a domain and want its mail out of Google Workspace, Fastmail and the like, without
-  running Postfix on a server. Its DNS doesn't have to be on Cloudflare yet: setup moves it.
-- You're on Omarchy or another Arch Linux desktop and want a keyboard-first mail app that
-  follows your theme. The CLI runs on other Linux systems too.
-- You want an inbox your scripts or your local AI agent can read and answer through a plain
-  CLI.
-- You like HEY's Screener and want it on your own domain, in your own account.
-- Someone close to you, like a partner or a colleague, wants the same for their domains. You run it
-  and invite them; they install the app and connect with a link, with no Cloudflare account of
-  their own.
-
-## How it works
-
-```
-sender ─SMTP─▶ Email Routing ─▶ Worker email() ─▶ D1 (threads, messages, search) + R2 (raw mail, attachments)
-cloudmail / its app ─HTTPS + token─▶ Worker /api/* ─▶ Email Service (outgoing mail)
+```text
+sender ─SMTP─▶ Email Routing ─▶ Worker email() ─▶ D1 (threads, FTS) + R2 (raw .eml, attachments)
+CLI / GTK app / browser ─HTTPS─▶ Worker /api/*  ─▶ Email Service (outbound)
 ```
 
-- Receive with Cloudflare Email Routing, send with Cloudflare Email Service. No mail server,
-  no IMAP, nothing to patch.
-- Your data stays in your Cloudflare account: messages in D1 (with full-text search), raw `.eml`
-  files and attachments in R2. Nothing goes through a third-party mail service.
-- The first email from someone new waits in the Screener for a yes or no. Yes sends their mail
-  to your Inbox from then on; no hides it in Blocked. People you email are screened in
-  automatically. If the sender's domain didn't authenticate a message (DMARC, or aligned
-  DKIM/SPF when the domain has no DMARC policy), that message can't ride on an earlier approval.
-  More: [docs/screening.md](docs/screening.md).
-- Several domains share one inbox. Personal addresses are screened, while role addresses like
-  `support@` deliver straight to the Inbox. Replies go out from the address the mail was sent to.
-- Threads live in Inbox or Archive (plus Screener and Blocked), with stars and labels beside them.
-  A reply on an archived thread brings it back, and delete removes a thread for good. A reply from
-  a client that drops threading headers still joins its conversation by subject if the thread is
-  less than a week old and the sender is in it; mail from lists and machines never does.
-- Remote images and tracking pixels stay blocked until you ask for them.
-- Whoever deploys it is the admin and can invite a few others to read their own mail on it; each
-  person sees only their own mailboxes, Screener and settings. A mailbox like `support@` can be
-  shared so each member gets their own copy of its mail and may answer from it.
-
-| Path | What |
+| Path | Role |
 |---|---|
-| `worker/` | Cloudflare Worker (TypeScript): inbound handler, Screener, JSON API |
-| `crates/cloudmail` | `cloudmail` CLI |
-| `crates/cloudmail-gtk` | the desktop app (GTK4 + WebKitGTK), started by `cloudmail open`; it follows Omarchy's theme and language if present |
-| `crates/cloudmail-api` | Rust API client shared by both |
-| `docs/API.md` | HTTP API reference |
+| `worker/` | Cloudflare Worker (TypeScript): inbound mail, Screener, JSON API, web PWA, OAuth 2.1 + MCP |
+| `crates/cloudmail` | `cloudmail` CLI (alias `cmail`) |
+| `crates/cloudmail-gtk` | GTK4 + WebKitGTK desktop app (`cloudmail open`), follows Omarchy theme and language |
+| `crates/cloudmail-api` | Shared Rust API client, Secret Service keyring, WebSocket push |
+| `docs/API.md` | HTTP API, Web client, and MCP wire reference |
 
-## What you need
-
-To run it (the admin):
-
-- A domain. If its DNS isn't on Cloudflare yet, setup adds it to your account and tells you the two
-  nameservers to set where you registered it.
-- A Cloudflare account (setup's browser login offers to create one). Receiving works on the free plan. To send to anyone you need the Workers
-  Paid plan (about $5/month, with 3,000 emails/month included).
-- For the desktop app: Omarchy or another Arch Linux desktop (x86_64 and aarch64 packages), or
-  GTK 4.16+ and WebKitGTK 6.0 if you build it yourself.
-- A keyring (GNOME Keyring, KeePassXC or any other Secret Service): Cloudmail keeps its API token
-  there and nowhere else. Omarchy and most Linux desktops have one.
-- Node.js/npm on the machine where you run `cloudmail setup`. It deploys the worker with
-  Cloudflare's `cf` CLI.
-
-Invited to someone's? You only need the app (or just the CLI) and a keyring, then
-[connect](#share-it-with-someone): no Cloudflare account, domain setup or Node.js.
+Core behavior:
+- **Screener with sender auth**: first-time senders wait for Yes/No; people you email are auto-approved; `:direct` addresses (`support@`) skip screening. Unverified mail (failing DMARC, or aligned DKIM/SPF when no DMARC policy exists) cannot ride on an approval or join existing threads ([docs/screening.md](docs/screening.md)).
+- **Threads, stars, labels**: folders are `screener`, `inbox`, `archive`, and `blocked` (`sent` is a view), with Gmail-style stars and colored labels. Replies without threading headers join by subject if under 7 days old and the sender is already in the thread (never for lists/automated mail).
+- **Multi-domain & multi-user**: one inbox across domains; replies send from the receiving address. Admin can invite others (separate mail/Screener/settings, no Cloudflare account needed) and share role mailboxes like `support@`.
+- **Privacy**: remote images and tracking pixels stay blocked until requested.
 
 ## Install
 
-**Omarchy or any Arch Linux (x86_64 and aarch64):**
+Requirements:
+- **Admin**: a domain (DNS can be moved during setup), a Cloudflare account (free plan receives; Workers Paid ~$5/mo sends, 3,000 emails/mo included), Node.js/npm for `cloudmail setup`, and a Linux Secret Service keyring (GNOME Keyring, KeePassXC, etc.).
+- **Invited user**: just the CLI/app and a keyring, then [connect](#share-it-with-someone).
+
+**Omarchy / Arch Linux (x86_64 and aarch64):**
 
 ```sh
 sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT &&
@@ -92,17 +46,7 @@ sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT &&
   echo "9a8a1ce20b906b8534e525d9f71d47bfef9b48bd3e035e516f7de9512413f724  $f" | sha256sum -c && bash "$f"'
 ```
 
-This downloads the release's `install.sh` to a root-owned temp file, verifies its SHA-256, and
-runs it. Run from a terminal, it ends by starting `cloudmail init` (as you, not root), which asks
-[what to set up](#get-started). This trusts Cloudmail's package-signing key (checked against the pinned fingerprint
-`52130299581DAD685226900CA89CA1A6A1E74251`), adds the signed pacman repository for your
-architecture (`[cloudmail]` on x86_64, `[cloudmail-aarch64]` on ARM), and installs `cloudmail` and
-`npm`. On Omarchy it also adds a hook so the repository survives `omarchy refresh pacman`. Run again
-on a computer that already has Cloudmail, it brings it up to the newest version. It also installs
-Cloudmail's [agent skill](skills/cloudmail/SKILL.md) for your coding agents (`cloudmail skill remove`
-takes it out). Updates arrive with `omarchy update` (or `pacman -Syu`). The script is
-[`packaging/repo/install.sh`](packaging/repo/install.sh), if you'd rather read it first or do the
-same steps by hand:
+Downloads `install.sh` to a root-owned temp file, verifies its SHA-256, pins signing key `52130299581DAD685226900CA89CA1A6A1E74251`, adds `[cloudmail]` (or `[cloudmail-aarch64]`), installs `cloudmail`, `npm`, and the [agent skill](skills/cloudmail/SKILL.md) (plus an Omarchy pacman refresh hook), and starts `cloudmail init` when run in a terminal (`CLOUDMAIL_NO_INIT=1` skips it). Updates arrive via `omarchy update` / `pacman -Syu`. Manual setup ([`packaging/repo/install.sh`](packaging/repo/install.sh)):
 
 ```sh
 repo=cloudmail; [ "$(uname -m)" = aarch64 ] && repo=cloudmail-aarch64
@@ -114,22 +58,10 @@ sudo pacman-key --lsign-key 52130299581DAD685226900CA89CA1A6A1E74251
 printf '[%s]\nSigLevel = Required DatabaseRequired\nServer = %s\n' "$repo" "$release" \
   | sudo tee "/etc/pacman.d/$repo.conf"
 echo "Include = /etc/pacman.d/$repo.conf" | sudo tee -a /etc/pacman.conf
-sudo pacman -Syu cloudmail npm                # on Omarchy: omarchy pkg add cloudmail npm
+sudo pacman -Syu cloudmail npm                # Omarchy: omarchy pkg add cloudmail npm
 ```
 
-Cloudmail is also on its way into Omarchy's own repository and *Install › Service* menu
-([omarchy-pkgs#724](https://github.com/omacom/omarchy-pkgs/pull/724),
-[omarchy#13763](https://github.com/omacom/omarchy/pull/13763)). Until those are merged, use the
-commands above.
-
-**Just the CLI, on other Linux systems:** each release has prebuilt `cloudmail`
-archives attached (x86_64 and aarch64, statically linked), with a `SHA256SUMS` file. Each archive
-holds the `cloudmail` binary and the `worker/` source that `cloudmail setup` deploys. Put the
-binary on your `PATH` and keep the unpacked folder: run `cloudmail setup` from inside it (it
-deploys the `worker/` it finds there), or pass `--worker-dir path/to/worker`.
-
-With Rust installed you can build the CLI instead. Run `cloudmail setup` from a clone, because
-that's where `worker/` lives:
+**Other Linux (CLI only):** download a static musl release archive (`x86_64` / `aarch64`, with `SHA256SUMS`); keep the unpacked `worker/` directory for `cloudmail setup` (or pass `--worker-dir`). Or build via Cargo from a clone:
 
 ```sh
 cargo install --locked --git https://github.com/ferdousbhai/cloud-mail cloudmail
@@ -137,141 +69,75 @@ cargo install --locked --git https://github.com/ferdousbhai/cloud-mail cloudmail
 
 ### From source
 
-You need Rust **1.89 or newer** for the CLI and **1.95 or newer** for the desktop app, plus
-Node.js. The desktop app also needs GTK 4.16 or newer and WebKitGTK 6.0 (`./install.sh` installs
-them on Arch; Debian 13: `apt install libgtk-4-dev libwebkitgtk-6.0-dev`).
+Needs Rust **1.89+** (CLI) / **1.95+** (desktop app), Node.js, GTK 4.16+, and WebKitGTK 6.0 (Debian 13: `apt install libgtk-4-dev libwebkitgtk-6.0-dev`):
 
 ```sh
 git clone https://github.com/ferdousbhai/cloud-mail && cd cloud-mail
-./install.sh                    # installs cloudmail (alias: cmail) to ~/.local/bin, and the app for `cloudmail open`
-# CLOUDMAIL_NO_GTK=1 ./install.sh   # CLI only
+./install.sh                       # installs cloudmail (cmail) to ~/.local/bin + desktop app
+# CLOUDMAIL_NO_GTK=1 ./install.sh  # CLI only
 ```
 
 ## Get started
 
 ```sh
-cloudmail init
+cloudmail init                     # interactive: paste an invite link, or enter your domains
+cloudmail init --json              # piped: read-only status + next-step breadcrumbs
+cloudmail init --connect '<url>'   # invited user
+cloudmail init you@a.com --yes     # admin setup
 ```
 
-One command for either way in, asking in turn (Enter skips the first):
+### Setup (admin only)
 
-1. **Invited?** Paste the link someone sent you ([more](#share-it-with-someone)).
-2. **Your own domain?** Type the addresses to receive mail at, and it runs [setup](#set-it-up).
-
-Both installers start it for you when run from a terminal (`CLOUDMAIL_NO_INIT=1` skips that).
-
-**For agents and scripts**, it never prompts when piped. With no flags it changes nothing and reports
-what's set up; flags do the rest in one go:
+Invited users skip setup and run `cloudmail connect <url>` ([Share it with someone](#share-it-with-someone)); `setup` refuses non-admins.
 
 ```sh
-cloudmail init --json                                  # state, plus the next commands as breadcrumbs
-cloudmail init --connect '<invite link>'
-cloudmail init you@yourdomain.com --yes                # your own domains (as setup)
+cloudmail setup you@a.com support@a.com:direct hello@b.com
 ```
 
-## Set it up
+`setup` authenticates via Cloudflare browser login, deploys Worker + D1 + R2, configures Email Routing and Email Sending, and stores the API token in your Secret Service keyring.
 
-Setup is for the admin: the person whose Cloudflare account holds the domains. If someone invited
-you, skip this section and run `cloudmail connect <the link they sent you>` instead
-([more](#share-it-with-someone)); setup refuses to run for an invited user.
+- `:direct` skips the Screener (`support@`, `billing@`).
+- Domains not yet on Cloudflare are added with existing DNS records copied; `setup` prints the two nameservers and resumes cleanly when re-run.
+- Existing MX records (Google Workspace, Fastmail, etc.) trigger a confirmation before replacement; `--forward-to old@example.com` keeps copies going to your old inbox during migration (disable with `cloudmail settings set forward-to ""`).
+- Sending adds SPF/DKIM and a `p=reject` DMARC record: configure SPF/DKIM for any other sender on that domain first.
+- `--dry-run` previews every step; re-running `setup` safely upgrades the Worker.
+- Add addresses later: `cloudmail mailbox add sales@a.com --route`.
+- **Reply notes**: `cloudmail mailbox set support@a.com --reply-notes "Brief, warm. Sign off: Support."` (or `--reply-notes - < notes.txt`) attaches per-mailbox tone/signature/FAQ guidance returned by `thread read` for agents (never auto-appended).
+
+**For agents and scripts** (non-interactive when piped):
 
 ```sh
-cloudmail setup you@yourdomain.com
+CLOUDFLARE_API_TOKEN=… cloudmail setup you@yourdomain.com --yes [--account <id>]
 ```
 
-`setup` logs you in to Cloudflare in your browser, deploys your mail service to your account
-(a Worker, a D1 database and an R2 bucket), turns on receiving and sending for your domain, and
-connects the app, keeping its API token in your keyring (GNOME Keyring, or any Secret Service).
-Open **Cloudmail** from the app launcher.
-
-- Several addresses and domains: `cloudmail setup you@a.com support@a.com:direct hello@b.com`.
-  `:direct` skips the Screener (good for `support@`, `legal@`, …).
-- A domain that isn't on your Cloudflare account yet is added, with its existing DNS records copied
-  over so its website and current mail keep working. Setup then names the two nameservers to set
-  where you registered it (and who that is), and at a terminal waits for the switch, usually a few
-  minutes. Stop waiting with Ctrl-C if it's slow; running setup again picks up where it left off.
-- If a domain already receives mail somewhere else (Google Workspace, Fastmail, …), setup tells you
-  where and asks before moving it, because that replaces the domain's MX records.
-- `--forward-to you@old.example` keeps a copy of everything going to your old inbox while you switch.
-  Cloudflare emails that address a link to confirm it. Turn it off later with
-  `cloudmail settings set forward-to ""`.
-- `--dry-run` shows every step first. Running setup again is safe and updates the deployed worker
-  after an upgrade.
-- Sending adds SPF/DKIM records and a `p=reject` DMARC record to the domain. If another service
-  sends mail as that domain, set it up with SPF/DKIM first.
-
-Add addresses later with `cloudmail mailbox add sales@yourdomain.com --route`.
-
-Each address can carry **reply notes**: how a reply from it should sound and end, and the answers you give again
-and again (`cloudmail mailbox set support@yourdomain.com --reply-notes "Warm and brief. Sign off: The Support
-Team. Refunds: within 14 days."`, or `--reply-notes - < notes.txt`). They come with every thread to that address
-(`cloudmail thread read`), and the agent skill has an agent read and follow them before it drafts a reply. Nothing
-adds them to a message by itself.
-
-**For agents and scripts**, setup never prompts when output is piped. Give it a Cloudflare API token
-instead of the browser login, and `--yes` to allow moving a domain's mail:
-
-```sh
-CLOUDFLARE_API_TOKEN=… cloudmail setup you@yourdomain.com --yes
-```
-
-Create the token under *My Profile › API Tokens* with these permissions:
-**Account**: Workers Scripts, D1, Workers R2 Storage, Email Routing Addresses and Email Sending (all
-Edit), Account Settings (Read); **Zone** (your mail domains): Email Routing Rules, Zone Settings and
-DNS (Edit), Zone (Read). To let setup add a domain that isn't on Cloudflare yet, the token also needs
-**Zone: Zone (Edit)** for all zones in the account. Piped, setup doesn't wait for the nameserver
-switch: that route reports `pending` with the nameservers, and running setup again finishes it. If setup can't tell which account to use, add `--account <id>` (the Account
-ID on your Cloudflare dashboard's home page).
+Required `CLOUDFLARE_API_TOKEN` permissions (*My Profile › API Tokens*):
+- **Account**: Workers Scripts, D1, Workers R2 Storage, Email Routing Addresses, Email Sending (Edit); Account Settings (Read).
+- **Zone** (mail domains): Email Routing Rules, Zone Settings, DNS (Edit); Zone (Read). Add **Zone: Zone (Edit)** on all zones to onboard domains not yet on Cloudflare.
 
 ## Use it
 
 ```sh
-cloudmail open                # the desktop app, or "Cloudmail" in your app launcher
-cloudmail open t_…            # the app at one thread, by its ID (a draft's ID opens it in the composer)
-cloudmail                     # orientation and config status
-cloudmail screener            # who's waiting
-cloudmail screener approve alice@example.com
-cloudmail inbox --unread
-cloudmail thread read <id>
-cloudmail reply <id> -m "Sounds good."
-cloudmail forward <id> --to ann@example.com -m "FYI"   # the latest message, with its files; --all: the whole thread
-cloudmail thread star <id>    # cloudmail starred lists them
-cloudmail label create Travel; cloudmail label apply Travel <id>   # also: label list|rename|color|remove|delete|threads
-cloudmail compose --to a@example.com --subject Invoice -m "Attached." --attach invoice.pdf
-cloudmail draft create --to a@example.com --subject Invoice -m "Attached." --attach invoice.pdf   # saved, not sent
-cloudmail draft list          # also: draft show|edit|send|delete <id>
-cloudmail search invoice --from jane@example.com --date last_30_days --attachment pdfs
-cloudmail watch --folder all  # new mail the moment it arrives (JSON lines when piped)
+cloudmail open [t_…|d_…]                      # desktop app, or jump to a thread/draft
+cloudmail screener                            # list waiting senders; approve/block <email>
+cloudmail inbox --unread                      # also: archive, sent, blocked, starred
+cloudmail thread read <id>                    # --mark-read, --markdown, --html
+cloudmail reply <id> -m "Sounds good."        # --all, --attach, --dry-run
+cloudmail forward <id> --to a@x.com -m "FYI"  # latest msg + files; --all for whole thread; --draft
+cloudmail thread star <id>                    # also: unstar, archive, unarchive, markread, unread, delete
+cloudmail label create Travel && cloudmail label apply Travel <id>
+cloudmail compose --to a@x.com --subject Invoice -m "Attached." --attach invoice.pdf
+cloudmail draft create --to a@x.com --subject Invoice -m "Attached."   # also: --reply-to <tid>
+cloudmail draft list                          # show | edit | send | delete <did>
+cloudmail search invoice --from jane@x.com --date last_30_days --attachment pdfs
+cloudmail watch --folder all                  # real-time push over WebSocket (JSONL when piped)
 ```
 
-`cloudmail watch` is told by your worker the moment a message is stored, over a WebSocket the worker keeps for you
-(a Durable Object, which costs nothing while it waits and is in Cloudflare's free plan). It reconnects by itself and
-first prints whatever came while it was away. A worker set up before this is asked every `--interval` seconds (30
-by default) instead, which `watch` says once; run `cloudmail setup` again to update it, and `watch` picks up the
-push within ten minutes, or at once when started again.
+- **Search refinements**: `--from`, `--to`, `--subject`, `--exact`, `--any`, `--none`, `--date` (`last_7_days`, `last_30_days`, `last_90_days`, `<year>`, or `--since`/`--before` ms), `--in inbox|archive|sent`, `--attachment` (`any`, `images`, `pdfs`, `calendar_invites`, `documents`, `spreadsheets`, `presentations`, `media`, `zip_files`), `--starred`, `--label <name>`.
+- **Push (`watch`)**: uses a per-user Hibernating Durable Object WebSocket (free tier, zero idle cost) with automatic reconnect and catch-up. Older workers fall back to `--interval` polling (default 30s).
+- **Drafts**: live on the Worker (`5` in the app; threads with pending reply drafts show *Draft* / `has_draft`). Open compose windows also keep a local crash-recovery copy (without attachments) until sent, saved, or discarded.
+- **Desktop links & locale**: register `mailto:` via `xdg-mime default cloudmail.desktop x-scheme-handler/mailto`. `cloudmail open <id>` accepts `t_…` (marks read), `d_…`, `mailto:`, and `cloudmail:screener` (refuses anything else). Follows Omarchy's language and RTL settings live.
 
-`cloudmail search` takes words, refinements, or both: `--from`, `--to`, `--subject`, `--exact`, `--any`, `--none`,
-`--date` (`last_7_days`, `last_30_days`, `last_90_days`, a year; or `--since`/`--before`), `--in inbox|archive|sent`,
-`--attachment` (`any`, `images`, `pdfs`, `calendar_invites`, `documents`, `spreadsheets`, `presentations`,
-`media`, `zip_files`), `--starred` and `--label <name>`.
-
-**Stars, labels and forwarding.** As in Gmail: a thread has a star or not, and any number of your own labels, each
-with a colour (`cloudmail label create|rename|color|delete`, `label apply|remove <label> <thread id>…`). Neither moves
-a thread: the Screener, Inbox and Archive stay as they are, and `cloudmail starred` and `cloudmail label threads
-<label>` list them wherever they are. `cloudmail forward` sends a message on (a thread's latest, `--all` the whole
-thread, or one message by its `m_…` ID) with its attached files, quoted the way Gmail does (*Forwarded message*, From,
-Date, Subject, To, Cc) under your note, from the mailbox the thread came to (or `--from`); `--draft` keeps it as a
-draft instead. It carries the text and the files, not the HTML layout.
-
-**Drafts.** `cloudmail draft create` takes `compose`'s flags (or `--reply-to <thread id>` for a reply, addressed,
-quoted and threaded as `reply` does) and saves the message instead of sending it; `draft show`, `draft edit` (only
-what you name changes), `draft send` and `draft delete` do the rest. It is how an assistant prepares a message for
-you to read, change and send. Drafts live in your worker. In the app every draft is
-under Drafts (`5`): Enter opens one in a compose window, where Send sends it and Discard deletes it, and a message
-you close with Save draft goes there, with its attached files. A conversation with a reply waiting in Drafts says
-*Draft* in the list, in the app and the browser (`has_draft` in the CLI's JSON).
-
-Desktop keys (`?` or `F1` lists them in the app). The single keys do nothing while you type in the search field:
+Desktop keys (`?` or `F1` in the app; single keys are ignored while typing in search):
 
 | Key | Does |
 |---|---|
@@ -301,315 +167,113 @@ Desktop keys (`?` or `F1` lists them in the app). The single keys do nothing whi
 | `Ctrl+Q` | Quit (every draft asks first) |
 | `? / F1` | These shortcuts (while typing: F1, and Ctrl+? in compose) |
 
-Each label has its own entry in the sidebar, under the boxes, with its unread count; the pencil beside "Labels" renames,
-recolours and deletes them. A forward opens as a draft with the quoted message and its files; closed untouched, the
-draft goes again.
-
-An archive, a move to the Inbox or a delete shows an Undo button for a few seconds. A message being written is also kept
-on this computer while its window is open, and comes back the next time Cloudmail starts if it was neither sent, saved
-to Drafts nor discarded (files attached in that window are not kept with it). Mail is checked for while Cloudmail's window is the active one, and
-at once when you come back to it.
-
-To open `mailto:` links in Cloudmail: `xdg-mime default cloudmail.desktop x-scheme-handler/mailto`.
-
-`cloudmail open <id>` shows one item: a thread's ID (`t_…`)
-opens the thread in the window, in the list it is on if that lists it and over the Inbox otherwise, and a draft's
-ID (`d_…`) opens the draft in a compose window. The app is started
-if it is not running, and its window brought forward if it is. A thread opened so is marked read, as one you click
-is. Anything else but a `mailto:` link or `cloudmail:screener` is refused, and nothing opens.
-
-The app speaks the language picked in Omarchy (Setup > Region > Language) and follows a change while it runs, reading
-right to left where the language does; the mail itself is shown as it came. Only English is translated so far.
-
-Upgrading from before 0.8: the app is now `cloudmail` to the desktop, as the command is (its `.desktop` file, icon and
-window class were `com.ferdousbhai.Cloudmail`), and `cloudmail open` starts it in place of `cloudmail-gtk`. A
-`mailto:` default that named the old `.desktop` file is moved to the new one the next time Cloudmail runs, and drafts,
-settings and keyring entries are where they were. `cloudmail-gtk` is still installed and runs `cloudmail open`, so
-a key binding that names it keeps working; a Hyprland window rule of your own that names `com.ferdousbhai.Cloudmail`
-needs `cloudmail` instead.
+Archive, Inbox move, and Delete offer a brief Undo toast. Forwarding opens a draft with quoted text and attachments (auto-deleted if closed untouched).
 
 ## Web client
 
-Your mail in a browser, on a computer or a phone, served by your own worker at a host of yours. The worker signs
-people in itself: you with your Cloudflare account, everyone else with a Google account you gave them.
+Browser/mobile PWA served directly from your Worker on your own hostname, with built-in OIDC sign-in (Cloudflare for you, optional Google for invited users).
 
 ```sh
-cloudmail web enable mail.yourdomain.com --dry-run   # what it would do
-cloudmail web enable mail.yourdomain.com             # serves it there, deploys the worker, says how to sign in
-cloudmail web enable mail.yourdomain.com mails.yourdomain.com   # at more than one host: the first is its address
-cloudmail web cloudflare --client-id <ID>            # you sign in with Cloudflare, through your own OAuth client
-cloudmail web google --client-id <ID> < secret.txt   # optional: others sign in with Google
-cloudmail web allow sam@gmail.com sam                # that Google account opens sam's mail
-cloudmail web status                                 # the host, how people sign in, and which Google accounts
+cloudmail web enable mail.yourdomain.com [--dry-run]     # supports multiple hosts; first is primary
+cloudmail web cloudflare --client-id <ID>                # admin sign-in via Cloudflare OAuth
+cloudmail web google --client-id <ID> < secret.txt       # optional: invited users via Google (--remove disables)
+cloudmail web allow sam@gmail.com sam                    # map Google email -> Cloudmail user
+cloudmail web status
 ```
 
-**You** sign in with your Cloudflare account, through an OAuth client you make once in the Cloudflare dashboard (no
-API makes one): *Manage Account* → *OAuth clients* → *Create client*, with response types *Code* and *ID Token*, grant
-type *Authorization Code*, token endpoint authentication *None (PKCE)*, redirect URL
-`https://mail.yourdomain.com/auth/callback` and the scope *User Details Read*, which sign-in asks for (Cloudflare's
-consent page fails on a sign-in that asks for no permission). `web enable` prints these steps until it's done; with
-more than one host, the client lists each host's redirect URL. `cloudmail web cloudflare --client-id <ID>` then
-records it, and records the Cloudflare user `cf` is signed in as (from Cloudflare's `/user`): an id token from that
-client whose subject is anyone else is refused, the page says which user it was, and the worker logs it. A client made
-in the dashboard is private to your account: only its members can sign in through it at all.
-
-**Everyone else** signs in with Google, through a Google OAuth client of yours (a *Web application*, its authorized
-redirect URI `https://mail.yourdomain.com/auth/callback`): `cloudmail web google --client-id <ID>` reads its secret
-from stdin and keeps it as the Worker secret `GOOGLE_CLIENT_SECRET`, never in D1, a command line or a log
-(`--remove` turns it off). Each Google account opens the mail of the user `cloudmail web allow <email> <user>` gave it
-to; Google must have verified the address.
-
-The worker checks every id token itself (RS256 against the provider's published keys, its issuer, your client as its
-audience, its expiry and the nonce of that sign-in, with PKCE and a state for the code), then gives the browser a
-session for a day: an `HttpOnly`, `Secure`, `SameSite=Lax` `__Host-` cookie signed with a key the worker made for
-itself, naming a session kept in D1. *Sign out* ends it in the worker; so do `cloudmail user revoke`, `web remove`
-of that Google account, and a change to the Cloudflare user recorded for you. Nothing runs in front of the host:
-`web enable` deletes the Cloudflare Access application and policy an older cloudmail put there, and says so. Run
-without a browser login, the token needs **Zone**: Workers Routes (Edit) for the host's zone, **User**: User Details
-(Read) for `web cloudflare`, and, to take away what an older cloudmail made, **Account**: Access: Apps and Policies
-(Edit).
-
-What it has, from HEY and Gmail:
-
-- **The Screener** decides who reaches you: *Yes* lets a sender into your **Inbox**, *No* keeps them out.
-- The Inbox shows *New for you* above *Previously seen*. **Reply Later** and **Set Aside** piles sit under it;
-  **snooze** brings a thread back at a time you pick, or sooner when someone writes.
-- Threads that fold read messages away, search with Gmail's words (`from:`, `to:`, `subject:`, `has:attachment`,
-  `before:`, `after:`, `older_than:7d`, `is:unread`, `is:starred`, `label:travel`, `in:sent`, `"a phrase"`, `-word`),
-  and the desktop app's keys (`j`/`k`, `e` done, `r` reply, `a` reply all, `c` compose, `/` search, `?` for all of
-  them).
-- Gmail's **stars** (`*`, and a *Starred* box, `6`), **labels** with colours (`t` puts them on a thread or makes a
-  new one; each has its own box in the sidebar, where right-click or *Edit* renames, recolours or deletes it) and
-  **Forward** (`f` the latest message, `F` the whole thread, with its files), sent with the same undo as any message.
-  `s` and `l` stay Set Aside and Reply Later here, as in HEY; in the desktop app, which has neither, they are star and
-  labels.
-- Outgoing messages wait ten seconds on the worker before sending, with *Undo* to pull them back to
-  the composer. Drafts save as you type; replies come from the address the mail was sent to; attachments by picker or
-  drag and drop, and opened in place (images, PDF, text) or downloaded.
-- Remote images stay blocked until you ask (`L`); mail HTML is cleaned on the worker and shown in a sandboxed frame
-  that runs no scripts. The page loads nothing from anywhere else, has a strict Content Security Policy and no
-  analytics.
-- New mail appears the moment it's stored (the same push as `cloudmail watch`), and on focus otherwise.
-- Installable from the browser (on a phone: *Add to Home Screen*). Its service worker keeps only the page itself
-  offline, never mail.
+- **Cloudflare OAuth client** (create once under *Manage Account › OAuth clients*): response types *Code* + *ID Token*, grant *Authorization Code*, token auth *None (PKCE)*, redirect URL `https://mail.yourdomain.com/auth/callback` (one per host), scope *User Details Read*. `web cloudflare` pins sign-in to your Cloudflare `/user` ID.
+- **Google OAuth client**: *Web application* with redirect URI `https://mail.yourdomain.com/auth/callback`; `web google` stores the secret as Worker secret `GOOGLE_CLIENT_SECRET` via stdin.
+- **Headless token permissions**: also add **Zone: Workers Routes (Edit)**, **User: User Details (Read)**, and (to remove legacy Cloudflare Access apps) **Account: Access: Apps and Policies (Edit)**.
+- **Features**: Screener, Inbox (*New for you* / *Previously seen*), **Reply Later**, **Set Aside**, **snooze**, Gmail-style search (`from:`, `has:attachment`, `older_than:7d`, `is:starred`, `label:`), stars (`*`), colored labels (`t`), forward (`f`/`F`), 10-second server-side **Undo Send**, sanitized sandboxed HTML frames with strict CSP, WebSocket push, and installable PWA (caches app shell only, never mail). Note: `s`/`l` map to Set Aside / Reply Later in web, and star / labels in desktop.
 
 ## Bar widget
 
-Cloudmail in [Omarchy](https://omarchy.org)'s bar: a letter with the number of unread threads in your
-Inbox, lit in the bar's active colour when there is unread mail or a sender waiting in the Screener,
-plain when there is neither, and dimmed with the letter struck through until an account is set up.
+[Omarchy](https://omarchy.org) bar widget: shows unread count, highlights when unread mail or a Screener sender awaits, and drops a card listing up to 6 newest unread senders/subjects (plain text only, no message bodies, no mutations) plus *Open Screener* when needed.
 
 <p align="center">
   <img src="preview.png" alt="Cloudmail in the bar, a letter and the number 3, and the card under it: 3 unread, 1 sender waiting, then three threads as sender and subject, and the button Open Screener" width="400">
 </p>
 
-A click drops a card from the bar, as Omarchy's own widgets do. It says in one line how things
-stand ("3 unread, 1 sender waiting"), then lists the six newest unread threads, each as who wrote
-and the subject, and counts the rest. A click on a thread opens the app, so "Open Cloudmail" is there
-only when no thread is listed; "Open Screener" is there when someone is waiting. The card shows senders and subjects only, never
-what a message says, and nothing in it marks mail read, archives it or screens a sender.
-
 ```sh
-omarchy plugin add https://github.com/ferdousbhai/cloud-mail.git --enable   # add it to the bar
-omarchy plugin update ferdousbhai.cloudmail                                 # update it
-omarchy plugin remove ferdousbhai.cloudmail                                 # remove it
+omarchy plugin add https://github.com/ferdousbhai/cloud-mail.git --enable
+omarchy plugin update ferdousbhai.cloudmail
+omarchy plugin remove ferdousbhai.cloudmail
 ```
 
-After an update the bar may keep running the previous version because the Omarchy shell re-creates an updated plugin from cached code ([omacom/omarchy#21053](https://github.com/omacom/omarchy/issues/21053)). If it looks or behaves unchanged, run `omarchy restart shell` once; turning the plugin off and on is not enough.
+If an updated widget keeps showing the old code ([omacom/omarchy#21053](https://github.com/omacom/omarchy/issues/21053)), run `omarchy restart shell` once.
 
-It needs the `cloudmail` package ([Install](#install)) and an account set up in it; the widget is
-not part of the package. Without the package, its card says so, with an "Install Cloudmail…" button
-that opens [Install](#install) in your browser. The widget reaches nothing itself: it runs
-`cloudmail inbox --unread` and `cloudmail screener`, which read your mail as the app does, when the
-bar starts, every fifteen minutes after that, and when you open the card. With no account set up it
-asks only when you open the card. If a look fails (you are offline, a sign-in ran out) it says so,
-dimmed, and keeps what it last knew.
+Requires the `cloudmail` package ([Install](#install)); without it, the card shows an *Install Cloudmail…* button pointing to `#install`. The widget makes no network calls itself: it runs `cloudmail inbox --unread` and `cloudmail screener` at startup, every fifteen minutes, and when you open the card.
 
 ## Share it with someone
 
-Someone whose domains are in your Cloudflare account can read and send their own mail through your
-deployment, without a Cloudflare login or a deployment of their own. You do the Cloudflare side:
+Invite others whose domains live in your Cloudflare account (or share a mailbox like `support@`) without giving them Cloudflare access:
 
 ```sh
-cloudmail user invite sam --mailbox sam@theirdomain.com          # creates their mailbox, prints a one-time link (7 days)
-cloudmail mailbox add sam@theirdomain.com --user sam --route     # points the address at your worker
-cloudmail settings set forward-to sam@oldinbox.com --user sam    # optional: a copy to their old inbox while they switch
+cloudmail user invite sam --mailbox sam@theirdomain.com          # 1) create user + 7-day single-use invite link
+cloudmail mailbox add sam@theirdomain.com --user sam --route     # 2) route address (invite first so mail never hits yours)
+cloudmail settings set forward-to sam@oldinbox.com --user sam    # optional migration copy
 ```
 
-Invite first, then route, so their mail never lands in yours. The routing step asks before taking
-an address from an existing forward or worker, like setup does. The link is a credential: send it to
-them only.
-
-**They** [install Cloudmail](#install) (they don't run `setup`) and connect once:
+They [install Cloudmail](#install) and run:
 
 ```sh
 cloudmail connect 'https://cloudmail.<you>.workers.dev/invite/inv_…'
 ```
 
-Then they open Cloudmail from the app launcher. They get their own token (in their keyring),
-mailboxes, Screener and settings, and see only their own mail; you see only yours. Upgrades stay with
-you: re-running `cloudmail setup` updates the worker for everyone.
-
-- `cloudmail user list` shows who's connected.
-- `cloudmail user invite sam` again gives a new link (an expired one, or another machine of theirs);
-  the machines they already use stay signed in.
-- Anyone adds their own machines, you included: `cloudmail machine add` on one that's signed in prints
-  a one-time link, and `cloudmail connect <link>` on the other signs it in with a token of its own.
-  Nothing is copied between them and none is signed out; `cloudmail machine list` shows them and
-  `cloudmail machine remove <id>` signs one out. With no signed-in machine at hand, `cloudmail setup`
-  on the new one (logged in to Cloudflare) adds its token the same way.
-- `cloudmail user revoke sam` signs them out (their mail stays; `--purge` deletes it, and you remove
-  their addresses' routing).
-- Everyone may send at most 50 messages an hour and 300 a day, you included, so a runaway script or a lost
-  token can't send much from your domains before you notice. `cloudmail user limit sam` shows someone's limits,
-  `cloudmail user limit sam --per-hour 20 --per-day 100` changes them (`0` stops their sending, `--reset` is
-  the default again), and `cloudmail user limit owner …` is yours. A send over a limit is refused and says when
-  sending works again; a message waiting out its undo window goes back to Drafts, saying why.
-- `cloudmail mailbox share support@yourdomain.com sam` shares a mailbox: sam gets their own copy of its mail from
-  then on (their own Screener decisions, labels and read state) and may send from it, and whatever one of you sends
-  from it shows in the others' copy of the thread. `cloudmail mailbox list --all` shows who shares each;
-  `cloudmail mailbox unshare support@yourdomain.com sam` takes sam off (what they have stays theirs).
-- They should know that, as the Cloudflare account's owner, you can read their mail in D1 and R2.
-
-In the app, **People** in the sidebar (shown only to you, the admin) does the same: lists who's on
-your worker and whether they've connected, invites someone and copies their link or `connect`
-command, makes a new link, adds an address, sets their copy-to address, and signs them out or
-removes them. Routing an address still takes `cloudmail mailbox add … --route`.
+- **Multi-machine**: `cloudmail machine add` (from any signed-in machine) generates a one-time link for another device with its own token; `machine list` / `machine remove <id>` manage devices. Admin can also run `cloudmail setup` on a new machine without `--force`.
+- **Admin controls**: `user list`, `user invite <name>` (re-issue link without signing out existing devices), `user revoke <name> [--purge]`, and **People** in the desktop sidebar (routing still uses CLI). Note: the Cloudflare account admin can read all users' data in D1/R2.
+- **Send limits**: default 50/hour and 300/day per user (including `owner`). Adjust with `cloudmail user limit <name> --per-hour N --per-day N` (`0` blocks sending; `--reset` restores defaults).
+- **Shared mailboxes**: `cloudmail mailbox share support@a.com sam` gives each member their own copy/Screener/labels/read state from that point forward and syncs replies sent from it across members (`mailbox unshare`, `mailbox list --all`).
 
 ## For AI agents
 
-The CLI is its own documentation. When output is piped, every command prints a JSON envelope
-(`ok`, `data`, `summary`, `breadcrumbs` suggesting next commands), and nothing ever prompts. A command
-exits 0 on success and 1 on any failure, with the error on stderr: JSON with a stable `code` and `kind`
-(`usage`, `auth`, `not_found`, `unavailable`, `other`) when piped.
+When piped, every command emits one JSON envelope `{ok, data, summary, breadcrumbs, meta}` on stdout, never prompts, and exits `0` or `1` with `{ok:false, error:{code, kind, message, hint}}` on stderr (`kind`: `usage`, `auth`, `not_found`, `unavailable`, `other`).
 
 ```sh
-cloudmail skill install       # install the agent skill (setup, inviting people, daily use) for
-                              # Claude Code, Codex and other agents reading ~/.agents/skills
-cloudmail skill remove        # remove it again
+cloudmail skill install       # installs SKILL.md for Claude Code, Codex, and ~/.agents/skills
 cloudmail agent-guide         # concepts, output format, errors, workflows
-cloudmail help output         # one part of it: also exit-codes, environment
-cloudmail commands --json     # every command, flag and example
+cloudmail help output         # topics: output, exit-codes, environment
+cloudmail commands --json     # machine-readable schema of all commands, flags, examples
 ```
 
-The skill ([skills/cloudmail/SKILL.md](skills/cloudmail/SKILL.md)) walks an agent through setting
-up all your domains with the Cloudflare CLI (or connecting with an invite), inviting others,
-and using the CLI. The installed copy is
-refreshed automatically when a new cloudmail runs, and only a copy cloudmail wrote (marked
-`.managed-by-cloudmail`) is ever changed or removed.
+Managed skill copies (`.managed-by-cloudmail`) auto-refresh on CLI upgrades; custom copies are left untouched.
 
 ### From claude.ai and other apps (MCP)
 
-An agent that can't run `cloudmail`, such as claude.ai and Claude's phone apps, uses your mail through MCP instead:
-your worker is also a remote MCP server, at the web client's host. Set up the [web client](#web-client) first (the
-app signs you in through it), then in claude.ai: *Settings* → *Connectors* → *Add custom connector*, with the URL
+Set up the [web client](#web-client), then add a custom connector in claude.ai (*Settings › Connectors › Add custom connector*) with URL `https://<your web host>/mcp` (leave advanced settings empty; dynamic client registration + OAuth 2.1 handle auth). Connectors sync to Claude mobile apps and work for any `web allow` user.
 
-```text
-https://<your web host>/mcp
-```
-
-and nothing in the advanced settings (the app registers itself). *Connect* opens your web client's sign-in, then a
-page naming the app, the site it goes back to, whose mail it gets and what it may do; *Allow* sends you back. A
-connector added on claude.ai is in Claude's phone apps too. Anyone you gave the web client to (`cloudmail web allow`)
-connects their own mail the same way.
-
-Its tools list threads by folder (Inbox, Screener, Reply Later, Set Aside, Sent, Drafts, Archive, Starred) or label,
-search, read a thread with its mailbox's reply notes, mark read, archive or move back, star, label, put on a pile,
-screen senders in or out, and write, change, discard and send drafts (replies and forwards too) or send a new message.
-Sending counts against the person's sending limit. Nothing deletes mail (only a draft the agent discards), attachments
-are listed but not read or added, and nothing of the admin's (people, mailboxes, settings) is there.
-
-```sh
-cloudmail mcp list            # the apps you let in, when each last used your mail, and the URL to connect another
-cloudmail mcp revoke <id>     # disconnect one: its tokens stop working at once
-```
-
-`cloudmail user revoke` disconnects all of that person's apps. An app that takes a header instead of signing in may
-send a machine's token (`Authorization: Bearer …`, from `cloudmail config show --show-token`); it opens that person's
-mail the same way.
+MCP tools support listing, searching, reading (with `reply_notes`), organizing (read/archive/star/label/piles/screen), drafting, and sending (under send limits). They never delete mail (only discarded drafts), do not read/upload attachments, and expose no admin endpoints. Manage connections with `cloudmail mcp list` and `cloudmail mcp revoke <id>`. Non-OAuth clients can pass a machine token via `Authorization: Bearer …`.
 
 ## Limitations
 
-What it doesn't do, so you know before you move a domain:
-
-- Only handles mail on domains you own. HEY, Gmail and iCloud Mail are not covered: use
-  [`hey`](https://github.com/basecamp/hey-cli),
-  [`gwscli`](https://developers.google.com/workspace/guides/workspace-cli), and
-  [iCloud for Omarchy](https://github.com/ferdousbhai/icloud-for-omarchy)'s `icloud` for those.
-- Linux only for the native app and CLI. The desktop app (GTK4 + WebKitGTK) is packaged for
-  Arch/Omarchy on x86_64 and aarch64, and the CLI runs on other Linux systems too; both store
-  their token in a Secret Service keyring, which macOS and Windows don't have.
-- No native mobile app. On a phone, use the [web client](#web-client) (installable to the home
-  screen), Claude's app with [the MCP connector](#from-claudeai-and-other-apps-mcp), or
-  `--forward-to` to copy mail to another inbox. The web client needs a host on one of your domains
-  and an OAuth client you create in the Cloudflare dashboard; invited users need a Google account.
-- Sending needs Cloudflare's Workers Paid plan (about $5/month, 3,000 emails/month included,
-  then $0.35 per 1,000). Receiving works on the free plan, and so does `cloudmail watch`'s push
-  (its SQLite Durable Object fits the free plan's 100,000 daily requests).
-- Cloudflare Email Sending is in beta: outgoing messages cap at 5 MiB once encoded (about 3.5 MiB
-  for attachments) and 50 recipients.
-- No import of existing mail; Cloudmail starts from mail that arrives after setup.
-- Built for one admin and a few invited people, not an organization: you can invite others
-  ([Share it](#share-it-with-someone)) and share a mailbox, but there are no roles or groups, and
-  a new shared-mailbox member receives mail from that point forward.
+- **Custom domains only**: not for HEY ([`hey`](https://github.com/basecamp/hey-cli)), Gmail ([`gwscli`](https://developers.google.com/workspace/guides/workspace-cli)), or iCloud Mail ([`icloud`](https://github.com/ferdousbhai/icloud-for-omarchy)).
+- **Linux only** for CLI and desktop app (requires a Secret Service keyring; packaged for Arch/Omarchy x86_64 & aarch64).
+- **No native mobile app**: use the installable [web client](#web-client), Claude's [MCP connector](#from-claudeai-and-other-apps-mcp), or `--forward-to`.
+- **Cloudflare plan & beta caps**: sending requires Workers Paid (~$5/mo, 3,000 emails/mo included, then $0.35/1,000); Email Sending caps encoded messages at 5 MiB (~3.5 MiB attachments) and 50 recipients. Receiving and `watch` push fit the free plan.
+- **No mail import**: starts from mail received after setup.
+- **Small-group model**: one admin + invited users + shared mailboxes (forward-only on join); no org roles or groups.
 
 ## How it compares
 
-- **[cloudflare/agentic-inbox](https://github.com/cloudflare/agentic-inbox)** is Cloudflare's own
-  self-hosted email client on the same platform: a web app with a built-in AI agent (Workers AI),
-  one Durable Object per mailbox, and Cloudflare Access for sign-in. It has a deploy button, but
-  you turn on Email Routing and Email Service yourself in the dashboard. Cloudmail adds a native
-  Linux desktop app and CLI alongside its web client, includes HEY's Screener, automates routing,
-  sending and DNS setup, and exposes a CLI and MCP server to whichever agent you already use rather
-  than building one in.
-- **[maillab/cloud-mail](https://github.com/maillab/cloud-mail)** ("Cloud Mail") is a separate
-  project: a responsive web mail service on Cloudflare Workers, with multiple users and admin
-  roles, sending through Resend, and a live demo. Pick it if you need Resend sending or multi-admin
-  accounts for many people. Cloudmail is for your mail across several domains, plus a few people
-  you invite, with a Screener and a native Linux app.
-- **HEY** is where the Screener idea comes from. HEY is hosted; Cloudmail runs on your domain in
-  your Cloudflare account.
+- **[cloudflare/agentic-inbox](https://github.com/cloudflare/agentic-inbox)**: Cloudflare's Workers webmail with built-in Workers AI, one DO per mailbox, and Access auth, requiring manual Email Routing/Service dashboard setup. Cloudmail adds a native Linux app, CLI, Screener, automated DNS/routing/sending setup, and brings-your-own-agent CLI/MCP.
+- **[maillab/cloud-mail](https://github.com/maillab/cloud-mail)**: multi-admin Cloudflare Workers webmail sending via Resend. Pick it for Resend or multi-admin orgs; pick Cloudmail for native Linux + Screener + pure Cloudflare sending.
+- **HEY**: hosted service that inspired the Screener; Cloudmail self-hosts it on your own Cloudflare account.
 
 ## Security notes
 
-- Each person has their own bearer token, kept in their keyring (the Secret Service) and nowhere
-  else; a config.toml from an older version has its token moved there on first use. Without a
-  keyring, Cloudmail stops and says so rather than keep it in a file. The first machine's token
-  is the worker's `API_TOKEN` secret. Every other machine's token (the admin's later ones and invited
-  people's) and one-time invite codes are stored on the worker only as SHA-256 hashes, and every API call answers for its token's user only.
-- Message HTML is untrusted. The desktop app renders it with JavaScript disabled, remote loads
-  blocked and links opened in your browser. The web client has the worker strip scripts, handlers, forms and
-  frames from it and shows it in a sandboxed frame under its own Content Security Policy, with remote images off
-  until asked.
-- The web client lets in nobody but you, signed in to your Cloudflare account through your own private OAuth client,
-  and the Google accounts you gave to someone with `web allow`: the worker verifies each sign-in's id token itself
-  (signature, issuer, audience, expiry, nonce; PKCE and state for the code), and a session is a signed cookie naming
-  a row in D1 that sign-out, `user revoke` and `web remove` delete. A mailbox's address signs nobody in. Its writes
-  need a same-origin request with a header a form can't send.
-- An app connected through MCP gets one person's mail and no admin powers. It signs in by OAuth 2.1 on the web
-  client's host, which the worker runs itself: an app registers its redirect URIs (matched exactly), the person signs
-  in to the web client and allows it on a page that runs no script, and the app trades a two-minute, single-use code
-  with its PKCE (S256) verifier for an access token (an hour) and a refresh token (30 days, replaced each time it is
-  used). A code or refresh token used twice ends the connection. Every code and token is random, kept only as a
-  SHA-256 hash, and ended by `cloudmail mcp revoke` and `user revoke`. Mail is untrusted input to the agent too: the
-  server tells it so, and to draft unless asked to send.
-- Screening trusts the `From` address only when its domain authenticated the message: DMARC, or,
-  for domains without a DMARC policy, DKIM or SPF aligned with the From domain (the same test DMARC
-  applies). Mail from a domain with no working SPF or DKIM therefore waits in the Screener each time.
-- Mail that can't be parsed or stored is never bounced: the raw message is kept in R2 under `failed/`.
+- **Credentials**: bearer tokens live only in Secret Service (refuses to fall back to plaintext files). All machine tokens, invites, web sessions, and MCP OAuth codes/tokens are stored on the Worker as SHA-256 hashes (only the first admin machine uses the `API_TOKEN` secret).
+- **Untrusted HTML**: desktop WebKitGTK disables JavaScript and remote loads and opens links externally; web sanitizes HTML on the Worker and renders inside a sandboxed iframe with strict CSP and remote images off by default.
+- **Web auth & CSRF**: Worker verifies OIDC ID tokens directly (JWKS RS256, `iss`, `aud`, `exp`, `nonce`, PKCE, `state`), issues 24h HMAC-signed `HttpOnly; Secure; SameSite=Lax` `__Host-` cookies backed by revocable D1 sessions, and requires `x-cloudmail: web` + `Sec-Fetch-Site: same-origin` on writes.
+- **MCP OAuth 2.1**: exact registered redirect URIs, zero-script consent page, PKCE S256, 2-minute single-use codes, 1h access tokens, 30d rotating refresh tokens (replay revokes the entire grant), non-admin scope, no mail deletion.
+- **Anti-spoofing & durability**: Screener trusts `From` only on DMARC pass or aligned DKIM/SPF when no DMARC policy exists. Unparseable/unstorable inbound mail is never bounced; raw bytes go to R2 under `failed/`.
 
 ## Optional Recall search
 
-Enter `~ QUERY` in the desktop search field to rank currently loaded thread subjects, senders, and
-snippets locally through an optional Recall service (it does not search the full archive or fetch
-message bodies). Cloudmail never installs Recall or downloads embedding weights, contacts Recall
-only for `~` queries with a bounded timeout, and falls back to server text search if Recall is
-unavailable or warming up.
+Prefix a desktop search with `~ QUERY` to semantically rerank currently loaded thread headers/snippets via an optional local Recall service (does not query the full archive or bodies; bounded timeout; falls back to server text search if unavailable; Cloudmail never installs Recall or downloads models).
 
 ## Contributing
 
-Development setup, tests and how releases are cut:
-[CONTRIBUTING.md](CONTRIBUTING.md).
+Development, tests, and release process: [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 

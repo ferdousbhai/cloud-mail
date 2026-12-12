@@ -1,39 +1,27 @@
 # The Screener
 
-The first email from someone new doesn't reach your Inbox. It waits in the **Screener** until you
-say yes or no, once, for that sender.
+First-time senders do not enter your Inbox; they wait in the **Screener** for a one-time decision per lowercase address:
 
-- **Yes** (`y` in the app, `cloudmail screener approve alice@example.com`): their waiting mail moves
-  to the Inbox, and everything they send later goes straight there.
-- **No** (`n`, `cloudmail screener block spam@bad.biz`): their mail moves to Blocked, marked read,
-  and later mail from them goes there too. Nothing is bounced, so the sender can't tell. Changed
-  your mind? Approve them, and their blocked mail comes back to the Inbox, unread.
+- **Yes** (`y` in app, `cloudmail screener approve <email>`): moves waiting mail to Inbox; future mail delivers straight there.
+- **No** (`n` in app, `cloudmail screener block <email>`): moves mail to Blocked (marked read), hides future mail, and never bounces. Re-approving later moves blocked mail back to Inbox as unread.
 
-`cloudmail screener` lists who's waiting; `cloudmail senders` lists everyone you've already decided on.
+Inspect waiting senders with `cloudmail screener` and decided senders with `cloudmail senders`.
 
-## Who skips it
+## Who bypasses the Screener
 
-- Anyone in To, Cc or Bcc of a message you send is screened in. From a shared mailbox, that
-  applies only to you: what another member sends lets no one past your Screener.
-- Addresses set up with `:direct` (for example `support@a.com:direct`) deliver straight to the
-  Inbox, so a role address doesn't make customers wait.
-- Mail from your own addresses goes to the Inbox, as long as it really is from you (see below).
+- Anyone you email (To, Cc, or Bcc) is auto-approved. On a shared mailbox, auto-approval applies only to the member who sent the message.
+- Direct mailboxes configured with `:direct` (`screen: false`, e.g., `support@a.com:direct`) deliver unknown senders straight to Inbox.
+- Mail from your own addresses goes to Inbox only when authenticated (below).
 
-Mail to an address on your domain that has no mailbox entry is screened.
+Addresses on your domain without a mailbox entry are screened by default.
 
-## Forged mail can't get past it
+## Sender authentication (anti-spoofing)
 
-A decision is about an address, and anyone can type any address into `From`. So Cloudmail only
-trusts `From` when the sender's domain authenticated the message: DMARC passed, or, for a domain
-with no DMARC policy, DKIM or SPF aligned with the From domain (the same test DMARC applies). Mail
-that fails:
+Screening trusts `From` only when the message is **verified**: DMARC passed, or (when the domain publishes no DMARC policy) DKIM or SPF passed aligned with the `From` organizational domain. Any other DMARC verdict fails verification.
 
-- can't ride on an earlier "yes": it waits in the Screener even from someone you approved;
-- can't join an existing conversation by quoting its Message-ID, and can't lift one out of the Screener;
-- claiming to come from one of your own addresses goes to Blocked.
+Unverified mail:
+- Cannot use an existing approval: it waits in the Screener even for approved senders.
+- Cannot join an existing thread (by `In-Reply-To`/`References` or 7-day subject fallback) and cannot lift a thread out of the Screener.
+- Claiming one of your own addresses goes straight to Blocked.
 
-The same rules stop a sender who is still waiting from slipping into a conversation in your Inbox:
-until you say yes, their mail only adds to their own Screener thread. That holds for a reply joined by its subject
-(when its headers name no conversation) too.
-
-A domain with no working SPF or DKIM therefore waits in the Screener every time. That's on purpose.
+Pending senders also cannot slip into existing Inbox/Archive threads; until approved, their mail only appends to their own Screener thread. Domains without working SPF or DKIM intentionally wait in the Screener every time.
