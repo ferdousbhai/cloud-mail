@@ -501,20 +501,11 @@ fn google(ctx: &Ctx, client_id: Option<&str>, cf: &CfArgs) -> CliResult {
     let client_id = checked_id(client_id, "an OAuth client ID")?;
     // The secret first, then the client: sign-in works only once both are there.
     let secret = if cf.dry_run { String::new() } else { read_secret()? };
-    w.mutate(
+    w.set_secret(
         &format!("set the {GOOGLE_SECRET} secret"),
-        &[
-            "workers",
-            "secrets",
-            "update",
-            GOOGLE_SECRET,
-            "--worker",
-            &worker,
-            "--type",
-            "secret_text",
-            "--text",
-            &secret,
-        ],
+        &worker,
+        GOOGLE_SECRET,
+        &secret,
     )?;
     w.perform(
         "let people sign in with Google",

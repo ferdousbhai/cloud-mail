@@ -468,13 +468,10 @@ pub struct Step {
 }
 
 /// A command line for display, quoting arguments the shell would split or expand.
-/// A command as it is shown, with a secret's value (cf takes it only as `--text`) as `***`.
 fn shell_line(program: &[String], args: &[&str]) -> String {
     let mut parts = program.to_vec();
-    parts.extend(args.iter().enumerate().map(|(i, a)| {
-        if i > 0 && args[i - 1] == "--text" {
-            "***".to_string()
-        } else if a.contains([' ', '"', '[', '{', '*', '$']) {
+    parts.extend(args.iter().map(|a| {
+        if a.contains([' ', '"', '[', '{', '*', '$']) {
             format!("'{a}'")
         } else {
             a.to_string()
@@ -564,7 +561,7 @@ impl Cf {
 
     /// Runs a read-only cf command (also during --dry-run, where its result only informs the plan).
     pub fn query(&self, args: &[&str]) -> CliResult<String> {
-        self.exec(&self.program, args)
+        self.exec(&self.program, args, None, None)
     }
 
     /// Like `query`, but during --dry-run a failure reads as empty output so the plan can continue.
@@ -577,13 +574,42 @@ impl Cf {
 
     /// Runs a mutating command, or records it as planned during --dry-run.
     pub fn mutate(&mut self, step: &str, args: &[&str]) -> CliResult<String> {
-        self.perform(step, Some(self.render(args)), None, |w| w.exec(&w.program, args))
+        self.perform(step, Some(self.render(args)), None, |w| {
+            w.exec(&w.program, args, None, None)
+        })
+    }
+
+    /// Sets a Worker `secret_text` binding via `workers secrets bulk-edit --file /dev/stdin`
+    /// so the secret value never enters subprocess arguments, and scrubs it from any error.
+    pub fn set_secret(&mut self, step: &str, worker: &str, name: &str, value: &str) -> CliResult<String> {
+        let args = [
+            "workers",
+            "secrets",
+            "bulk-edit",
+            "--worker",
+            worker,
+            "--file",
+            "/dev/stdin",
+        ];
+        self.perform(step, Some(self.render(&args)), None, |w| {
+            let payload = serde_json::json!({
+                "secrets": {
+                    name: {
+                        "name": name,
+                        "type": "secret_text",
+                        "text": value,
+                    }
+                }
+            })
+            .to_string();
+            w.exec(&w.program, &args, Some(&payload), Some(value))
+        })
     }
 
     pub fn run_program(&mut self, step: &str, program: &[&str]) -> CliResult<()> {
         let (bin, args) = program.split_first().expect("a program to run");
         self.perform(step, Some(program.join(" ")), None, |w| {
-            w.exec(&[bin.to_string()], args).map(drop)
+            w.exec(&[bin.to_string()], args, None, None).map(drop)
         })
     }
 
@@ -611,22 +637,39 @@ impl Cf {
         }
     }
 
-    fn exec(&self, program: &[String], args: &[&str]) -> CliResult<String> {
-        let out = self
+    fn exec(&self, program: &[String], args: &[&str], stdin: Option<&str>, redact: Option<&str>) -> CliResult<String> {
+        let mut child = self
             .command(program, args)?
-            .stdin(Stdio::null())
-            .output()
+            .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .map_err(|e| {
                 CliError::generic(format!("could not run `{}`: {e}", program[0]))
                     .hint("install Node.js (npx) or pass --cf \"bunx cf\"")
             })?;
+        if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take())
+            && let Err(e) = pipe.write_all(input.as_bytes())
+            && e.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            return Err(CliError::generic(format!(
+                "could not write input to `{}`: {e}",
+                program[0]
+            )));
+        }
+        let out = child
+            .wait_with_output()
+            .map_err(|e| CliError::generic(format!("could not read output from `{}`: {e}", program[0])))?;
         let text = format!(
             "{}{}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
         if !out.status.success() {
-            let clean = strip_ansi(&text);
+            let mut clean = strip_ansi(&text);
+            if let Some(secret) = redact.filter(|s| !s.is_empty()) {
+                clean = clean.replace(secret, "***");
+            }
             let tail: Vec<&str> = clean.lines().filter(|l| !l.trim().is_empty()).collect();
             let tail = tail[tail.len().saturating_sub(6)..].join("\n");
             return Err(CliError::generic(format!(
@@ -1360,21 +1403,7 @@ fn run_with_config(args: &SetupArgs, interactive: bool, existing_cfg: Option<con
                 ],
             )?;
         } else {
-            w.mutate(
-                "set API_TOKEN secret",
-                &[
-                    "workers",
-                    "secrets",
-                    "update",
-                    "API_TOKEN",
-                    "--worker",
-                    &worker_name,
-                    "--type",
-                    "secret_text",
-                    "--text",
-                    &token,
-                ],
-            )?;
+            w.set_secret("set API_TOKEN secret", &worker_name, "API_TOKEN", &token)?;
         }
         let file = config::FileConfig {
             api_url: Some(url.clone()),
@@ -1884,6 +1913,63 @@ mod tests {
         let steps = steps_of(true);
         assert!(steps.iter().any(|s| s == "set API_TOKEN secret"), "{steps:?}");
         assert!(!steps.iter().any(|s| s == "add this machine's API token"), "{steps:?}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn set_secret_pipes_json_over_stdin_and_scrubs_errors() {
+        let dir = worker_dir("setup-secret-stdin");
+        let cf = dir.join("fake-cf");
+        let argv_log = dir.join("argv.log");
+        let stdin_log = dir.join("stdin.log");
+        std::fs::write(
+            &cf,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\ncat > '{}'\n",
+                argv_log.display(),
+                stdin_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&cf, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+
+        let secret = "cm_top_secret_owner_token_123";
+        let mut w = Cf::new(cf.to_str().unwrap(), dir.clone(), false, false);
+        w.set_secret("set API_TOKEN secret", "cloud-mail", "API_TOKEN", secret)
+            .unwrap();
+
+        let argv = std::fs::read_to_string(&argv_log).unwrap();
+        assert_eq!(
+            argv.trim(),
+            "workers secrets bulk-edit --worker cloud-mail --file /dev/stdin"
+        );
+        assert!(!argv.contains(secret), "secret must never appear in argv: {argv}");
+        let body: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&stdin_log).unwrap()).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "secrets": {
+                    "API_TOKEN": {
+                        "name": "API_TOKEN",
+                        "type": "secret_text",
+                        "text": secret,
+                    }
+                }
+            })
+        );
+        assert!(
+            !w.steps[0].command.as_deref().unwrap_or("").contains(secret),
+            "secret must never appear in recorded step command"
+        );
+
+        // If cf fails and echoes the secret on stderr, the returned error scrubs it.
+        std::fs::write(&cf, "#!/bin/sh\necho \"rejected: $(cat)\" >&2\nexit 1\n").unwrap();
+        let err = w
+            .set_secret("set API_TOKEN secret", "cloud-mail", "API_TOKEN", secret)
+            .unwrap_err();
+        let msg = format!("{err:?}");
+        assert!(!msg.contains(secret), "secret leaked into error: {msg}");
+        assert!(msg.contains("***"), "expected redacted error: {msg}");
         std::fs::remove_dir_all(dir).ok();
     }
 

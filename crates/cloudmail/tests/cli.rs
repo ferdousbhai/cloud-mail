@@ -2672,7 +2672,11 @@ fn web_google_takes_its_secret_from_stdin_never_the_command_line() {
     let dir = worker_dir(
         "web-google",
         r#"{"name":"cloudmail","database":{"name":"cloudmail","id":"d1"},"bucket":"cloudmail","web":{"host":"mail.example.org"}}"#,
-        r#"  "workers secrets list --worker cloudmail") echo '[{"name":"API_TOKEN","type":"secret_text"},{"name":"GOOGLE_CLIENT_SECRET","type":"secret_text"}]' ;;"#,
+        concat!(
+            r#"  "workers secrets list --worker cloudmail") echo '[{"name":"API_TOKEN","type":"secret_text"},{"name":"GOOGLE_CLIENT_SECRET","type":"secret_text"}]' ;;"#,
+            "\n",
+            r#"  "workers secrets bulk-edit --worker cloudmail --file /dev/stdin") cat > "$(dirname "$0")/cf.stdin"; echo '{}' ;;"#,
+        ),
     );
     let (cf, wd) = (dir.join("cf"), dir.to_str().unwrap().to_string());
     let cf = cf.to_str().unwrap();
@@ -2695,13 +2699,22 @@ fn web_google_takes_its_secret_from_stdin_never_the_command_line() {
     ));
     assert_eq!(v["ok"], true, "{v}");
     let log = read(&dir, "cf.log");
-    // cf takes a secret's value only as --text; what setup reports shows it as ***
+    // Secrets travel over stdin to `workers secrets bulk-edit --file /dev/stdin`, never in argv.
+    assert_eq!(log, "workers secrets bulk-edit --worker cloudmail --file /dev/stdin\n");
+    let stdin_json: Value = serde_json::from_str(&read(&dir, "cf.stdin")).unwrap();
     assert_eq!(
-        log,
-        "workers secrets update GOOGLE_CLIENT_SECRET --worker cloudmail --type secret_text --text GOCSPX-s3cret\n"
+        stdin_json,
+        json!({
+            "secrets": {
+                "GOOGLE_CLIENT_SECRET": {
+                    "name": "GOOGLE_CLIENT_SECRET",
+                    "type": "secret_text",
+                    "text": "GOCSPX-s3cret",
+                }
+            }
+        })
     );
     assert!(!v.to_string().contains("GOCSPX-s3cret"), "{v}");
-    assert!(v.to_string().contains("--text ***"), "{v}");
     assert!(!v.to_string().contains("s3cret"), "the secret is never printed: {v}");
     let puts: Vec<Value> = requests(&m)
         .into_iter()
