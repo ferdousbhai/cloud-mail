@@ -186,18 +186,30 @@ fn open_with(ui: &Rc<Ui>, draft: Draft, fresh: bool) {
     let attach = gtk::Button::new();
     omui::i18n::bind_label(&attach, "Attach…");
     omui::i18n::bind_tooltip(&attach, "Attach files (or drop them on this window)");
-    let error = Live::new(gtk::Label::builder().xalign(0.0).hexpand(true).wrap(true).build());
+    let error = Live::new(
+        gtk::Label::builder()
+            .xalign(0.0)
+            .hexpand(true)
+            .wrap(true)
+            .visible(false)
+            .build(),
+    );
     error.label.add_css_class("error");
+    error.label.connect_label_notify(|label| {
+        label.set_visible(!label.label().is_empty());
+    });
+    let spacer = gtk::Box::builder().hexpand(true).build();
     let hint = gtk::Label::new(None);
     omui::i18n::bind_label(&hint, "Ctrl+Enter to send · Esc to close");
     hint.add_css_class("dim-label");
     let send = gtk::Button::new();
     send.add_css_class("suggested-action");
     bottom.append(&attach);
-    bottom.append(&error.label);
+    bottom.append(&spacer);
     bottom.append(&hint);
     bottom.append(&send);
-    grid.attach(&bottom, 0, 7, 2, 1);
+    grid.attach(&error.label, 0, 7, 2, 1);
+    grid.attach(&bottom, 0, 8, 2, 1);
     window.set_child(Some(&grid));
     window.set_default_widget(Some(&send));
 
