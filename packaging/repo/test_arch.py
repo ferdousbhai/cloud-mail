@@ -21,7 +21,7 @@ def executable(path, content):
 
 
 class InstallerTests(unittest.TestCase):
-    def run_installer(self, arch, earlier=False, skill_refused=False, omarchy=True):
+    def run_installer(self, arch, earlier=False, with_skill=False, skill_refused=False, omarchy=True, pin_release=False):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             binary = root / 'bin'
@@ -42,7 +42,7 @@ class InstallerTests(unittest.TestCase):
             executable(binary / 'chown', 'exit 0\n')
             executable(binary / 'install', 'while [[ $# -gt 0 ]]; do case "$1" in -d) shift;; -o|-g) shift 2;; *) mkdir -p "$1"; shift;; esac; done\n')
             executable(binary / 'uname', f'echo {arch}\n')
-            executable(binary / 'curl', 'while [[ $1 != -o ]]; do shift; done; echo public-key > "$2"\n')
+            executable(binary / 'curl', 'echo "curl $*" >> "$CALL_LOG"; while [[ $1 != -o ]]; do shift; done; echo public-key > "$2"\n')
             executable(binary / 'gpg', "printf 'pub:u:4096:1:A89CA1A6A1E74251:1:::u:::scESC:\\nfpr:::::::::52130299581DAD685226900CA89CA1A6A1E74251:\\n'\n")
             executable(binary / 'getent', f"echo 'root:x:0:0::{home}:/bin/bash'\n")
             for command in ('pacman-key', 'pacman') + (('omarchy-pkg-add',) if omarchy else ()):
@@ -68,7 +68,13 @@ class InstallerTests(unittest.TestCase):
                             (system / tool.name).symlink_to(tool)
                 path = f'{binary}:{system}'
             env = dict(os.environ, PATH=path, CALL_LOG=str(log), USER='root', SUDO_USER='root', HOME=str(root / 'elsewhere'))
-            result = subprocess.run(['bash', str(script)], env=env, capture_output=True, text=True)
+            env.pop('CLOUDMAIL_RELEASES_URL', None)
+            args = []
+            if with_skill:
+                args.append('--with-skill')
+            if pin_release:
+                args.append('--pin-release')
+            result = subprocess.run(['bash', str(script), *args], env=env, capture_output=True, text=True)
             if arch not in ('x86_64', 'aarch64'):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse(log.exists())
@@ -76,8 +82,17 @@ class InstallerTests(unittest.TestCase):
                 return
             self.assertEqual(result.returncode, 0, result.stderr)
             repo = 'cloudmail-aarch64' if arch == 'aarch64' else 'cloudmail'
-            self.assertIn(f'[{repo}]', (etc / f'pacman.d/{repo}.conf').read_text())
+            release_tag = re.search(r'^RELEASE_TAG=(v[0-9.]+)$', source, re.M).group(1)
+            repo_conf = (etc / f'pacman.d/{repo}.conf').read_text()
+            self.assertIn(f'[{repo}]', repo_conf)
+            expected_server = (
+                f'https://github.com/ferdousbhai/cloud-mail/releases/download/{release_tag}'
+                if pin_release else
+                'https://github.com/ferdousbhai/cloud-mail/releases/latest/download'
+            )
+            self.assertIn(f'Server = {expected_server}\n', repo_conf)
             calls = log.read_text()
+            self.assertIn(f'releases/download/{release_tag}/{repo}-signing-key.asc', calls)
             if omarchy:
                 # Omarchy's command adds what is missing; pacman then brings a Cloudmail that was already
                 # installed up to the repository's version, with no question asked.
@@ -87,11 +102,15 @@ class InstallerTests(unittest.TestCase):
             else:
                 self.assertIn('pacman -Syu --needed --noconfirm cloudmail npm\n', calls)
                 self.assertNotIn('pacman -S --needed', calls)
-            # The agent skill is installed after the package, for the desktop user and in their home.
-            self.assertIn(f'cloudmail skill install HOME={home}\n', calls)
-            self.assertLess(calls.index('--needed --noconfirm'), calls.index('cloudmail skill install'))
-            self.assertEqual('Coding agents have the cloudmail skill (take it out with: cloudmail skill remove)\n' in result.stdout, not skill_refused)
-            self.assertEqual('The agent skill was not installed. To see why: cloudmail skill install\n' in result.stdout, skill_refused)
+            # The agent skill is opt-in (--with-skill), installed after the package for the desktop user.
+            if with_skill:
+                self.assertIn(f'cloudmail skill install HOME={home}\n', calls)
+                self.assertLess(calls.index('--needed --noconfirm'), calls.index('cloudmail skill install'))
+                self.assertEqual('Coding agents have the cloudmail skill (take it out with: cloudmail skill remove)\n' in result.stdout, not skill_refused)
+                self.assertEqual('The agent skill was not installed. To see why: cloudmail skill install\n' in result.stdout, skill_refused)
+            else:
+                self.assertNotIn('cloudmail skill install', calls)
+                self.assertIn('Optional coding-agent skill: cloudmail skill install\n', result.stdout)
             self.assertTrue((hook / repo).exists())
             if earlier:
                 self.assertIn(f"rm {home}/.local/bin/cloudmail {home}/.local/bin/cmail\n", result.stdout)
@@ -108,10 +127,14 @@ class InstallerTests(unittest.TestCase):
     def test_unsupported(self): self.run_installer('riscv64')
     def test_earlier_install_is_named_not_removed(self): self.run_installer('x86_64', earlier=True)
     def test_without_omarchy_one_transaction_upgrades_and_installs(self): self.run_installer('x86_64', omarchy=False)
+    def test_pin_release_keeps_tagged_server(self): self.run_installer('x86_64', pin_release=True)
+    def test_with_skill_installs_agent_skill(self):
+        self.run_installer('x86_64', with_skill=True)
+        self.run_installer('aarch64', with_skill=True)
 
     def test_a_skill_cloudmail_will_not_replace_is_said_and_stops_nothing(self):
-        self.run_installer('x86_64', skill_refused=True)
-        self.run_installer('aarch64', skill_refused=True)
+        self.run_installer('x86_64', with_skill=True, skill_refused=True)
+        self.run_installer('aarch64', with_skill=True, skill_refused=True)
 
     def test_nothing_in_the_installer_pipes_a_download_into_a_shell(self):
         for script in ('packaging/repo/install.sh', 'install.sh'):

@@ -40,5 +40,7 @@ done
 
 grep -q '^SIGNING_KEY_FINGERPRINT=[0-9A-F]\{40\}$' install.sh \
   || { echo "install.sh has no signing key fingerprint pinned" >&2; exit 1; }
+grep -q '^RELEASE_TAG=v[0-9.]\+$' install.sh \
+  || { echo "install.sh has no release tag pinned" >&2; exit 1; }
 
 echo "ok - installer syntax, shared add_signed_repo hash, pinned key and checked install commands"
