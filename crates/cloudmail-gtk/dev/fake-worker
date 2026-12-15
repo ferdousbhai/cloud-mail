@@ -333,12 +333,11 @@ def answer(path, query):
         return {"user": {"name": "owner", "role": "admin"}}
     if path == "/api/threads":
         folder = query.get("folder", ["inbox"])[0]
-        # One page is all there is: a request for older mail gets none.
-        if "before" in query:
-            return {"threads": []}
         # The refinements a starred or labelled list asks for: every box but blocked, the newest first, and only
-        # mail before `date_before` for the next page. The answer names the ones it took.
+        # mail before `before` (or `date_before`) for the next page. The answer names the ones it took.
         refined = [name for name in ("starred", "label", "date_before") if name in query]
+        if "before" in query:
+            return {"threads": [], **({"refinements": refined} if refined else {})}
         if refined:
             label = find_label(query["label"][0]) if "label" in query else None
             if "label" in query and not label:
@@ -359,7 +358,7 @@ def answer(path, query):
     if path == "/api/labels":
         return {"labels": labels_listed()}
     if path == "/api/screener":
-        return {"senders": [{"email": "deals@brightline.example", "name": "Brightline Offers", "thread_count": 1, "last_subject": "You have been selected", "last_at": NOW - 40 * HOUR}]}
+        return {"senders": [{"email": "deals@brightline.example", "name": "Brightline Offers", "thread_count": 1, "last_thread_id": "t8", "last_subject": "You have been selected", "last_at": NOW - 40 * HOUR}]}
     if path == "/api/counts":
         return {"screener": 1, "inbox": 5, "inbox_unread": 2}
     if path == "/api/identities":

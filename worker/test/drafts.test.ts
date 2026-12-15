@@ -422,3 +422,50 @@ test("uploaded draft attachments are removed from R2 if saving to D1 fails", asy
   expect(bucket.objects.size).toBe(0);
   (env.DB as { batch: unknown }).batch = batch;
 });
+
+test("GET /api/drafts returns more than 200 drafts whole and supports cursor pagination and thread_id lookup", async () => {
+  const first = await api<{ thread_id: string; message: { id: string } }>("POST", "/api/send", { to: ["ann@example.net"], subject: "Old reply", text: "v1" });
+  // Oldest draft is a reply to `first`; 205 newer drafts sit above it.
+  db.run(
+    `INSERT INTO drafts (id, user_id, from_address, to_json, cc_json, bcc_json, subject, text_body, reply_to_message_id, created_at, updated_at)
+     VALUES ('d_reply_old', 'owner', '', '[]', '[]', '[]', 'Re: Old reply', 'waiting', ?, 1000, 1000)`,
+    [first.body.message.id],
+  );
+  const insert = db.prepare(
+    `INSERT INTO drafts (id, user_id, from_address, to_json, cc_json, bcc_json, subject, text_body, reply_to_message_id, created_at, updated_at)
+     VALUES (?, 'owner', '', '[]', '[]', '[]', ?, 'body', NULL, ?, ?)`,
+  );
+  for (let i = 1; i <= 205; i++) insert.run(`d_n_${i}`, `Draft ${i}`, 1000 + i * 10, 1000 + i * 10);
+
+  // Unbounded default returns all 206 drafts newest first.
+  const all = await api<{ drafts: Draft[]; next_before?: number }>("GET", "/api/drafts");
+  expect(all.status).toBe(200);
+  expect(all.body.drafts).toHaveLength(206);
+  expect(all.body.drafts[0].id).toBe("d_n_205");
+  expect(all.body.drafts[205].id).toBe("d_reply_old");
+  expect(all.body.next_before).toBeUndefined();
+
+  // Cursor pagination walks all 206 drafts without drops or duplicates.
+  const seen: string[] = [];
+  let before: number | undefined;
+  let pages = 0;
+  for (;;) {
+    const q = before === undefined ? "/api/drafts?limit=50" : `/api/drafts?limit=50&before=${before}`;
+    const page = await api<{ drafts: Draft[]; next_before?: number }>("GET", q);
+    expect(page.status).toBe(200);
+    seen.push(...page.body.drafts.map((d) => d.id));
+    pages++;
+    if (page.body.next_before === undefined) break;
+    before = page.body.next_before;
+  }
+  expect(pages).toBe(5);
+  expect(seen).toEqual(all.body.drafts.map((d) => d.id));
+
+  // Direct thread_id lookup finds the older reply draft regardless of newer drafts.
+  const byThread = await api<{ drafts: Draft[] }>("GET", `/api/drafts?thread_id=${first.body.thread_id}`);
+  expect(byThread.status).toBe(200);
+  expect(byThread.body.drafts.map((d) => d.id)).toEqual(["d_reply_old"]);
+
+  // Invalid before is refused visibly.
+  expect((await api("GET", "/api/drafts?before=nope")).status).toBe(400);
+});

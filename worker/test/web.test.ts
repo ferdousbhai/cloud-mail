@@ -470,13 +470,26 @@ test("versioned assets cache immutably, unversioned ones revalidate with ETag, a
     identities: { email: string }[];
     counts: { reply_later: number; screener: number };
     labels: unknown[];
-    senders: { email: string }[];
+    senders: { email: string; last_thread_id: string }[];
   }>(SARA, "GET", "/api/web/boot?view=screener");
   expect(saraBoot.body.user).toEqual({ name: "sara" });
   expect(saraBoot.body.identities.map((i) => i.email)).toEqual([SARA]);
   expect(saraBoot.body.counts).toMatchObject({ reply_later: 0, screener: 1 });
   expect(saraBoot.body.labels).toEqual([]);
   expect(saraBoot.body.senders.map((s) => s.email)).toEqual(["bob@b.example"]);
+  expect(saraBoot.body.senders[0].last_thread_id).toMatch(/^t_/);
+  expect((await webJson(SARA, "GET", `/api/threads/${saraBoot.body.senders[0].last_thread_id}`)).status).toBe(200);
+
+  // /api/web/boot?view=drafts returns every draft (matching counts.drafts past 200).
+  const insertDraft = db.prepare(
+    `INSERT INTO drafts (id, user_id, from_address, to_json, cc_json, bcc_json, subject, text_body, reply_to_message_id, created_at, updated_at)
+     VALUES (?, 'owner', '', '[]', '[]', '[]', ?, 'body', NULL, ?, ?)`,
+  );
+  for (let i = 1; i <= 205; i++) insertDraft.run(`d_boot_${i}`, `Draft ${i}`, 1000 + i, 1000 + i);
+  const draftBoot = await webJson<{ counts: { drafts: number }; drafts: { id: string }[] }>(ME, "GET", "/api/web/boot?view=drafts");
+  expect(draftBoot.status).toBe(200);
+  expect(draftBoot.body.counts.drafts).toBe(205);
+  expect(draftBoot.body.drafts).toHaveLength(205);
 
   // GET /api/threads/:id?state=1 returns pile/snooze state in one request.
   const detail = await webJson<{ thread: { id: string }; state: { reply_later: boolean; set_aside: boolean; snoozed_until: number | null } }>(

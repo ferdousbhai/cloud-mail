@@ -1450,7 +1450,7 @@ impl Ui {
                         serde_json::json!({"id": thread.id, "title": thread.subject, "text": text})
                     })
                     .collect();
-                let ranked = crate::recall_client::rank("cloudmail", &worded, &records, 20);
+                let ranked = crate::recall_client::rank("cloudmail", &worded, &records, records.len());
                 (ranked, candidates)
             })
             .await
@@ -1539,12 +1539,16 @@ impl Ui {
                     return Ok((client.search_threads(&refined)?, Vec::new(), None));
                 }
                 match view {
-                    View::Screener => std::thread::scope(|s| {
-                        let senders = s.spawn(|| client.screener());
-                        let threads = client.threads("screener", None, None, 200);
-                        let senders = senders.join().map_err(|_| "background task crashed".to_string())?;
-                        Ok((threads?, senders?, None))
-                    }),
+                    View::Screener => {
+                        let senders = client.screener()?;
+                        // Current workers include `last_thread_id` on every pending sender; only older workers need the thread list.
+                        let threads = if senders.iter().any(|s| s.last_thread_id.is_none()) {
+                            client.threads("screener", None, None, PAGE)?
+                        } else {
+                            Vec::new()
+                        };
+                        Ok((threads, senders, None))
+                    }
                     View::Search => Ok((client.threads("inbox", Some(&query), None, PAGE)?, Vec::new(), None)),
                     View::Drafts => match client.drafts() {
                         Ok(drafts) => Ok((drafts.iter().map(Saved::summary).collect(), Vec::new(), None)),
@@ -1833,8 +1837,11 @@ impl Ui {
             ));
             self.screener_list.append(&r.row);
             if keep.is_some() {
-                let latest = latest_by_sender.get(&s.email.to_ascii_lowercase()).copied();
-                if latest.map(|t| &t.id) == keep.as_ref() {
+                let latest_id = s
+                    .last_thread_id
+                    .as_ref()
+                    .or_else(|| latest_by_sender.get(&s.email.to_ascii_lowercase()).map(|t| &t.id));
+                if latest_id == keep.as_ref() {
                     select = Some(i);
                 }
             }
@@ -1948,17 +1955,93 @@ impl Ui {
             *self.selected_draft.borrow_mut() = self.threads.borrow().get(idx).map(|t| t.id.clone());
             return;
         }
-        let id = if self.view.get() == View::Screener {
-            let senders = self.senders.borrow();
-            let Some(sender) = senders.get(idx) else { return };
-            latest_thread_for(&self.screener_threads.borrow(), &sender.email).map(|t| t.id.clone())
-        } else {
-            self.threads.borrow().get(idx).map(|t| t.id.clone())
-        };
+        if self.view.get() == View::Screener {
+            let sender = {
+                let senders = self.senders.borrow();
+                senders.get(idx).cloned()
+            };
+            let Some(sender) = sender else { return };
+            let id = sender
+                .last_thread_id
+                .or_else(|| latest_thread_for(&self.screener_threads.borrow(), &sender.email).map(|t| t.id.clone()));
+            match id {
+                Some(id) => self.open_thread(&id, false),
+                None => self.open_screener_sender(&sender.email),
+            }
+            return;
+        }
+        let id = self.threads.borrow().get(idx).map(|t| t.id.clone());
         match id {
             Some(id) => self.open_thread(&id, false),
             None => self.clear_reader(),
         }
+    }
+
+    /// Fallback for older workers that omit `last_thread_id` on `/api/screener`: find this sender's latest
+    /// screener thread directly so selecting any pending sender opens their message.
+    fn open_screener_sender(self: &Rc<Self>, email: &str) {
+        let Some(client) = self.client.clone() else { return };
+        if let Some(timer) = self.open_timer.take() {
+            timer.remove();
+        }
+        let generation = self.open_gen.get() + 1;
+        self.open_gen.set(generation);
+        *self.opening.borrow_mut() = None;
+        let email = email.to_string();
+        util::run(
+            move || {
+                let found = client.search_threads(&SearchQuery {
+                    from: Some(email.clone()),
+                    ..SearchQuery::words("", PAGE)
+                });
+                match found {
+                    Ok(threads) => Ok(threads
+                        .into_iter()
+                        .filter(|t| t.folder == "screener" && t.is_from(&email))
+                        .max_by_key(|t| t.last_at)),
+                    Err(e) if e.kind == cloudmail_api::ErrorKind::WorkerOutdated => {
+                        let mut before = None;
+                        loop {
+                            let page = client.threads("screener", None, before, PAGE)?;
+                            if let Some(hit) = latest_thread_for(&page, &email) {
+                                return Ok(Some(hit.clone()));
+                            }
+                            let oldest = page.last().map(|t| t.last_at);
+                            if page.len() < PAGE as usize {
+                                return Ok(None);
+                            }
+                            match (before, oldest) {
+                                (_, None) => return Ok(None),
+                                (Some(prev), Some(next)) if next >= prev => return Ok(None),
+                                (_, Some(next)) => before = Some(next),
+                            }
+                        }
+                    }
+                    Err(e) => Err(e),
+                }
+            },
+            clone!(
+                #[weak(rename_to = ui)]
+                self,
+                move |result: Result<Option<ThreadSummary>, String>| {
+                    if ui.open_gen.get() != generation {
+                        return;
+                    }
+                    match result {
+                        Ok(Some(thread)) => {
+                            let id = thread.id.clone();
+                            ui.screener_threads.borrow_mut().push(thread);
+                            ui.open_thread(&id, false);
+                        }
+                        Ok(None) => ui.clear_reader(),
+                        Err(e) => {
+                            ui.clear_reader();
+                            ui.shell.toast(&e);
+                        }
+                    }
+                }
+            ),
+        );
     }
 
     fn open_thread(self: &Rc<Self>, id: &str, force: bool) {
@@ -3066,7 +3149,7 @@ impl Ui {
             View::Search => parse_search(&self.query.borrow()).filter(SearchQuery::is_refined)?,
             _ => return None,
         };
-        q.before = before;
+        q.page_before = before;
         Some(q)
     }
 

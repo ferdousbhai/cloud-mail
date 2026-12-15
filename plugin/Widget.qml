@@ -141,7 +141,7 @@ BarWidget {
     var screener = parts.length > 5 ? answer(parts[3], parts[4], parts[5]) : { ok: false }
     if (!sameThreads(threads, found)) threads = found
     unread = count
-    waiting = screener.ok ? Math.min(screener.data.length, asked) : 0
+    waiting = screener.ok ? screener.data.length : 0
     partial = !screener.ok
     trouble = ""
     stand = "ok"

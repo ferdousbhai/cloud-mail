@@ -17,15 +17,21 @@ use crate::render::{self, clean_line, pad};
 const LABELS_HINT: &str = "list labels with `cloudmail label list`";
 
 /// Threads a search finds, as `search` lists them.
-fn listed(ctx: &Ctx, q: &SearchQuery, summary: String) -> CliResult {
+fn listed(ctx: &Ctx, q: &SearchQuery, summary: String, next_cmd: impl FnOnce(i64) -> String) -> CliResult {
     let threads = ctx.client()?.search_threads(q)?;
+    let full_page = threads.len() as u32 >= q.limit.max(1);
+    let oldest = threads.last().map(|t| t.last_at);
     let summary = format!("{} {summary}", plural(threads.len(), "thread"));
+    let mut crumbs = thread_crumbs();
+    if full_page && let Some(before) = oldest {
+        crumbs.push(crumb("more", &next_cmd(before), "Next page"));
+    }
     crate::sources::say(crate::sources::How::Listed, &threads);
     let mut resp = match ctx.mode {
         Mode::Json | Mode::Quiet => Response::new(&threads, summary),
         _ => Response::from_value(serde_json::Value::Null, summary),
     }
-    .crumbs(thread_crumbs());
+    .crumbs(crumbs);
     match ctx.mode {
         Mode::Human => resp = resp.human(render::threads(&threads, true)),
         Mode::Markdown => resp = resp.markdown(render::threads_markdown(&threads)),
@@ -38,9 +44,12 @@ fn listed(ctx: &Ctx, q: &SearchQuery, summary: String) -> CliResult {
 pub fn starred(ctx: &Ctx, a: &StarredArgs) -> CliResult {
     let q = SearchQuery {
         starred: true,
+        page_before: a.before,
         ..SearchQuery::words("", a.limit)
     };
-    listed(ctx, &q, "starred".into())
+    listed(ctx, &q, "starred".into(), |before| {
+        format!("cloudmail starred --before {before} --limit {}", a.limit)
+    })
 }
 
 /// A label's name for a summary, or what was asked for when it isn't known.
@@ -160,12 +169,16 @@ pub fn label(ctx: &Ctx, cmd: LabelCommand) -> CliResult {
                 client.label_thread(id, &[], std::slice::from_ref(&label)).map(drop)
             })
         }
-        LabelCommand::Threads { label, limit } => {
+        LabelCommand::Threads { label, limit, before } => {
             let q = SearchQuery {
                 label: Some(label.clone()),
+                page_before: before,
                 ..SearchQuery::words("", limit)
             };
-            listed(ctx, &q, format!("labelled \"{}\"", clean_line(&label)))
+            let cmd_label = output::shell_arg(&label);
+            listed(ctx, &q, format!("labelled \"{}\"", clean_line(&label)), |oldest| {
+                format!("cloudmail label threads {cmd_label} --before {oldest} --limit {limit}")
+            })
         }
     }
 }

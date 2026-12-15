@@ -45,6 +45,67 @@ pub fn first_json(output: &str) -> Option<Value> {
     })
 }
 
+/// The first JSON array in a command's output, skipping any preceding `result_info: {…}` or warning lines.
+fn first_json_array(output: &str) -> Option<Vec<Value>> {
+    output.match_indices('[').find_map(|(i, _)| {
+        serde_json::Deserializer::from_str(&output[i..])
+            .into_iter::<Value>()
+            .next()?
+            .ok()
+            .and_then(|v| v.as_array().cloned())
+    })
+}
+
+/// The `result_info: {…}` pagination metadata cf writes alongside paginated list responses, if present.
+pub fn parse_result_info(output: &str) -> Option<Value> {
+    let (_, rest) = output.split_once("result_info:")?;
+    let i = rest.find('{')?;
+    serde_json::Deserializer::from_str(&rest[i..])
+        .into_iter::<Value>()
+        .next()?
+        .ok()
+        .filter(Value::is_object)
+}
+
+/// Cloudflare's page size for paginated `cf … list` commands.
+const CF_PAGE_SIZE: usize = 50;
+
+fn has_next_page(output: &str, count: usize, page: usize, per_page: usize) -> bool {
+    if count == 0 {
+        return false;
+    }
+    if let Some(info) = parse_result_info(output) {
+        if let Some(total_pages) = info["total_pages"].as_u64() {
+            return (page as u64) < total_pages;
+        }
+        if let Some(total_count) = info["total_count"].as_u64() {
+            let size = info["per_page"].as_u64().filter(|&n| n > 0).unwrap_or(per_page as u64);
+            return (page as u64).saturating_mul(size) < total_count;
+        }
+    }
+    count >= per_page
+}
+
+/// Fetches every page of a paginated `cf` list command (`--per-page 50 --page N`).
+fn paginate_cf<T>(
+    mut fetch: impl FnMut(&str, &str) -> CliResult<String>,
+    parse: impl Fn(&str) -> Vec<T>,
+) -> CliResult<Vec<T>> {
+    let per_page = CF_PAGE_SIZE.to_string();
+    let mut all = Vec::new();
+    for page in 1usize.. {
+        let page_str = page.to_string();
+        let out = fetch(&per_page, &page_str)?;
+        let items = parse(&out);
+        let n = items.len();
+        all.extend(items);
+        if !has_next_page(&out, n, page, CF_PAGE_SIZE) {
+            break;
+        }
+    }
+    Ok(all)
+}
+
 /// What `cloudmail setup` records about an install in `install.json`, which cloudflare.config.ts reads.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -305,8 +366,7 @@ pub fn parse_rules(output: &str) -> Vec<Rule> {
         Value::Array(items) => items.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(","),
         v => v.as_str().unwrap_or_default().to_string(),
     };
-    first_json(output)
-        .and_then(|v| v.as_array().cloned())
+    first_json_array(output)
         .into_iter()
         .flatten()
         .filter_map(|r| {
@@ -333,8 +393,7 @@ pub fn parse_accounts(output: &Value) -> Vec<(String, String)> {
 
 /// Destination addresses in `cf email-routing addresses list`, with whether each is verified.
 pub fn parse_destinations(output: &str) -> Vec<(String, bool)> {
-    first_json(output)
-        .and_then(|v| v.as_array().cloned())
+    first_json_array(output)
         .into_iter()
         .flatten()
         .filter_map(|d| {
@@ -964,15 +1023,22 @@ pub fn route_address(
     }
     sending_zones.push(domain.clone());
 
-    let rules = parse_rules(&w.probe(&[
-        "email-routing",
-        "rules",
-        "list-account",
-        "-z",
-        &zone,
-        "--per-page",
-        "50",
-    ])?);
+    let rules = paginate_cf(
+        |per_page, page| {
+            w.probe(&[
+                "email-routing",
+                "rules",
+                "list-account",
+                "-z",
+                &zone,
+                "--per-page",
+                per_page,
+                "--page",
+                page,
+            ])
+        },
+        parse_rules,
+    )?;
     let target = format!("worker:{worker}");
     let matcher = format!("to:{address}");
     let step = format!("route {address}");
@@ -1082,12 +1148,16 @@ fn choose_account(w: &Cf, flag: Option<&str>, previous: Option<String>, whoami: 
     let mut accounts = parse_accounts(whoami);
     // A browser (OAuth) login leaves whoami's account list empty; the accounts API still answers.
     if accounts.is_empty() {
-        accounts = w
-            .query(&["accounts", "list"])
-            .ok()
-            .and_then(|o| first_json(&o))
-            .map(|v| parse_accounts(&v))
-            .unwrap_or_default();
+        accounts = paginate_cf(
+            |per_page, page| w.query(&["accounts", "list", "--per-page", per_page, "--page", page]),
+            |o| {
+                first_json_array(o)
+                    .map(|a| parse_accounts(&Value::Array(a)))
+                    .or_else(|| first_json(o).map(|v| parse_accounts(&v)))
+                    .unwrap_or_default()
+            },
+        )
+        .unwrap_or_default();
     }
     match accounts.len() {
         // A token that can't list accounts leaves cf unable to pick one either.
@@ -1469,9 +1539,22 @@ fn run_with_config(args: &SetupArgs, interactive: bool, existing_cfg: Option<con
         .map(str::to_ascii_lowercase)
         .filter(|f| !f.is_empty())
     {
-        let known = parse_destinations(&w.probe(&["email-routing", "addresses", "list", "--per-page", "50"])?)
-            .into_iter()
-            .find(|(a, _)| *a == fwd);
+        let known = paginate_cf(
+            |per_page, page| {
+                w.probe(&[
+                    "email-routing",
+                    "addresses",
+                    "list",
+                    "--per-page",
+                    per_page,
+                    "--page",
+                    page,
+                ])
+            },
+            parse_destinations,
+        )?
+        .into_iter()
+        .find(|(a, _)| *a == fwd);
         let pending = format!("Cloudflare emailed {fwd} a verification link; forwarding starts once it's clicked");
         match known {
             Some((_, true)) => {}
@@ -2104,6 +2187,112 @@ mod tests {
         assert_eq!(write["status"], "planned");
         assert!(write["detail"].as_str().unwrap().starts_with("from wrangler.jsonc"));
         assert!(!dir.join(INSTALL_FILE).exists());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn paginates_accounts_routing_rules_and_destinations_across_pages() {
+        let with_meta = r#"result_info: {"page":1,"per_page":50,"count":1,"total_pages":2}
+[{"id":"r1","matchers":[{"field":"to","value":"a@example.com"}],"actions":[{"type":"worker","value":["w"]}]}]"#;
+        assert_eq!(parse_rules(with_meta).len(), 1);
+        assert!(has_next_page(with_meta, 1, 1, 50));
+        assert!(!has_next_page(with_meta, 1, 2, 50));
+
+        let dir = worker_dir("setup-pagination");
+        let cf = dir.join("fake-cf");
+        // Fake cf serving 2 pages for accounts list, email-routing rules list-account, and email-routing addresses list.
+        std::fs::write(
+            &cf,
+            r#"#!/bin/sh
+page=1
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--page" ]; then page="$arg"; fi
+  prev="$arg"
+done
+case "$1 $2 $3" in
+  'accounts list --per-page')
+    if [ "$page" = "1" ]; then
+      echo '[{"id":"acc1","name":"First"}]'
+      echo 'result_info: {"page":1,"per_page":50,"count":1,"total_pages":2}' >&2
+    else
+      echo '[{"id":"acc2","name":"Second"}]'
+      echo 'result_info: {"page":2,"per_page":50,"count":1,"total_pages":2}' >&2
+    fi
+    exit 0 ;;
+  'zones list --name')
+    echo '[{"id":"z1","name":"example.com","status":"active"}]'
+    exit 0 ;;
+  'email-routing settings get')
+    echo '{"enabled":true}'
+    exit 0 ;;
+  'email-sending subdomains list')
+    echo '[{"name":"example.com","enabled":true}]'
+    exit 0 ;;
+  'email-routing rules list-account')
+    if [ "$page" = "1" ]; then
+      echo '[{"id":"r1","matchers":[{"field":"to","value":"other@example.com"}],"actions":[{"type":"worker","value":["cloudmail"]}]}]'
+      echo 'result_info: {"page":1,"per_page":50,"count":1,"total_pages":2}' >&2
+    else
+      echo '[{"id":"r2","matchers":[{"field":"to","value":"hi@example.com"}],"actions":[{"type":"worker","value":["cloudmail"]}]}]'
+      echo 'result_info: {"page":2,"per_page":50,"count":1,"total_pages":2}' >&2
+    fi
+    exit 0 ;;
+  'email-routing addresses list')
+    if [ "$page" = "1" ]; then
+      echo '[{"id":"a1","email":"first@elsewhere.com","verified":"2026-01-01T00:00:00Z"}]'
+      echo 'result_info: {"page":1,"per_page":50,"count":1,"total_pages":2}' >&2
+    else
+      echo '[{"id":"a2","email":"me@elsewhere.com","verified":"2026-01-01T00:00:00Z"}]'
+      echo 'result_info: {"page":2,"per_page":50,"count":1,"total_pages":2}' >&2
+    fi
+    exit 0 ;;
+  *) exit 1 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&cf, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+
+        // 1. choose_account sees accounts from page 2 (non-interactive error names both).
+        let w = Cf::new(cf.to_str().unwrap(), dir.clone(), false, false);
+        let err = choose_account(&w, None, None, &json!({"authenticated": true, "accounts": []})).unwrap_err();
+        assert!(
+            err.message.contains("acc1") && err.message.contains("acc2"),
+            "{}",
+            err.message
+        );
+
+        // 2. route_address finds an existing rule on page 2 without creating a duplicate.
+        let mut w = Cf::new(cf.to_str().unwrap(), dir.clone(), false, false);
+        let outcome = route_address(
+            &mut w,
+            "hi@example.com",
+            "cloudmail",
+            true,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(outcome.status, "exists");
+
+        // 3. setup --forward-to finds a verified destination on page 2 without calling addresses create.
+        let mut args = dry_run_args(&dir, true);
+        args.account = Some("acc1".into());
+        args.cf = cf.display().to_string();
+        let resp = run_with_config(&args, false, None).unwrap();
+        let steps = resp.data["steps"].as_array().unwrap();
+        assert!(
+            !steps
+                .iter()
+                .any(|s| s["step"].as_str().unwrap_or("").contains("forwarding destination")),
+            "verified page-2 destination should not be recreated: {steps:?}"
+        );
+        assert!(
+            !steps.iter().any(|s| s["step"] == "verify me@elsewhere.com"),
+            "verified page-2 destination should not be marked pending: {steps:?}"
+        );
+
         std::fs::remove_dir_all(dir).ok();
     }
 }

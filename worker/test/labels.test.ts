@@ -277,6 +277,23 @@ test("a whole thread is forwarded, oldest first; a forward is checked like any d
   expect((await api("POST", "/api/drafts", { forward_message_id: message }, sara)).status).toBe(404);
 });
 
+test("labels allow descriptive names over 60 characters and more than 500 labels", async () => {
+  const longName = "Clients/Acme Corporation/2026 Infrastructure Migration Project";
+  expect(longName.length).toBeGreaterThan(60);
+  const made = await api<{ label: { id: string; name: string } }>("POST", "/api/labels", { name: longName });
+  expect(made.status).toBe(200);
+  expect(made.body.label.name).toBe(longName);
+  const renamed = await api<{ label: { name: string } }>("PATCH", `/api/labels/${made.body.label.id}`, { name: `${longName}/Phase 2` });
+  expect(renamed.status).toBe(200);
+  expect(renamed.body.label.name).toBe(`${longName}/Phase 2`);
+
+  const insert = db.prepare("INSERT INTO labels (id, user_id, name, color, created_at) VALUES (?, 'owner', ?, '#1d76db', 0)");
+  for (let i = 0; i < 500; i++) insert.run(`l_bulk_${i}`, `Bulk ${i}`);
+  const over = await api<{ label: { id: string; name: string } }>("POST", "/api/labels", { name: "Label 502" });
+  expect(over.status).toBe(200);
+  expect(over.body.label.name).toBe("Label 502");
+});
+
 test("forwarded dates read as Gmail writes them", () => {
   const t = Date.UTC(2026, 10, 30, 21, 5);
   expect(forwardDate(t, "Europe/Copenhagen")).toBe("Mon, Nov 30, 2026 at 10:05 PM");

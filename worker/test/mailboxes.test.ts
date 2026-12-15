@@ -58,9 +58,13 @@ test("a mailbox's reply notes are set by its user and come with each thread it r
   expect((await api<Thread>(OWNER_TOKEN, "GET", `/api/threads/${asked}`)).body.reply_notes).toBe(kept);
   expect((await api<Thread>(OWNER_TOKEN, "GET", `/api/threads/${personal}`)).body.reply_notes).toBe("");
 
-  // Too long, or not text, is refused; "" clears them.
-  const long = await api<{ error: string }>(OWNER_TOKEN, "PUT", `/api/mailboxes/${SUPPORT}`, { reply_notes: "x".repeat(10_001) });
-  expect([long.status, long.body.error]).toEqual([400, "reply_notes is too long (at most 10000 characters)"]);
+  // Detailed playbooks past 10,000 characters are accepted; past 1 MiB (D1 row bound) or not text is refused; "" clears them.
+  const playbook = "x".repeat(20_000);
+  const okLong = await api<{ mailbox: { reply_notes: string } }>(OWNER_TOKEN, "PUT", `/api/mailboxes/${SUPPORT}`, { reply_notes: playbook });
+  expect(okLong.status).toBe(200);
+  expect(okLong.body.mailbox.reply_notes).toBe(playbook);
+  const long = await api<{ error: string }>(OWNER_TOKEN, "PUT", `/api/mailboxes/${SUPPORT}`, { reply_notes: "x".repeat(1024 * 1024 + 1) });
+  expect([long.status, long.body.error]).toEqual([400, "reply_notes is too long (at most 1 MiB)"]);
   expect((await api(OWNER_TOKEN, "PUT", `/api/mailboxes/${SUPPORT}`, { reply_notes: ["x"] })).status).toBe(400);
   await api(OWNER_TOKEN, "PUT", `/api/mailboxes/${SUPPORT}`, { reply_notes: "" });
   expect((await api<Thread>(OWNER_TOKEN, "GET", `/api/threads/${asked}`)).body.reply_notes).toBe("");

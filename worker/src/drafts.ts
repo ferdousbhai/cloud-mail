@@ -1,4 +1,16 @@
-import { deliver, mayHaveSent, type OutgoingAttachment, oversized, parseAttachments, readJson, senderIdentity, tooLarge } from "./api";
+import {
+  deliver,
+  MAX_ATTACHMENTS,
+  MAX_PAGE_LIMIT,
+  MAX_TEXT_BYTES,
+  mayHaveSent,
+  type OutgoingAttachment,
+  oversized,
+  parseAttachments,
+  readJson,
+  senderIdentity,
+  tooLarge,
+} from "./api";
 import { forwardContent, type Forwarded, timeZone } from "./forward";
 import type { Caller } from "./users";
 import { type Address, byteLength, error, json, newId, parseAddressList, textToHtml } from "./util";
@@ -40,10 +52,6 @@ interface DraftBody {
   time_zone?: unknown;
 }
 
-// A D1 row holds at most 2 MB; no letter comes near half of that.
-const MAX_TEXT_BYTES = 1024 * 1024;
-const MAX_LISTED = 200;
-
 const SELECT = `SELECT d.id, d.from_address, d.to_json, d.cc_json, d.bcc_json, d.subject, d.text_body, d.reply_to_message_id, d.updated_at,
   (SELECT m.thread_id FROM messages m WHERE m.id = d.reply_to_message_id AND m.user_id = d.user_id) AS thread_id FROM drafts d`;
 
@@ -77,10 +85,35 @@ export function buildDraftViews(rows: DraftRow[], files: FileRow[]) {
   return rows.map((d) => view(d, byDraft.get(d.id) ?? []));
 }
 
-export function listDraftsStmts(env: Env, userId: string): [D1PreparedStatement, D1PreparedStatement] {
+export interface DraftListOptions {
+  before?: number;
+  limit?: number;
+  threadId?: string;
+}
+
+export function listDraftsStmts(env: Env, userId: string, opts: DraftListOptions = {}): [D1PreparedStatement, D1PreparedStatement] {
+  const where = ["d.user_id = ?"];
+  const binds: unknown[] = [userId];
+  if (opts.threadId) {
+    where.push("d.reply_to_message_id IN (SELECT id FROM messages WHERE thread_id = ? AND user_id = ?)");
+    binds.push(opts.threadId, userId);
+  }
+  if (opts.before !== undefined) {
+    where.push("d.updated_at < ?");
+    binds.push(opts.before);
+  }
+  const limitSql = opts.limit !== undefined ? " LIMIT ?" : "";
+  const allBinds = opts.limit !== undefined ? [...binds, opts.limit] : binds;
+  const filter = where.join(" AND ");
+  const filtered = opts.threadId !== undefined || opts.before !== undefined || opts.limit !== undefined;
+  const attachmentsStmt = filtered
+    ? env.DB.prepare(
+        `SELECT a.* FROM draft_attachments a WHERE a.draft_id IN (SELECT d.id FROM drafts d WHERE ${filter} ORDER BY d.updated_at DESC, d.rowid DESC${limitSql}) ORDER BY a.rowid`,
+      ).bind(...allBinds)
+    : env.DB.prepare("SELECT a.* FROM draft_attachments a JOIN drafts d ON d.id = a.draft_id WHERE d.user_id = ? ORDER BY a.rowid").bind(userId);
   return [
-    env.DB.prepare(`${SELECT} WHERE d.user_id = ? ORDER BY d.updated_at DESC LIMIT ?`).bind(userId, MAX_LISTED),
-    env.DB.prepare("SELECT a.* FROM draft_attachments a JOIN drafts d ON d.id = a.draft_id WHERE d.user_id = ? ORDER BY a.rowid").bind(userId),
+    env.DB.prepare(`${SELECT} WHERE ${filter} ORDER BY d.updated_at DESC, d.rowid DESC${limitSql}`).bind(...allBinds),
+    attachmentsStmt,
   ];
 }
 
@@ -239,15 +272,32 @@ export async function sendTaken(env: Env, u: Caller, id: string): Promise<Respon
  * 404 "not found", which the client reads as "update your worker": nothing here may say that. A draft that is not
  * there, whatever its ID looks like, is "draft not found".
  */
-export async function drafts(env: Env, u: Caller, req: Request, path: string): Promise<Response> {
+export async function drafts(env: Env, u: Caller, req: Request, path: string, url?: URL): Promise<Response> {
   const method = req.method;
   const missing = () => error("draft not found", 404);
   const notAllowed = () => error("method not allowed", 405);
 
   if (path === "/api/drafts") {
     if (method === "GET") {
-      const [rows, files] = await env.DB.batch(listDraftsStmts(env, u.id));
-      return json({ drafts: buildDraftViews(rows.results as DraftRow[], files.results as FileRow[]) });
+      const params = (url ?? new URL(req.url)).searchParams;
+      const opts: DraftListOptions = {};
+      const threadId = params.get("thread_id")?.trim();
+      if (threadId) opts.threadId = threadId;
+      const rawBefore = params.get("before");
+      if (rawBefore !== null && rawBefore !== "") {
+        const before = Number(rawBefore);
+        if (!Number.isFinite(before)) return error("before must be a time in Unix milliseconds");
+        opts.before = before;
+      }
+      const rawLimit = params.get("limit");
+      if (rawLimit !== null && rawLimit !== "") {
+        opts.limit = Math.max(1, Math.min(Math.trunc(Number(rawLimit)) || 50, MAX_PAGE_LIMIT));
+      }
+      const [rows, files] = await env.DB.batch(listDraftsStmts(env, u.id, opts));
+      const list = buildDraftViews(rows.results as DraftRow[], files.results as FileRow[]);
+      const last = list[list.length - 1];
+      const next_before = opts.limit !== undefined && list.length >= opts.limit && last ? last.updated_at : undefined;
+      return json(next_before !== undefined ? { drafts: list, next_before } : { drafts: list });
     }
     if (method !== "POST") return notAllowed();
     const big = oversized(req);
@@ -276,7 +326,7 @@ export async function drafts(env: Env, u: Caller, req: Request, path: string): P
       given.text = note ? `${note}\n\n${forwarded.text}` : `\n\n${forwarded.text}`;
       if (!given.subject?.trim()) given.subject = forwarded.subject;
       attachments = [...forwarded.files, ...attachments];
-      if (attachments.length > 32) return error(`too many attachments to forward (${attachments.length}); at most 32`);
+      if (attachments.length > MAX_ATTACHMENTS) return error(`too many attachments to forward (${attachments.length}); at most ${MAX_ATTACHMENTS}`);
       if (byteLength(given.text) > MAX_TEXT_BYTES) return error("the forwarded text is too long for a draft (at most 1 MiB)", 413);
     }
     const text = given.text ?? "";
@@ -359,7 +409,7 @@ export async function drafts(env: Env, u: Caller, req: Request, path: string): P
     if (unknown) return error(`keep_attachments: ${unknown} is not a file of this draft`);
     kept = draft.files.filter((x) => keep.includes(x.id));
   }
-  if (kept.length + added.length > 32) return error(`too many attachments (${kept.length + added.length}); at most 32`);
+  if (kept.length + added.length > MAX_ATTACHMENTS) return error(`too many attachments (${kept.length + added.length}); at most ${MAX_ATTACHMENTS}`);
   const text = given.text ?? draft.row.text_body;
   const large = tooLarge(text, textToHtml(text), [...kept.map((x) => x.size), ...added.map((a) => a.bytes.length)]);
   if (large) return error(large, 413);

@@ -1,5 +1,6 @@
 use serde::Serialize;
 use serde::de::{DeserializeOwned, IgnoredAny};
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,6 +11,8 @@ use crate::search::SearchQuery;
 use crate::types::*;
 
 const MAX_BODY: u64 = 64 * 1024 * 1024;
+/// The worker's per-request page cap (`MAX_PAGE_LIMIT` in worker/src/api.ts).
+const WORKER_MAX_PAGE: u32 = 200;
 
 #[derive(Debug, Clone, Default)]
 pub struct ThreadQuery {
@@ -211,24 +214,26 @@ impl Client {
             threads: Vec<ThreadSummary>,
         }
         let folder = if q.folder.is_empty() { "inbox" } else { &q.folder };
-        let mut path = String::with_capacity(64);
-        path.push_str("/api/threads?folder=");
-        crate::text::percent_encode_into(folder, &mut path);
-        let _ = write!(path, "&limit={}", q.limit.max(1));
-        if let Some(text) = q.q.as_deref().filter(|s| !s.trim().is_empty()) {
-            path.push_str("&q=");
-            crate::text::percent_encode_into(text, &mut path);
-        }
-        if let Some(b) = q.before {
-            let _ = write!(path, "&before={b}");
-        }
-        if let Some(s) = q.since {
-            let _ = write!(path, "&since={s}");
-        }
-        if q.unread {
-            path.push_str("&unread=1");
-        }
-        self.get::<Threads>(&path).map(|t| t.threads)
+        collect_pages(q.limit, q.before, |ask, before| {
+            let mut path = String::with_capacity(64);
+            path.push_str("/api/threads?folder=");
+            crate::text::percent_encode_into(folder, &mut path);
+            let _ = write!(path, "&limit={ask}");
+            if let Some(text) = q.q.as_deref().filter(|s| !s.trim().is_empty()) {
+                path.push_str("&q=");
+                crate::text::percent_encode_into(text, &mut path);
+            }
+            if let Some(b) = before {
+                let _ = write!(path, "&before={b}");
+            }
+            if let Some(s) = q.since {
+                let _ = write!(path, "&since={s}");
+            }
+            if q.unread {
+                path.push_str("&unread=1");
+            }
+            self.get::<Threads>(&path).map(|t| t.threads)
+        })
     }
 
     /// Full-text search with refinements, everywhere but blocked. Words alone are asked for as before
@@ -241,31 +246,36 @@ impl Client {
             #[serde(default)]
             refinements: Vec<String>,
         }
-        let mut path = String::with_capacity(64);
-        let _ = write!(path, "/api/threads?folder=all&limit={}", q.limit.max(1));
-        if !q.words.trim().is_empty() {
-            path.push_str("&q=");
-            crate::text::percent_encode_into(q.words.trim(), &mut path);
-        }
         let params = q.worker_params();
-        for (name, value) in &params {
-            path.push('&');
-            path.push_str(name);
-            path.push('=');
-            crate::text::percent_encode_into(value, &mut path);
-        }
-        let found = self.get::<Threads>(&path)?;
-        if let Some((missing, _)) = params
-            .iter()
-            .find(|(name, _)| !found.refinements.iter().any(|r| r == name))
-        {
-            let flag = match *missing {
-                "date_since" | "date_before" => "--date, --since and --before".to_string(),
-                name => format!("--{name}"),
-            };
-            return Err(outdated(&format!("search by {flag}")));
-        }
-        Ok(found.threads)
+        collect_pages(q.limit, q.page_before, |ask, before| {
+            let mut path = String::with_capacity(64);
+            let _ = write!(path, "/api/threads?folder=all&limit={ask}");
+            if !q.words.trim().is_empty() {
+                path.push_str("&q=");
+                crate::text::percent_encode_into(q.words.trim(), &mut path);
+            }
+            if let Some(b) = before {
+                let _ = write!(path, "&before={b}");
+            }
+            for (name, value) in &params {
+                path.push('&');
+                path.push_str(name);
+                path.push('=');
+                crate::text::percent_encode_into(value, &mut path);
+            }
+            let found = self.get::<Threads>(&path)?;
+            if let Some((missing, _)) = params
+                .iter()
+                .find(|(name, _)| !found.refinements.iter().any(|r| r == name))
+            {
+                let flag = match *missing {
+                    "date_since" | "date_before" => "--date, --since and --before".to_string(),
+                    name => format!("--{name}"),
+                };
+                return Err(outdated(&format!("search by {flag}")));
+            }
+            Ok(found.threads)
+        })
     }
 
     pub fn thread(&self, id: &str) -> Result<ThreadDetail> {
@@ -707,6 +717,44 @@ pub struct WebLogin {
     pub email: String,
     pub user: String,
     pub source: String,
+}
+
+/// Pages thread requests across the worker's per-request cap (`WORKER_MAX_PAGE`) when a caller asks for more.
+fn collect_pages(
+    wanted: u32,
+    start_before: Option<i64>,
+    mut fetch: impl FnMut(u32, Option<i64>) -> Result<Vec<ThreadSummary>>,
+) -> Result<Vec<ThreadSummary>> {
+    let wanted = wanted.max(1);
+    if wanted <= WORKER_MAX_PAGE {
+        return fetch(wanted, start_before);
+    }
+    let mut collected = Vec::new();
+    let mut seen = HashSet::new();
+    let mut before = start_before;
+    loop {
+        let remaining = wanted - collected.len() as u32;
+        let ask = remaining.min(WORKER_MAX_PAGE);
+        let page = fetch(ask, before)?;
+        let page_len = page.len();
+        let oldest = page.last().map(|t| t.last_at);
+        let mut added = 0usize;
+        for t in page {
+            if seen.insert(t.id.clone()) {
+                collected.push(t);
+                added += 1;
+            }
+        }
+        if page_len < ask as usize || collected.len() as u32 >= wanted || added == 0 {
+            break;
+        }
+        match (before, oldest) {
+            (_, None) => break,
+            (Some(prev), Some(next)) if next >= prev => break,
+            (_, Some(next)) => before = Some(next),
+        }
+    }
+    Ok(collected)
 }
 
 /// An error when the files are more than one message sent through the worker can carry.

@@ -5,7 +5,7 @@
  * Every query is scoped by the caller's user_id.
  */
 import { buildDraftViews, listDraftsStmts, sendTaken } from "./drafts";
-import { loadMessages, mayHaveSent, readJson, screenerStmt, THREAD_COLUMNS, type ThreadRow, threadSummary } from "./api";
+import { loadMessages, MAX_PAGE_LIMIT, mayHaveSent, readJson, screenerStmt, THREAD_COLUMNS, type ThreadRow, threadSummary } from "./api";
 import { type Label, LABELLED, listLabelsStmt, withLabels } from "./labels";
 import { CLIENT_ID_RE, signInConfig } from "./signin";
 import { findUser, type Caller, OWNER } from "./users";
@@ -67,7 +67,7 @@ function pileListStmt(env: Env, userId: string, view: View, now: number, before:
 }
 
 async function listView(env: Env, u: Caller, view: View, url: URL): Promise<Response> {
-  const limit = Math.max(1, Math.min(Math.trunc(Number(url.searchParams.get("limit"))) || 50, 200));
+  const limit = Math.max(1, Math.min(Math.trunc(Number(url.searchParams.get("limit"))) || 50, MAX_PAGE_LIMIT));
   const before = Number(url.searchParams.get("before")) || Number.MAX_SAFE_INTEGER;
   const rows = await pileListStmt(env, u.id, view, Date.now(), before, limit).all<PileRow>();
   return json({ view, threads: await withLabels(env, u.id, rows.results.map(pileSummary)) });
@@ -98,7 +98,7 @@ async function viewCounts(env: Env, u: Caller): Promise<Response> {
 export async function webBoot(env: Env, u: Caller, url: URL): Promise<Response> {
   const view = url.searchParams.get("view") ?? "inbox";
   const label = url.searchParams.get("label") ?? "";
-  const limit = Math.max(1, Math.min(Math.trunc(Number(url.searchParams.get("limit"))) || 50, 200));
+  const limit = Math.max(1, Math.min(Math.trunc(Number(url.searchParams.get("limit"))) || 50, MAX_PAGE_LIMIT));
   const now = Date.now();
 
   const stmts: D1PreparedStatement[] = [

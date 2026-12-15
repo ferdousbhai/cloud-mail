@@ -10,12 +10,21 @@
  * leave the rest standing.
  */
 
+export interface CfResultInfo {
+  page?: number;
+  per_page?: number;
+  count?: number;
+  total_count?: number;
+  total_pages?: number;
+}
+
 /** A Cloudflare API answer, its envelope unwrapped. */
 export interface CfAnswer {
   ok: boolean;
   status: number;
   // biome-ignore lint: the API's results are JSON of many shapes.
   result: any;
+  resultInfo?: CfResultInfo;
   /** The API's error messages, joined. */
   errors: string;
 }
@@ -30,11 +39,27 @@ export function cfApi(accessToken: string, fetcher: typeof fetch = fetch): CfApi
       headers: { authorization: `Bearer ${accessToken}`, ...(body === undefined ? {} : { "content-type": "application/json" }) },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
-    const envelope = (await res.json().catch(() => null)) as { success?: boolean; result?: unknown; errors?: { message?: string }[] } | null;
+    const envelope = (await res.json().catch(() => null)) as {
+      success?: boolean;
+      result?: unknown;
+      result_info?: CfResultInfo;
+      errors?: { message?: string }[];
+    } | null;
     const ok = res.ok && envelope?.success !== false;
     const errors = (envelope?.errors ?? []).map((e) => e.message ?? "").filter(Boolean).join("; ") || (ok ? "" : `HTTP ${res.status}`);
-    return { ok, status: res.status, result: envelope?.result ?? null, errors };
+    return { ok, status: res.status, result: envelope?.result ?? null, resultInfo: envelope?.result_info, errors };
   };
+}
+
+/** Cloudflare's page size for paginated /accounts and /email/routing/rules listings. */
+const CF_PAGE_SIZE = 50;
+
+function hasNextPage(res: CfAnswer, count: number, page: number, perPage: number): boolean {
+  if (count === 0) return false;
+  const info = res.resultInfo;
+  if (info?.total_pages !== undefined) return page < info.total_pages;
+  if (info?.total_count !== undefined) return page * (info.per_page || perPage) < info.total_count;
+  return count >= perPage;
 }
 
 export interface Plan {
@@ -93,14 +118,18 @@ export async function provision(api: CfApi, plan: Plan): Promise<Outcome> {
   try {
     // 1. The account this Worker runs on: the one whose workers.dev subdomain is in this page's address. Nothing
     // below touches an account the Worker isn't on, so signing in to another one changes nothing.
-    const accounts = must(await api("GET", "/accounts?per_page=50"), "find your account").result ?? [];
-    for (const a of accounts as { id: string; name: string }[]) {
-      const sub = await api("GET", `/accounts/${a.id}/workers/subdomain`);
-      if (sub.ok && String(sub.result?.subdomain ?? "").toLowerCase() === plan.subdomain) {
-        out.accountId = a.id;
-        steps.push({ step: "account", status: "exists", detail: a.name });
-        break;
+    for (let page = 1; ; page++) {
+      const listed = must(await api("GET", `/accounts?per_page=${CF_PAGE_SIZE}&page=${page}`), "find your account");
+      const accounts = (listed.result ?? []) as { id: string; name: string }[];
+      for (const a of accounts) {
+        const sub = await api("GET", `/accounts/${a.id}/workers/subdomain`);
+        if (sub.ok && String(sub.result?.subdomain ?? "").toLowerCase() === plan.subdomain) {
+          out.accountId = a.id;
+          steps.push({ step: "account", status: "exists", detail: a.name });
+          break;
+        }
       }
+      if (out.accountId || !hasNextPage(listed, accounts.length, page, CF_PAGE_SIZE)) break;
     }
     if (!out.accountId) {
       stop({
@@ -140,10 +169,14 @@ export async function provision(api: CfApi, plan: Plan): Promise<Outcome> {
     }
 
     // 4. The address to this Worker: a rule of its own, as `cloudmail setup` makes.
-    const rules = must(await api("GET", `/zones/${zone.id}/email/routing/rules?per_page=50`), `route ${plan.address}`).result ?? [];
-    const rule = (rules as { id: string; matchers?: { field?: string; value?: string }[]; actions?: { type?: string; value?: string[] }[] }[]).find(
-      (r) => r.matchers?.[0]?.field === "to" && r.matchers[0].value?.toLowerCase() === plan.address,
-    );
+    type RoutingRule = { id: string; matchers?: { field?: string; value?: string }[]; actions?: { type?: string; value?: string[] }[] };
+    let rule: RoutingRule | undefined;
+    for (let page = 1; ; page++) {
+      const listed = must(await api("GET", `/zones/${zone.id}/email/routing/rules?per_page=${CF_PAGE_SIZE}&page=${page}`), `route ${plan.address}`);
+      const rules = (listed.result ?? []) as RoutingRule[];
+      rule = rules.find((r) => r.matchers?.[0]?.field === "to" && r.matchers[0].value?.toLowerCase() === plan.address);
+      if (rule || !hasNextPage(listed, rules.length, page, CF_PAGE_SIZE)) break;
+    }
     const action = rule?.actions?.[0];
     if (rule && action?.type === "worker" && action.value?.[0] === plan.worker) {
       steps.push({ step: `route ${plan.address}`, status: "exists" });

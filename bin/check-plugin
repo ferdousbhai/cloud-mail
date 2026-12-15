@@ -330,6 +330,13 @@ inbox "$(jq -cn '[range(1;131) | {id: "t\(.)", subject: "Subject \(.)", from: {n
 look
 shows 5 'ok lit timed | 󰇮 99+ | Cloudmail: 99+ unread'
 reads 5 'Cloudmail | 99+ UNREAD | Sender 1 | Subject 1 | Sender 2 | Subject 2 | Sender 3 | Subject 3 | Sender 4 | Subject 4 | Sender 5 | Subject 5 | Sender 6 | Subject 6 | and 94+ more'
+# Screener is queried whole (unbounded), so counts past 100 are shown verbatim rather than clamped to 100.
+inbox '[]'
+screener "$(jq -cn '[range(1;121) | {email: "s\(.)@example.com", name: null, thread_count: 1, last_subject: "NEVER SHOWN", last_at: .}]')"
+look
+shows 5 'ok lit timed | 󰇰 | Cloudmail: 120 senders waiting'
+reads 5 'Cloudmail | 120 SENDERS WAITING | Open Cloudmail | Open Screener'
+screener '[]'
 
 # A sender and a subject are someone else's to choose: markup stays the text it is, a quote ends nothing, line ends
 # and control characters are a space, a long one is cut, and what is no text at all is passed over.

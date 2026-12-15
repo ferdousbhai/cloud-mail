@@ -140,7 +140,8 @@ test("a tool's arguments are checked against its schema, and a mistake is the to
   expect(missing).toMatchObject({ isError: true, text: "thread_id is required" });
   expect((await tool(env, OWNER_TOKEN, "read_thread", { thread_id: t, extra: 1 })).text).toBe("unknown argument extra; this tool takes thread_id");
   expect((await tool(env, OWNER_TOKEN, "list_threads", { folder: "spam" })).text).toStartWith("folder must be one of: inbox, screener");
-  expect((await tool(env, OWNER_TOKEN, "list_threads", { limit: 500 })).text).toBe("limit must be from 1 to 100");
+  expect((await tool(env, OWNER_TOKEN, "list_threads", { limit: 500 })).text).toBe("limit must be from 1 to 200");
+  expect((await tool(env, OWNER_TOKEN, "list_threads", { limit: 200 })).isError).toBe(false);
   expect((await tool(env, OWNER_TOKEN, "create_draft", { to: "ann@example.net" })).text).toBe("to must be a list of strings");
   // An ID is an ID: never a path of its own.
   expect((await tool(env, OWNER_TOKEN, "read_thread", { thread_id: "../users" })).text).toBe("../users is not a thread ID");
@@ -422,4 +423,61 @@ test("nothing deletes mail: every tool, run on a mailbox, leaves its threads, me
   expect(TOOLS.filter((t) => /delete|trash|purge|remove_thread/i.test(t.name))).toEqual([]);
   expect(TOOLS.filter((t) => t.annotations.destructiveHint).map((t) => t.name)).toEqual(["discard_draft"]);
   expect(TOOLS.filter((t) => t.annotations.readOnlyHint).map((t) => t.name)).toEqual(["list_threads", "search_mail", "read_thread", "list_labels", "list_drafts", "read_draft", "list_mailboxes"]);
+});
+
+test("MCP does not truncate long threads or drafts, paginates drafts, checks reply drafts past 200, and applies >20 labels", async () => {
+  const longBody = `${"a".repeat(25_000)}TAIL-MARKER`;
+  const t = await deliver(ME, "Long message", { body: longBody });
+  const read = await tool(env, OWNER_TOKEN, "read_thread", { thread_id: t });
+  expect(read.isError).toBe(false);
+  expect(read.data.messages[0].text).toContain("TAIL-MARKER");
+  expect(read.data.messages[0].text.length).toBeGreaterThan(25_000);
+
+  const made = await tool(env, OWNER_TOKEN, "create_draft", { to: ["ann@example.net"], subject: "Long draft", text: longBody });
+  expect(made.isError).toBe(false);
+  expect(made.data.draft.text).toBe(longBody);
+  const shown = await tool(env, OWNER_TOKEN, "read_draft", { draft_id: made.data.draft.id });
+  expect(shown.isError).toBe(false);
+  expect(shown.data.draft.text).toBe(longBody);
+
+  // Over 20 labels in a single label_thread call.
+  const names: string[] = [];
+  for (let i = 1; i <= 25; i++) {
+    const name = `Tag ${String(i).padStart(2, "0")}`;
+    names.push(name);
+    expect((await tool(env, OWNER_TOKEN, "create_label", { name })).isError).toBe(false);
+  }
+  const applied = await tool(env, OWNER_TOKEN, "label_thread", { thread_id: t, add: names });
+  expect(applied.isError).toBe(false);
+  expect(applied.data.labels).toHaveLength(25);
+  const removed = await tool(env, OWNER_TOKEN, "label_thread", { thread_id: t, remove: names });
+  expect(removed.isError).toBe(false);
+  expect(removed.data.labels).toEqual([]);
+
+  // Old waiting reply draft behind >200 newer drafts is still detected by draft_reply, and list_threads(folder="drafts") paginates.
+  const reply = await tool(env, OWNER_TOKEN, "draft_reply", { thread_id: t, text: "First reply" });
+  expect(reply.isError).toBe(false);
+  db.run("UPDATE drafts SET updated_at = 500 WHERE id = ?", [reply.data.draft.id]);
+  db.run("UPDATE drafts SET updated_at = 600 WHERE id = ?", [made.data.draft.id]);
+  const insert = db.prepare(
+    `INSERT INTO drafts (id, user_id, from_address, to_json, cc_json, bcc_json, subject, text_body, reply_to_message_id, created_at, updated_at)
+     VALUES (?, 'owner', '', '[]', '[]', '[]', ?, 'body', NULL, ?, ?)`,
+  );
+  for (let i = 1; i <= 205; i++) insert.run(`d_more_${i}`, `Draft ${i}`, 1000 + i * 10, 1000 + i * 10);
+
+  const dup = await tool(env, OWNER_TOKEN, "draft_reply", { thread_id: t, text: "Duplicate" });
+  expect(dup.isError).toBe(true);
+  expect(dup.text).toContain(reply.data.draft.id);
+
+  // Page through folder="drafts" using next_before.
+  const page1 = (await tool(env, OWNER_TOKEN, "list_threads", { folder: "drafts", limit: 2 })).data;
+  expect(page1.drafts.map((d: { id: string }) => d.id)).toEqual(["d_more_205", "d_more_204"]);
+  expect(page1.next_before).toBe(1000 + 204 * 10);
+  const page2 = (await tool(env, OWNER_TOKEN, "list_threads", { folder: "drafts", limit: 2, before: page1.next_before })).data;
+  expect(page2.drafts.map((d: { id: string }) => d.id)).toEqual(["d_more_203", "d_more_202"]);
+  expect(page2.next_before).toBe(1000 + 202 * 10);
+  // Last page has no next_before.
+  const tail = (await tool(env, OWNER_TOKEN, "list_threads", { folder: "drafts", limit: 5, before: 700 })).data;
+  expect(tail.drafts.map((d: { id: string }) => d.id)).toEqual([made.data.draft.id, reply.data.draft.id]);
+  expect(tail.next_before).toBeUndefined();
 });

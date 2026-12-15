@@ -103,7 +103,7 @@ If a thread has `has_draft: true`, find its draft in `draft list` by `thread_id`
 - Sending requires Workers Paid; receiving does not.
 - Send rate limit: 50/hr, 300/day per user (configurable via `user limit`). `rate_limited` (`unavailable`) sends nothing and reports retry time; do not retry before then.
 - Max ~3.5 MiB attachments per message; outgoing bodies are plain text.
-- `reply_notes` (<= 10,000 chars per mailbox) are never auto-appended; include requested signatures/answers in the body yourself.
+- `reply_notes` (at most 1 MiB per mailbox) are never auto-appended; include requested signatures/answers in the body yourself.
 - `thread delete` and `draft delete` are permanent (no Trash).
 - Folders are `screener`, `inbox`, `archive`, `blocked` (`sent`/`all` are views); labels/stars do not move threads.
 - `watch` uses WebSocket push; pre-push workers poll every `--interval`s (default 30s, noted on stderr) until `cloudmail setup` updates them.

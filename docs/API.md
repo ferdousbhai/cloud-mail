@@ -50,11 +50,11 @@ Encoding: JSON in/out, Unix ms timestamps, errors `{ "error": "message" }` with 
   "attachments": [{ "id": "a_…", "filename": "invoice.pdf", "mime_type": "application/pdf", "size": 12345, "inline": false }]
 }
 
-// Mailbox (first by position is default From; reply_notes <= 10000 chars, trimmed, "" if none)
+// Mailbox (first by position is default From; reply_notes <= 1 MiB, trimmed, "" if none)
 { "email": "hi@example.com", "name": "Jane Doe", "screen": true, "position": 0, "user": "owner", "members": ["owner"], "reply_notes": "" }
 
 // PendingSender
-{ "email": "new@person.com", "name": "New Person", "thread_count": 2, "last_subject": "Hi", "last_at": 1727600000000 }
+{ "email": "new@person.com", "name": "New Person", "thread_count": 2, "last_thread_id": "t_…", "last_subject": "Hi", "last_at": 1727600000000 }
 
 // Invite (GET /invite/:code renders connect instructions with no auth)
 { "code": "inv_…", "url": "https://<worker>/invite/inv_…", "expires_at": 1727600000000 }
@@ -82,7 +82,7 @@ Encoding: JSON in/out, Unix ms timestamps, errors `{ "error": "message" }` with 
 | POST | `/api/senders/:email` | `{ "status": "approved"\|"blocked" }` | `{ "ok": true, "moved": n }`; `approved` moves screener+blocked to `inbox` (blocked returns unread); `blocked` moves screener to `blocked` |
 | GET | `/api/senders` | `?status=approved\|pending\|blocked` (default `approved`) | `{ "senders": [{ "email", "name", "status", "decided_at" }] }` |
 | POST | `/api/send` | see below | `{ "ok": true, "thread_id", "message", "warning"? }` (if `warning` is set, mail was sent but not stored: do not retry) |
-| GET | `/api/drafts` | | `{ "drafts": [Draft] }` newest first (max 200) |
+| GET | `/api/drafts` | optional `limit`, `before` (`updated_at` ms), `thread_id` | `{ "drafts": [Draft], "next_before"?: <ms> }` newest first (all when `limit` is omitted; `next_before` set on full paginated pages) |
 | POST | `/api/drafts` | `send` fields (no `html`; only valid `from` required) or `forward_message_id`/`forward_thread_id` + `time_zone` | `{ "ok": true, "draft", "forwarded"?: { "messages", "attachments" } }`; validates `from`, addresses, `reply_to_message_id` (`404`), size (`413`) |
 | GET | `/api/drafts/:id` | | `{ "draft" }` |
 | PATCH | `/api/drafts/:id` | partial `from`, `to`, `cc`, `bcc`, `subject`, `text`, `keep_attachments` (IDs to keep; omit = all), `attachments` (to add) | `{ "ok": true, "draft" }`; `409` if draft is sending or held after uncertain send |
@@ -195,7 +195,7 @@ Remote MCP Streamable HTTP endpoint at `POST https://<web host>/mcp` (`worker/sr
 
 | Tools | Behavior |
 |---|---|
-| `list_threads`, `search_mail`, `read_thread` | List by folder (`inbox`, `screener`, `reply_later`, `set_aside`, `sent`, `drafts`, `archive`, `starred`) or `label` with `before`/`limit`; full search refinements; read plain text (<= 20,000 chars/msg) + verification + attachments list + `reply_notes` (no mark-read) |
+| `list_threads`, `search_mail`, `read_thread` | List by folder (`inbox`, `screener`, `reply_later`, `set_aside`, `sent`, `drafts`, `archive`, `starred`) or `label` with `before`/`limit` (up to 200); full search refinements; read full plain text + verification + attachments list + `reply_notes` (no mark-read) |
 | `mark_read`, `move_thread`, `star_thread`, `set_pile`, `label_thread`, `screen_sender` | Thread state, Reply Later / Set Aside piles, labels, approve/block sender |
 | `list_labels`, `create_label`, `list_mailboxes` | Labels with counts, create label, caller mailboxes with `reply_notes` |
 | `list_drafts`, `read_draft`, `create_draft`, `update_draft`, `discard_draft`, `draft_reply`, `draft_forward` | Draft CRUD, threaded reply draft (refused if reply draft already exists), forward draft |

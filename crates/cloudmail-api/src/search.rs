@@ -61,6 +61,8 @@ pub struct SearchQuery {
     pub starred: bool,
     /// Only threads with this label (its name or ID).
     pub label: Option<String>,
+    /// Only threads with last activity before this time (Unix ms; thread-level cursor for paging).
+    pub page_before: Option<i64>,
     pub limit: u32,
 }
 

@@ -3118,3 +3118,117 @@ fn skill_refresh_requires_explicit_opt_in_and_does_not_adopt_unmarked_copies() {
     assert!(!home.join(".claude/skills/cloudmail").exists());
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[test]
+fn listing_starred_and_labelled_threads_auto_page_past_200_and_emit_more_breadcrumb() {
+    // 260 threads, newest first: last_at 260_000 down to 1_000.
+    let all: Vec<Value> = (0..260)
+        .map(|i| {
+            let mut t = thread_summary(&format!("t_{i}"), "inbox", (260 - i as i64) * 1000);
+            t["starred"] = json!(true);
+            t
+        })
+        .collect();
+    let m = mock(move |req| {
+        if req.method == "GET" && req.path.starts_with("/api/threads?") {
+            let query = req.path.split_once('?').map_or("", |(_, q)| q);
+            let param = |name: &str| {
+                query
+                    .split('&')
+                    .filter_map(|p| p.split_once('='))
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| v)
+            };
+            // Mirror worker/src/api.ts: clamp each single HTTP page at 200.
+            let limit: usize = param("limit").and_then(|v| v.parse().ok()).unwrap_or(50).clamp(1, 200);
+            let before: i64 = param("before").and_then(|v| v.parse().ok()).unwrap_or(i64::MAX);
+            let slice: Vec<Value> = all
+                .iter()
+                .filter(|t| t["last_at"].as_i64().unwrap() < before)
+                .take(limit)
+                .cloned()
+                .collect();
+            let refs = refinements(&req.path);
+            return if refs.is_empty() {
+                ok(json!({ "threads": slice }))
+            } else {
+                ok(json!({ "threads": slice, "refinements": refs }))
+            };
+        }
+        default_handler(req)
+    });
+
+    // Asking for 250 threads pages across the worker's 200 cap and emits a "more" breadcrumb because 250 == limit.
+    let v = json_out(&cloudmail(&m, &["inbox", "--limit", "250"], None));
+    assert_eq!(v["data"].as_array().unwrap().len(), 250);
+    let more = v["breadcrumbs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["action"] == "more")
+        .expect("full 250-item page should emit more breadcrumb");
+    assert_eq!(
+        more["command"],
+        "cloudmail threads list --folder inbox --before 11000 --limit 250"
+    );
+
+    // Asking for 300 when only 260 exist pages twice (200 + 60), returns all 260, and omits "more".
+    let v = json_out(&cloudmail(&m, &["inbox", "--limit", "300"], None));
+    assert_eq!(v["data"].as_array().unwrap().len(), 260);
+    assert!(
+        !v["breadcrumbs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["action"] == "more")
+    );
+
+    // Starred supports --before cursor, auto-pages past 200, and emits a "more" breadcrumb on full pages.
+    let v = json_out(&cloudmail(&m, &["starred", "--limit", "2", "--before", "260000"], None));
+    assert_eq!(ids(&v), ["t_1", "t_2"]);
+    let more = v["breadcrumbs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["action"] == "more")
+        .expect("full starred page should emit more breadcrumb");
+    assert_eq!(more["command"], "cloudmail starred --before 258000 --limit 2");
+    let last_req = requests(&m).last().unwrap().path.clone();
+    assert!(
+        last_req.contains("&before=260000") && !last_req.contains("date_before"),
+        "{last_req}"
+    );
+
+    let v = json_out(&cloudmail(&m, &["starred", "--limit", "250"], None));
+    assert_eq!(v["data"].as_array().unwrap().len(), 250);
+    assert!(
+        v["breadcrumbs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["action"] == "more" && b["command"] == "cloudmail starred --before 11000 --limit 250")
+    );
+
+    // Label threads supports --before cursor, auto-pages past 200, and emits a "more" breadcrumb on full pages.
+    let v = json_out(&cloudmail(
+        &m,
+        &["label", "threads", "Work 2026", "--limit", "2", "--before", "260000"],
+        None,
+    ));
+    assert_eq!(ids(&v), ["t_1", "t_2"]);
+    let more = v["breadcrumbs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["action"] == "more")
+        .expect("full label threads page should emit more breadcrumb");
+    assert_eq!(
+        more["command"],
+        "cloudmail label threads 'Work 2026' --before 258000 --limit 2"
+    );
+    let last_req = requests(&m).last().unwrap().path.clone();
+    assert!(
+        last_req.contains("&before=260000") && last_req.contains("&label=Work%202026"),
+        "{last_req}"
+    );
+}

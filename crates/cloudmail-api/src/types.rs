@@ -180,6 +180,9 @@ pub struct PendingSender {
     pub email: String,
     pub name: Option<String>,
     pub thread_count: i64,
+    /// The sender's latest thread waiting in the Screener (absent from older workers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_thread_id: Option<String>,
     pub last_subject: Option<String>,
     pub last_at: i64,
 }

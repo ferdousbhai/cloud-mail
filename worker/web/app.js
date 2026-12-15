@@ -11,6 +11,8 @@ const POLL_MS = 60_000;
 const WATCH_PATH = "/api/watch";
 /** A word on a quiet socket now and then, so nothing between here and Cloudflare closes it for idling. */
 const PING_MS = 30_000;
+/** Text attachment previews render this many characters first so multi-megabyte logs stay responsive; the rest can be expanded or downloaded. */
+const PREVIEW_MAX_CHARS = 500_000;
 
 // ---------- small things ----------
 
@@ -203,7 +205,6 @@ const S = {
   query: "",
   /** @type {Thread[]} */ threads: [],
   /** @type {any[]} */ screener: [],
-  /** Cached screener threads for the current Screener view. @type {Thread[]|null} */ screenerThreads: null,
   /** @type {any[]} */ drafts: [],
   loading: true,
   hasMore: false,
@@ -420,7 +421,6 @@ async function loadList(more = false) {
   const before = more && S.threads.length ? `&before=${sortKey(S.threads[S.threads.length - 1])}` : "";
   try {
     if (view === "screener") {
-      S.screenerThreads = null;
       S.screener = (await api("/api/screener")).senders;
     } else if (view === "drafts") {
       S.drafts = (await api("/api/drafts")).drafts;
@@ -941,12 +941,36 @@ async function preview(a) {
     window.open(src, "_blank", "noopener");
     return;
   }
-  /** @type {any} */
+  /** @type {any[]} */
   let content;
-  if (a.mime_type.startsWith("image/")) content = h("img", { src, alt: a.filename, decoding: "async" });
+  if (a.mime_type.startsWith("image/")) content = [h("img", { src, alt: a.filename, decoding: "async" })];
   else {
     const res = await fetch(src, { credentials: "same-origin", headers: { "x-cloudmail": "web" } });
-    content = h("pre", null, res.ok ? (await res.text()).slice(0, 500_000) : "Couldn't open it.");
+    if (!res.ok) content = [h("pre", null, "Couldn't open it.")];
+    else {
+      const text = await res.text();
+      if (text.length > PREVIEW_MAX_CHARS) {
+        const pre = h("pre", null, text.slice(0, PREVIEW_MAX_CHARS));
+        const notice = h(
+          "div",
+          { class: "notice" },
+          `Showing the first ${PREVIEW_MAX_CHARS.toLocaleString()} of ${text.length.toLocaleString()} characters. Download the file for all of it.`,
+          h(
+            "button",
+            {
+              onclick: () => {
+                pre.textContent = text;
+                notice.remove();
+              },
+            },
+            "Show all",
+          ),
+        );
+        content = [notice, pre];
+      } else {
+        content = [h("pre", null, text)];
+      }
+    }
   }
   const close = () => scrim.remove();
   const scrim = h(
@@ -1074,7 +1098,6 @@ async function decide(email, status) {
     await api(`/api/senders/${encodeURIComponent(email)}`, { method: "POST", body: { status } });
     const i = S.screener.findIndex((s) => s.email === email);
     if (i >= 0) S.screener.splice(i, 1);
-    S.screenerThreads = null;
     toast(status === "blocked" ? `Blocked ${email}.` : `${email} is in.`);
     if (S.view === "screener") {
       const next = S.screener[Math.min(Math.max(i, 0), S.screener.length - 1)];
@@ -1092,9 +1115,15 @@ async function decide(email, status) {
 async function selectSender(email) {
   S.selected = email;
   markSelected();
+  const sender = S.screener.find((s) => s.email === email);
+  if (sender?.last_thread_id) {
+    openThread(sender.last_thread_id);
+    return;
+  }
   try {
-    if (!S.screenerThreads) S.screenerThreads = (await api("/api/threads?folder=screener&limit=200")).threads;
-    const theirs = S.screenerThreads?.find((/** @type {Thread} */ t) => t.from.email === email);
+    const got = /** @type {Thread[]} */ ((await api(`/api/threads?from=${encodeURIComponent(email)}&limit=50`)).threads);
+    if (S.selected !== email) return;
+    const theirs = got.find((t) => t.folder === "screener" && t.from.email.toLowerCase() === email.toLowerCase());
     if (theirs) openThread(theirs.id);
   } catch (e) {
     toast(e.message, { bad: true });

@@ -205,8 +205,10 @@ export async function loadMessages(env: Env, where: string, bind: unknown[]) {
 export function screenerStmt(env: Env, userId: string) {
   return env.DB.prepare(
     `SELECT s.email, s.name, COUNT(t.id) AS thread_count, MAX(t.last_at) AS last_at,
+       (SELECT id FROM threads t2 WHERE t2.user_id = s.user_id AND t2.sender_email = s.email AND t2.folder = 'screener'
+          ORDER BY t2.last_at DESC, t2.rowid DESC LIMIT 1) AS last_thread_id,
        (SELECT subject FROM threads t2 WHERE t2.user_id = s.user_id AND t2.sender_email = s.email AND t2.folder = 'screener'
-          ORDER BY t2.last_at DESC LIMIT 1) AS last_subject
+          ORDER BY t2.last_at DESC, t2.rowid DESC LIMIT 1) AS last_subject
      FROM senders s JOIN threads t ON t.user_id = s.user_id AND t.sender_email = s.email AND t.folder = 'screener'
      WHERE s.user_id = ? AND s.status != 'blocked'
      GROUP BY s.email ORDER BY last_at DESC`,
@@ -214,8 +216,10 @@ export function screenerStmt(env: Env, userId: string) {
 }
 
 const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
-/** The longest a mailbox's reply notes may be. */
-const MAX_REPLY_NOTES = 10_000;
+/** The most rows one paginated list request returns, shared across threads, views, drafts and MCP. */
+export const MAX_PAGE_LIMIT = 200;
+/** A D1 row holds at most 2 MB; cap large text columns at half of that so a row never hits the limit. */
+export const MAX_TEXT_BYTES = 1024 * 1024;
 /** The highest sending limit the admin can set, an hour's or a day's. */
 const MAX_SEND_LIMIT = 100_000;
 
@@ -372,7 +376,7 @@ export async function readJson<T>(req: Request): Promise<T | null> {
 
 async function listThreads(env: Env, u: Caller, url: URL): Promise<Response> {
   const folder = url.searchParams.get("folder") ?? "inbox";
-  const limit = Math.max(1, Math.min(Math.trunc(Number(url.searchParams.get("limit"))) || 50, 200));
+  const limit = Math.max(1, Math.min(Math.trunc(Number(url.searchParams.get("limit"))) || 50, MAX_PAGE_LIMIT));
   const before = Number(url.searchParams.get("before")) || Number.MAX_SAFE_INTEGER;
   const q = url.searchParams.get("q")?.trim();
   const since = Number(url.searchParams.get("since")) || 0;
@@ -444,7 +448,7 @@ interface SendBody {
 // Cloudflare Email Service takes at most 5 MiB per message, attachments included once encoded, and 32
 // attachments (developers.cloudflare.com/email-service/platform/limits/ and …/api/send-emails/workers-api/).
 const MAX_MESSAGE_BYTES = 5 * 1024 * 1024;
-const MAX_ATTACHMENTS = 32;
+export const MAX_ATTACHMENTS = 32;
 // Headers, MIME boundaries and part headers, generously.
 const MESSAGE_OVERHEAD = 16 * 1024;
 
@@ -886,7 +890,7 @@ export async function handleApi(req: Request, env: Env, ctx?: ExecutionContext, 
 
   if (method === "POST" && path === "/api/send") return send(env, u, req);
 
-  if (path === "/api/drafts" || path.startsWith("/api/drafts/")) return drafts(env, u, req, path);
+  if (path === "/api/drafts" || path.startsWith("/api/drafts/")) return drafts(env, u, req, path, url);
 
   if (method === "GET" && (m = path.match(/^\/api\/attachments\/([\w-]+)$/))) {
     // A sent or received message's file, or a draft's.
@@ -939,7 +943,7 @@ export async function handleApi(req: Request, env: Env, ctx?: ExecutionContext, 
       if (body.name !== undefined && typeof body.name !== "string") return error("name must be a string");
       if (body.reply_notes !== undefined && typeof body.reply_notes !== "string") return error("reply_notes must be a string");
       const notes = typeof body.reply_notes === "string" ? body.reply_notes.replace(/\r\n?/g, "\n").trim() : undefined;
-      if (notes && notes.length > MAX_REPLY_NOTES) return error(`reply_notes is too long (at most ${MAX_REPLY_NOTES} characters)`);
+      if (notes && byteLength(notes) > MAX_TEXT_BYTES) return error("reply_notes is too long (at most 1 MiB)");
       if (body.screen !== undefined && typeof body.screen !== "boolean") return error("screen must be a boolean");
       if (body.position !== undefined && !Number.isInteger(body.position)) return error("position must be an integer");
       if (body.user !== undefined && typeof body.user !== "string") return error("user must be a user name");

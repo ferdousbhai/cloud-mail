@@ -17,15 +17,12 @@ export interface Label {
 /** The colours a new label is given in turn, when none is asked for. */
 export const LABEL_COLORS = ["#d93f0b", "#0e8a16", "#1d76db", "#b60205", "#5319e7", "#fbca04", "#006b75", "#e99695"];
 const COLOR_RE = /^#[0-9a-f]{6}$/;
-const MAX_NAME = 60;
-const MAX_LABELS = 500;
 
 /** A label name as kept: one line, trimmed. A message for one that can't be a name. */
 function cleanName(input: unknown): string | { error: string } {
   if (typeof input !== "string") return { error: "name must be a string" };
   const name = input.replace(/[\u0000-\u001f\u007f]/g, "").replace(/\s+/g, " ").trim();
   if (!name) return { error: "name must not be empty" };
-  if (name.length > MAX_NAME) return { error: `name is too long (at most ${MAX_NAME} characters)` };
   return name;
 }
 
@@ -162,7 +159,6 @@ export async function labels(env: Env, u: Caller, req: Request, url: URL): Promi
       .first<{ n: number; taken: number }>();
     if (stats?.taken) return error(`there is already a label named ${name}`, 409);
     const count = stats?.n ?? 0;
-    if (count >= MAX_LABELS) return error(`at most ${MAX_LABELS} labels`, 409);
     const label: Label = { id: newId("l"), name, color: cleanColor(body?.color) ?? LABEL_COLORS[count % LABEL_COLORS.length] };
     await env.DB.prepare("INSERT INTO labels (id, user_id, name, color, created_at) VALUES (?, ?, ?, ?, ?)").bind(label.id, u.id, label.name, label.color, Date.now()).run();
     await notifyWatchers(env, u.id);

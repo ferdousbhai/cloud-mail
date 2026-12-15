@@ -251,6 +251,9 @@ pub struct StarredArgs {
     /// Maximum number of threads
     #[arg(long, short = 'n', default_value_t = 25)]
     pub limit: u32,
+    /// Only threads with activity before this time (Unix ms; use a previous last_at to page)
+    #[arg(long)]
+    pub before: Option<i64>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -311,6 +314,9 @@ pub enum LabelCommand {
         /// Maximum number of threads
         #[arg(long, short = 'n', default_value_t = 25)]
         limit: u32,
+        /// Only threads with activity before this time (Unix ms; use a previous last_at to page)
+        #[arg(long)]
+        before: Option<i64>,
     },
 }
 

@@ -864,7 +864,7 @@ Share a mailbox (admin): everyone in it gets its mail as their own copy and may 
 
 Triage the Screener:
 
-    cloudmail screener --json                       # data: [{email, name, thread_count, last_subject, last_at}]
+    cloudmail screener --json                       # data: [{email, name, thread_count, last_thread_id, last_subject, last_at}]
     cloudmail threads list --folder screener --json # the waiting threads themselves
     cloudmail screener approve alice@example.com
     cloudmail screener block spam@bad.biz

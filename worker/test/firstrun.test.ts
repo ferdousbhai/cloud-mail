@@ -22,6 +22,8 @@ let cf: {
   zoneStatus: string;
   routing: boolean;
   rules: unknown[];
+  accountPages?: { id: string; name: string }[][];
+  rulePages?: unknown[][];
   sendingFails: boolean;
   /** The signed-in person's Cloudflare user id; empty: the API won't say. */
   userId: string;
@@ -40,7 +42,8 @@ afterEach(() => {
   OAUTH.clientId = "";
 });
 
-const ok = (result: unknown) => Response.json({ success: true, errors: [], result });
+const ok = (result: unknown, result_info?: Record<string, unknown>) =>
+  Response.json({ success: true, errors: [], result, ...(result_info ? { result_info } : {}) });
 const no = (message: string, status = 400) => Response.json({ success: false, errors: [{ code: 1, message }], result: null }, { status });
 
 /** Cloudflare as setup sees it: the OAuth endpoints, DNS over HTTPS and the API. */
@@ -56,9 +59,15 @@ const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (url === OAUTH.revoke) return new Response(null, { status: 200 });
   if (url.startsWith("https://cloudflare-dns.com/")) return Response.json({ Answer: cf.mx.map((h) => ({ type: 15, data: `10 ${h}.` })) });
   const path = url.replace("https://api.cloudflare.com/client/v4", "");
+  const parsedUrl = new URL(url);
+  const page = Number(parsedUrl.searchParams.get("page") ?? "1");
   const route = `${method} ${path.split("?")[0]}`;
   switch (route) {
     case "GET /accounts":
+      if (cf.accountPages) {
+        const items = cf.accountPages[page - 1] ?? [];
+        return ok(items, { page, per_page: 50, count: items.length, total_pages: cf.accountPages.length });
+      }
       return ok([{ id: "other", name: "Someone else" }, { id: ACCOUNT, name: "Alex's account" }]);
     case "GET /accounts/other/workers/subdomain":
       return ok({ subdomain: "someone" });
@@ -71,6 +80,10 @@ const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     case `POST /zones/${ZONE}/email/routing/dns`:
       return ok({ enabled: true });
     case `GET /zones/${ZONE}/email/routing/rules`:
+      if (cf.rulePages) {
+        const items = cf.rulePages[page - 1] ?? [];
+        return ok(items, { page, per_page: 50, count: items.length, total_pages: cf.rulePages.length });
+      }
       return ok(cf.rules);
     case `POST /zones/${ZONE}/email/routing/rules`:
       return ok({ id: "rule1" });
@@ -266,6 +279,26 @@ test("sending refused leaves mail coming in, and says so", async () => {
   const html = await (await back(cookie, new URL(res.headers.get("location")!).searchParams.get("state")!)).text();
   expect(html).toContain("Cloudmail is ready");
   expect(html).toContain("Email Sending requires a paid plan");
+});
+
+test("setup paginates accounts and email routing rules past page 1", async () => {
+  cf.routing = true;
+  cf.accountPages = [
+    [{ id: "other", name: "Someone else" }],
+    [{ id: ACCOUNT, name: "Alex's account" }],
+  ];
+  cf.rulePages = [
+    [{ id: "rule-other", matchers: [{ type: "literal", field: "to", value: "other@example.com" }], actions: [{ type: "worker", value: ["other"] }] }],
+    [{ id: "rule-alex", matchers: [{ type: "literal", field: "to", value: "alex@example.com" }], actions: [{ type: "worker", value: ["cloudmail"] }] }],
+  ];
+  const { res, cookie } = await start();
+  const state = new URL(res.headers.get("location")!).searchParams.get("state")!;
+  const done = await back(cookie, state);
+  expect(done.status).toBe(200);
+  expect(await done.text()).toContain("Cloudmail is ready");
+  expect(apiCalls("GET https://api.cloudflare.com/client/v4/accounts?")).toHaveLength(2);
+  expect(apiCalls(`GET https://api.cloudflare.com/client/v4/zones/${ZONE}/email/routing/rules?`)).toHaveLength(2);
+  expect(apiCalls(`POST https://api.cloudflare.com/client/v4/zones/${ZONE}/email/routing/rules`)).toEqual([]);
 });
 
 test("a domain still waiting for its nameservers, or a rule sending the address elsewhere, stops setup", async () => {
