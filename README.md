@@ -42,8 +42,8 @@ Requirements:
 
 ```sh
 sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT &&
-  curl -fsSLo "$f" https://github.com/ferdousbhai/cloud-mail/releases/download/v0.13.4/install.sh &&
-  echo "4af294647ae102320b2c2a0e048be38708f3325c0e62447631733da66bee2d0b  $f" | sha256sum -c && bash "$f"'
+  curl -fsSLo "$f" https://github.com/ferdousbhai/cloud-mail/releases/download/v0.13.6/install.sh &&
+  echo "94c977e7576ed1cf9ae61951df471232bbbf60f211725df66556f9711521c72e  $f" | sha256sum -c && bash "$f"'
 ```
 
 Downloads `install.sh` to a root-owned temp file, verifies its SHA-256, pins signing key `52130299581DAD685226900CA89CA1A6A1E74251`, adds `[cloudmail]` (or `[cloudmail-aarch64]`), installs `cloudmail` and `npm` from this release (plus an Omarchy pacman refresh hook; pass `--with-skill` or run `cloudmail skill install` to register the [agent skill](skills/cloudmail/SKILL.md)), switches the repo to signed latest releases for ongoing updates (`--pin-release` stays on this release), and starts `cloudmail init` when run in a terminal (`CLOUDMAIL_NO_INIT=1` skips it). Updates arrive via `omarchy update` / `pacman -Syu`. Manual setup ([`packaging/repo/install.sh`](packaging/repo/install.sh)):
@@ -236,7 +236,7 @@ cloudmail help output         # topics: output, exit-codes, environment
 cloudmail commands --json     # machine-readable schema of all commands, flags, examples
 ```
 
-Managed skill copies (`.managed-by-cloudmail`) auto-refresh on CLI upgrades; custom copies are left untouched.
+Skill copies installed with `cloudmail skill install` (or `install.sh --with-skill`) auto-refresh on CLI upgrades; custom copies and pre-opt-in copies are left untouched until you opt in with `cloudmail skill install`.
 
 ### From claude.ai and other apps (MCP)
 

@@ -996,8 +996,54 @@ pub const AGENT_SKILL: crate::agent_skill::Skill = crate::agent_skill::Skill {
     body: SKILL,
     cli: "cloudmail",
     version: env!("CARGO_PKG_VERSION"),
-    adopts_legacy: true,
+    adopts_legacy: false,
 };
+
+/// Distinct from `agent_skill`'s `.managed-by-cloudmail` marker, which pre-0.13.4
+/// releases installed automatically in `install.sh`. Automatic upgrade refreshes
+/// require this explicit opt-in marker so copies whose original consent cannot be
+/// established are never silently rewritten.
+const SKILL_OPT_IN_MARKER: &str = ".opted-in-by-cloudmail";
+
+fn skill_dir(home: &std::path::Path) -> std::path::PathBuf {
+    home.join(".agents/skills").join(AGENT_SKILL.name)
+}
+
+pub fn skill_opted_in(home: &std::path::Path) -> bool {
+    let dir = skill_dir(home);
+    std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir())
+        && std::fs::symlink_metadata(dir.join(SKILL_OPT_IN_MARKER)).is_ok_and(|m| m.is_file())
+}
+
+fn record_skill_opt_in(home: &std::path::Path) -> std::io::Result<()> {
+    let marker = skill_dir(home).join(SKILL_OPT_IN_MARKER);
+    if let Ok(m) = std::fs::symlink_metadata(&marker)
+        && !m.is_file()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("{} exists and is not a regular file", marker.display()),
+        ));
+    }
+    std::fs::write(
+        &marker,
+        "Explicit opt-in recorded by `cloudmail skill install`. Upgrades may refresh SKILL.md.\n",
+    )
+}
+
+fn clear_skill_opt_in(home: &std::path::Path) -> std::io::Result<()> {
+    let dir = skill_dir(home);
+    if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir())
+        || !std::fs::symlink_metadata(dir.join(".managed-by-cloudmail")).is_ok_and(|m| m.is_file())
+    {
+        return Ok(());
+    }
+    let marker = dir.join(SKILL_OPT_IN_MARKER);
+    if std::fs::symlink_metadata(&marker).is_ok_and(|m| m.is_file()) {
+        std::fs::remove_file(&marker)?;
+    }
+    Ok(())
+}
 
 fn skill_response(out: crate::agent_skill::Outcome, done: &str, summary: &str) -> Response {
     let mut lines: Vec<String> = out.paths.iter().map(|p| format!("{done} {}", p.display())).collect();
@@ -1012,6 +1058,7 @@ pub fn install_skill() -> CliResult {
     let home =
         crate::agent_skill::home().ok_or_else(|| CliError::generic("no home directory to install the skill into"))?;
     let out = crate::agent_skill::install(&home, &AGENT_SKILL)?;
+    record_skill_opt_in(&home)?;
     Ok(
         skill_response(out, "Installed", "Installed the cloudmail skill").crumbs(vec![crumb(
             "show",
@@ -1023,6 +1070,7 @@ pub fn install_skill() -> CliResult {
 
 pub fn remove_skill() -> CliResult {
     let home = crate::agent_skill::home().ok_or_else(|| CliError::generic("no home directory"))?;
+    clear_skill_opt_in(&home)?;
     let out = crate::agent_skill::remove(&home, &AGENT_SKILL)?;
     Ok(skill_response(out, "Removed", "Removed the cloudmail skill"))
 }

@@ -3022,3 +3022,99 @@ fn a_worker_without_labels_or_forwarding_says_it_needs_updating() {
     // Before refinements too: a search for starred threads is refused, not answered with everything.
     assert_fails!(cloudmail(&mock(older_worker), &["starred"], None), "unavailable");
 }
+
+#[test]
+fn skill_refresh_requires_explicit_opt_in_and_does_not_adopt_unmarked_copies() {
+    let run_in = |home: &std::path::Path, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_cloudmail"))
+            .args(args)
+            .env("HOME", home)
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .env("XDG_DATA_HOME", home.join("data"))
+            .env("DBUS_SESSION_BUS_ADDRESS", NO_BUS)
+            .output()
+            .unwrap()
+    };
+
+    // 1. An unmarked SKILL.md is neither silently adopted on startup nor overwritten by `skill install`.
+    let custom_home = temp_home("skill-custom");
+    let custom_dir = custom_home.join(".agents/skills/cloudmail");
+    std::fs::create_dir_all(&custom_dir).unwrap();
+    std::fs::create_dir_all(custom_home.join(".claude")).unwrap();
+    std::fs::write(custom_dir.join("SKILL.md"), "my custom skill\n").unwrap();
+
+    let out = run_in(&custom_home, &["--version"]);
+    assert!(out.status.success());
+    assert_eq!(
+        std::fs::read_to_string(custom_dir.join("SKILL.md")).unwrap(),
+        "my custom skill\n"
+    );
+    assert!(!custom_dir.join(".managed-by-cloudmail").exists());
+    assert!(!custom_home.join(".claude/skills/cloudmail").exists());
+
+    let out = run_in(&custom_home, &["skill", "install"]);
+    assert!(!out.status.success(), "must refuse unmarked skill dir");
+    assert_eq!(
+        std::fs::read_to_string(custom_dir.join("SKILL.md")).unwrap(),
+        "my custom skill\n"
+    );
+    let _ = std::fs::remove_dir_all(&custom_home);
+
+    // 2. A pre-0.13.4 `.managed-by-cloudmail` copy without `.opted-in-by-cloudmail` is never refreshed passively.
+    let home = temp_home("skill-optin");
+    let dir = home.join(".agents/skills/cloudmail");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    std::fs::write(dir.join(".managed-by-cloudmail"), "legacy\n").unwrap();
+    std::fs::write(dir.join("SKILL.md"), "old pre-0.13.4 skill\n").unwrap();
+    std::fs::write(dir.join(".installed-version"), "0.13.3").unwrap();
+
+    let out = run_in(&home, &["--version"]);
+    assert!(out.status.success());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("SKILL.md")).unwrap(),
+        "old pre-0.13.4 skill\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join(".installed-version")).unwrap(),
+        "0.13.3"
+    );
+    assert!(!home.join(".claude/skills/cloudmail").exists());
+
+    // 3. Explicit `cloudmail skill install` records opt-in, writes the skill, and enables future upgrade refreshes.
+    let out = run_in(&home, &["skill", "install"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(dir.join(".opted-in-by-cloudmail").is_file());
+    assert!(
+        std::fs::read_to_string(dir.join("SKILL.md"))
+            .unwrap()
+            .contains("# cloudmail")
+    );
+    assert!(home.join(".claude/skills/cloudmail").is_symlink());
+
+    std::fs::write(dir.join("SKILL.md"), "stale opted-in skill\n").unwrap();
+    std::fs::write(dir.join(".installed-version"), "0.13.5").unwrap();
+    let out = run_in(&home, &["--version"]);
+    assert!(out.status.success());
+    assert!(
+        std::fs::read_to_string(dir.join("SKILL.md"))
+            .unwrap()
+            .contains("# cloudmail")
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join(".installed-version")).unwrap(),
+        env!("CARGO_PKG_VERSION")
+    );
+
+    // 4. Explicit `cloudmail skill remove` cleans up the opt-in marker and removes the directory cleanly.
+    let out = run_in(&home, &["skill", "remove"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v = json_out(&out);
+    assert!(
+        v["data"]["notices"].as_array().unwrap().is_empty(),
+        "unexpected notices: {v}"
+    );
+    assert!(!dir.exists());
+    assert!(!home.join(".claude/skills/cloudmail").exists());
+    let _ = std::fs::remove_dir_all(&home);
+}
