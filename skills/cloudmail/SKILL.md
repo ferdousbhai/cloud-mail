@@ -25,8 +25,8 @@ Arch/Omarchy:
 
 ```sh
 sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT &&
-  curl -fsSLo "$f" https://github.com/ferdousbhai/cloud-mail/releases/download/v0.13.6/install.sh &&
-  echo "94c977e7576ed1cf9ae61951df471232bbbf60f211725df66556f9711521c72e  $f" | sha256sum -c && bash "$f"'
+  curl -fsSLo "$f" https://github.com/ferdousbhai/cloud-mail/releases/download/v0.13.7/install.sh &&
+  echo "0b7b199c601ebc2010eeffa2d9de82b64560228a920bb8aff80772b420ba8d1c  $f" | sha256sum -c && bash "$f"'
 ```
 
 Other Linux: clone `github.com/ferdousbhai/cloud-mail` and run `./install.sh` (needs Rust; Node.js only for `setup`). Non-TTY installs skip interactive `cloudmail init`; run `cloudmail init --json` after.

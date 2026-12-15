@@ -30,7 +30,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 REPO=cloudmail
-RELEASE_TAG=v0.13.6
+RELEASE_TAG=v0.13.7
 PINNED_RELEASES=https://github.com/ferdousbhai/cloud-mail/releases/download/$RELEASE_TAG
 UPDATES_RELEASES=https://github.com/ferdousbhai/cloud-mail/releases/latest/download
 RELEASES=${CLOUDMAIL_RELEASES_URL:-$PINNED_RELEASES}

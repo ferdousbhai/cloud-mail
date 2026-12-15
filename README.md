@@ -42,8 +42,8 @@ Requirements:
 
 ```sh
 sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT &&
-  curl -fsSLo "$f" https://github.com/ferdousbhai/cloud-mail/releases/download/v0.13.6/install.sh &&
-  echo "94c977e7576ed1cf9ae61951df471232bbbf60f211725df66556f9711521c72e  $f" | sha256sum -c && bash "$f"'
+  curl -fsSLo "$f" https://github.com/ferdousbhai/cloud-mail/releases/download/v0.13.7/install.sh &&
+  echo "0b7b199c601ebc2010eeffa2d9de82b64560228a920bb8aff80772b420ba8d1c  $f" | sha256sum -c && bash "$f"'
 ```
 
 Downloads `install.sh` to a root-owned temp file, verifies its SHA-256, pins signing key `52130299581DAD685226900CA89CA1A6A1E74251`, adds `[cloudmail]` (or `[cloudmail-aarch64]`), installs `cloudmail` and `npm` from this release (plus an Omarchy pacman refresh hook; pass `--with-skill` or run `cloudmail skill install` to register the [agent skill](skills/cloudmail/SKILL.md)), switches the repo to signed latest releases for ongoing updates (`--pin-release` stays on this release), and starts `cloudmail init` when run in a terminal (`CLOUDMAIL_NO_INIT=1` skips it). Updates arrive via `omarchy update` / `pacman -Syu`. Manual setup ([`packaging/repo/install.sh`](packaging/repo/install.sh)):
