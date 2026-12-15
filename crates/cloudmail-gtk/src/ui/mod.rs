@@ -1586,6 +1586,18 @@ impl Ui {
                                 // out of the list.
                                 let deleting = ui.deleting.borrow();
                                 threads.retain(|t| !deleting.iter().any(|d| d.id == t.id));
+                                // A conversation opened and marked read while the list was in flight stays read
+                                // unless newer mail arrived in it.
+                                if let Some(open) = ui.current.borrow().as_ref()
+                                    && !open.thread.unread
+                                    && let Some(row) = threads.iter_mut().find(|t| {
+                                        t.id == open.thread.id
+                                            && t.last_at == open.thread.last_at
+                                            && t.message_count == open.thread.message_count
+                                    })
+                                {
+                                    row.unread = false;
+                                }
                                 *ui.threads.borrow_mut() = threads;
                                 ui.set_trouble(Trouble::List, outdated);
                                 ui.sync_threads_view();
