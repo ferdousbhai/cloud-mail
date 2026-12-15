@@ -195,7 +195,7 @@ Remote MCP Streamable HTTP endpoint at `POST https://<web host>/mcp` (`worker/sr
 
 | Tools | Behavior |
 |---|---|
-| `list_threads`, `search_mail`, `read_thread` | List by folder (`inbox`, `screener`, `reply_later`, `set_aside`, `sent`, `drafts`, `archive`, `starred`) or `label` with `before`/`limit` (up to 200); full search refinements; read full plain text + verification + attachments list + `reply_notes` (no mark-read) |
+| `list_threads`, `search_mail`, `read_thread` | List by folder (`inbox`, `screener`, `reply_later`, `set_aside`, `sent`, `drafts`, `archive`, `starred`) or `label` with `before`/`limit` (up to 200); full search refinements; read plain text + verification + attachments list + `reply_notes` (no mark-read), bounded to 24 KB per response with `message_id`/`offset` paging (`truncated`, `next`, `next_message_id`) |
 | `mark_read`, `move_thread`, `star_thread`, `set_pile`, `label_thread`, `screen_sender` | Thread state, Reply Later / Set Aside piles, labels, approve/block sender |
 | `list_labels`, `create_label`, `list_mailboxes` | Labels with counts, create label, caller mailboxes with `reply_notes` |
 | `list_drafts`, `read_draft`, `create_draft`, `update_draft`, `discard_draft`, `draft_reply`, `draft_forward` | Draft CRUD, threaded reply draft (refused if reply draft already exists), forward draft |

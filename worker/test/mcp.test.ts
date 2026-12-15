@@ -2,8 +2,9 @@ import { Database } from "bun:sqlite";
 import { beforeEach, expect, test } from "bun:test";
 import { handleApi } from "../src/api";
 import { handleEmail } from "../src/ingest";
-import { INSTRUCTIONS, TOOLS } from "../src/mcp";
+import { INSTRUCTIONS, MAX_THREAD_RESPONSE_BYTES, TOOLS } from "../src/mcp";
 import { createSession } from "../src/signin";
+import { byteLength } from "../src/util";
 import { browser, call, connect, mcp, ORIGIN, tool } from "./mcpapp";
 import { addMailbox, d1, migrate, r2, request, watchers } from "./support";
 
@@ -138,7 +139,12 @@ test("a tool's arguments are checked against its schema, and a mistake is the to
   const t = await deliver(ME, "Trail map");
   const missing = await tool(env, OWNER_TOKEN, "read_thread", {});
   expect(missing).toMatchObject({ isError: true, text: "thread_id is required" });
-  expect((await tool(env, OWNER_TOKEN, "read_thread", { thread_id: t, extra: 1 })).text).toBe("unknown argument extra; this tool takes thread_id");
+  expect((await tool(env, OWNER_TOKEN, "read_thread", { thread_id: t, extra: 1 })).text).toBe("unknown argument extra; this tool takes thread_id, message_id, offset");
+  expect((await tool(env, OWNER_TOKEN, "read_thread", { thread_id: t, offset: -1 })).text).toBe("offset must be at least 0");
+  expect((await tool(env, OWNER_TOKEN, "read_thread", { thread_id: t, offset: 1.5 })).text).toBe("offset must be a whole number");
+  expect((await tool(env, OWNER_TOKEN, "read_thread", { thread_id: t, message_id: "../etc" })).text).toBe("../etc is not a message ID");
+  expect((await tool(env, OWNER_TOKEN, "read_thread", { thread_id: t, message_id: "m_missing" })).text).toBe("message not found in this thread");
+  expect((await tool(env, OWNER_TOKEN, "read_thread", { thread_id: t, offset: 999 })).text).toMatch(/^offset 999 is past the end of message m_/);
   expect((await tool(env, OWNER_TOKEN, "list_threads", { folder: "spam" })).text).toStartWith("folder must be one of: inbox, screener");
   expect((await tool(env, OWNER_TOKEN, "list_threads", { limit: 500 })).text).toBe("limit must be from 1 to 200");
   expect((await tool(env, OWNER_TOKEN, "list_threads", { limit: 200 })).isError).toBe(false);
@@ -216,12 +222,17 @@ test("threads are listed by folder and label, searched, and read with the mailbo
   expect((await tool(env, OWNER_TOKEN, "search_mail", {})).text).toStartWith("give words to look for");
   expect((await tool(env, OWNER_TOKEN, "search_mail", { since: "last week" })).text).toStartWith("since must be a date");
 
-  // Reading: plain text (HTML made text), the reply notes, and still unread.
+  // Reading: plain text (HTML made text), the reply notes, no paging noise on normal threads, and still unread.
   const read = (await tool(env, OWNER_TOKEN, "read_thread", { thread_id: html })).data;
   expect(read.reply_notes).toBe(NOTES);
   expect(read.thread).toMatchObject({ id: html, subject: "Newsletter", mailbox: ME, unread: true });
   expect(read.messages[0]).toMatchObject({ from: "Weekly <weekly@example.net>", to: [ME], cc: ["Bo <bo@example.net>", ME], text: "Big news" });
   expect(read.messages[0].html).toBeUndefined();
+  expect(read.messages[0].truncated).toBeUndefined();
+  expect(read.messages[0].text_offset).toBeUndefined();
+  expect(read.truncated).toBeUndefined();
+  expect(read.next).toBeUndefined();
+  expect(read.total_messages).toBeUndefined();
   expect((await tool(env, OWNER_TOKEN, "list_threads", {})).data.threads[0].unread).toBe(true);
 
   // Organizing, and the lists that show it.
@@ -425,13 +436,34 @@ test("nothing deletes mail: every tool, run on a mailbox, leaves its threads, me
   expect(TOOLS.filter((t) => t.annotations.readOnlyHint).map((t) => t.name)).toEqual(["list_threads", "search_mail", "read_thread", "list_labels", "list_drafts", "read_draft", "list_mailboxes"]);
 });
 
-test("MCP does not truncate long threads or drafts, paginates drafts, checks reply drafts past 200, and applies >20 labels", async () => {
-  const longBody = `${"a".repeat(25_000)}TAIL-MARKER`;
+test("MCP bounds read_thread responses and pages long messages, drafts, reply checks past 200, and >20 labels", async () => {
+  const longBody = `HEAD-MARKER:${"a".repeat(25_000)}:TAIL-MARKER`;
   const t = await deliver(ME, "Long message", { body: longBody });
-  const read = await tool(env, OWNER_TOKEN, "read_thread", { thread_id: t });
-  expect(read.isError).toBe(false);
-  expect(read.data.messages[0].text).toContain("TAIL-MARKER");
-  expect(read.data.messages[0].text.length).toBeGreaterThan(25_000);
+  const page1 = await tool(env, OWNER_TOKEN, "read_thread", { thread_id: t });
+  expect(page1.isError).toBe(false);
+  expect(byteLength(page1.text)).toBeLessThanOrEqual(MAX_THREAD_RESPONSE_BYTES);
+  expect(page1.data.truncated).toBe(true);
+  expect(page1.data.total_messages).toBe(1);
+  expect(page1.data.next_message_id).toBeUndefined();
+  expect(page1.data.messages).toHaveLength(1);
+  expect(page1.data.messages[0]).toMatchObject({ text_offset: 0, truncated: true });
+  expect(page1.data.messages[0].text).toStartWith("HEAD-MARKER:");
+  expect(page1.data.next).toEqual({ message_id: page1.data.messages[0].id, offset: page1.data.messages[0].text.length });
+
+  const page2 = await tool(env, OWNER_TOKEN, "read_thread", { thread_id: t, ...page1.data.next });
+  expect(page2.isError).toBe(false);
+  expect(byteLength(page2.text)).toBeLessThanOrEqual(MAX_THREAD_RESPONSE_BYTES);
+  expect(page2.data.truncated).toBeUndefined();
+  expect(page2.data.next).toBeUndefined();
+  expect(page2.data.messages[0].truncated).toBeUndefined();
+  expect(page2.data.messages[0].text_offset).toBe(page1.data.next.offset);
+  expect(page2.data.messages[0].text).toContain(":TAIL-MARKER");
+  expect(`${page1.data.messages[0].text}${page2.data.messages[0].text}`.trimEnd()).toBe(longBody);
+
+  // Offset alone (without message_id) also pages from the first message.
+  const byOffset = await tool(env, OWNER_TOKEN, "read_thread", { thread_id: t, offset: page1.data.next.offset });
+  expect(byOffset.isError).toBe(false);
+  expect(byOffset.data.messages[0].text).toBe(page2.data.messages[0].text);
 
   const made = await tool(env, OWNER_TOKEN, "create_draft", { to: ["ann@example.net"], subject: "Long draft", text: longBody });
   expect(made.isError).toBe(false);
@@ -470,14 +502,243 @@ test("MCP does not truncate long threads or drafts, paginates drafts, checks rep
   expect(dup.text).toContain(reply.data.draft.id);
 
   // Page through folder="drafts" using next_before.
-  const page1 = (await tool(env, OWNER_TOKEN, "list_threads", { folder: "drafts", limit: 2 })).data;
-  expect(page1.drafts.map((d: { id: string }) => d.id)).toEqual(["d_more_205", "d_more_204"]);
-  expect(page1.next_before).toBe(1000 + 204 * 10);
-  const page2 = (await tool(env, OWNER_TOKEN, "list_threads", { folder: "drafts", limit: 2, before: page1.next_before })).data;
-  expect(page2.drafts.map((d: { id: string }) => d.id)).toEqual(["d_more_203", "d_more_202"]);
-  expect(page2.next_before).toBe(1000 + 202 * 10);
+  const pageDrafts1 = (await tool(env, OWNER_TOKEN, "list_threads", { folder: "drafts", limit: 2 })).data;
+  expect(pageDrafts1.drafts.map((d: { id: string }) => d.id)).toEqual(["d_more_205", "d_more_204"]);
+  expect(pageDrafts1.next_before).toBe(1000 + 204 * 10);
+  const pageDrafts2 = (await tool(env, OWNER_TOKEN, "list_threads", { folder: "drafts", limit: 2, before: pageDrafts1.next_before })).data;
+  expect(pageDrafts2.drafts.map((d: { id: string }) => d.id)).toEqual(["d_more_203", "d_more_202"]);
+  expect(pageDrafts2.next_before).toBe(1000 + 202 * 10);
   // Last page has no next_before.
   const tail = (await tool(env, OWNER_TOKEN, "list_threads", { folder: "drafts", limit: 5, before: 700 })).data;
   expect(tail.drafts.map((d: { id: string }) => d.id)).toEqual([made.data.draft.id, reply.data.draft.id]);
   expect(tail.next_before).toBeUndefined();
+});
+
+/** Reconstructs every message in a thread by following read_thread's `next` cursor, asserting the byte budget on every page. */
+async function readAllPages(threadId: string) {
+  const byMessage = new Map<string, string>();
+  const order: string[] = [];
+  const pages: { bytes: number; data: any }[] = [];
+  let cursor: { message_id: string; offset: number } | undefined;
+  for (let guard = 0; guard < 100; guard++) {
+    const res = await tool(env, OWNER_TOKEN, "read_thread", cursor ? { thread_id: threadId, ...cursor } : { thread_id: threadId });
+    expect(res.isError).toBe(false);
+    const bytes = byteLength(res.text);
+    expect(bytes).toBeLessThanOrEqual(MAX_THREAD_RESPONSE_BYTES);
+    pages.push({ bytes, data: res.data });
+    for (const m of res.data.messages) {
+      expect(m.text.isWellFormed()).toBe(true);
+      if (!byMessage.has(m.id)) {
+        order.push(m.id);
+        byMessage.set(m.id, m.text);
+      } else {
+        byMessage.set(m.id, `${byMessage.get(m.id)}${m.text}`);
+      }
+    }
+    if (!res.data.truncated) {
+      expect(res.data.next).toBeUndefined();
+      return { pages, order, byMessage };
+    }
+    expect(res.data.next).toEqual({ message_id: expect.any(String), offset: expect.any(Number) });
+    cursor = res.data.next;
+  }
+  throw new Error("read_thread paging did not terminate");
+}
+
+/** Inserts a synthetic message directly into a thread for edge-case paging tests. */
+function insertMessage(
+  threadId: string,
+  id: string,
+  opts: {
+    date: number;
+    subject?: string;
+    text?: string | null;
+    html?: string | null;
+    cc?: { name: string; email: string }[];
+    attachments?: { id: string; filename: string; mime_type: string; size: number }[];
+  },
+) {
+  db.run(
+    `INSERT INTO messages (id, user_id, thread_id, outgoing, from_name, from_email, to_json, cc_json, reply_to_json, subject, text_body, html_body, date)
+     VALUES (?, 'owner', ?, 0, 'Ann Lee', 'ann@example.net', ?, ?, '[]', ?, ?, ?, ?)`,
+    [
+      id,
+      threadId,
+      JSON.stringify([{ name: "Jo", email: ME }]),
+      JSON.stringify(opts.cc ?? []),
+      opts.subject ?? "Thread",
+      opts.text === undefined ? "" : opts.text,
+      opts.html ?? null,
+      opts.date,
+    ],
+  );
+  for (const a of opts.attachments ?? []) {
+    db.run(
+      "INSERT INTO attachments (id, message_id, filename, mime_type, size, r2_key, inline) VALUES (?, ?, ?, ?, ?, ?, 0)",
+      [a.id, id, a.filename, a.mime_type, a.size, `att/${a.id}`],
+    );
+  }
+}
+
+test("read_thread pages multi-message threads cleanly, supports skipping via next_message_id, and reconstructs full text", async () => {
+  // 1) 10 messages of 5,000 chars each: paged at clean message boundaries (no 5 KB message split in half).
+  const multi = await deliver(ME, "Long conversation", { body: "placeholder" });
+  db.run("DELETE FROM messages WHERE thread_id = ?", [multi]);
+  const expected: string[] = [];
+  for (let i = 0; i < 10; i++) {
+    const text = `MSG-${i}:${String.fromCharCode(65 + i).repeat(5_000)}:END-${i}`;
+    expected.push(text);
+    insertMessage(multi, `m_multi_${i}`, { date: 1_800_000_000_000 + i * 1000, subject: "Long conversation", text });
+  }
+  const allMulti = await readAllPages(multi);
+  expect(allMulti.pages.length).toBeGreaterThanOrEqual(3);
+  expect(allMulti.order).toEqual(expected.map((_, i) => `m_multi_${i}`));
+  expect(allMulti.order.map((id) => allMulti.byMessage.get(id))).toEqual(expected);
+  for (const p of allMulti.pages) {
+    for (const m of p.data.messages) expect(m.truncated).toBeUndefined();
+  }
+
+  // 2) Giant first message followed by short replies: sequential paging reconstructs everything, and next_message_id lets an agent skip straight to m_2.
+  const mixed = await deliver(ME, "Giant log then replies", { body: "placeholder" });
+  db.run("DELETE FROM messages WHERE thread_id = ?", [mixed]);
+  const giant = `LOG-START:${"x".repeat(55_000)}:LOG-END`;
+  insertMessage(mixed, "m_mix_1", { date: 1_800_000_100_000, subject: "Giant log then replies", text: giant });
+  insertMessage(mixed, "m_mix_2", { date: 1_800_000_101_000, subject: "Giant log then replies", text: "Can you approve this?" });
+  insertMessage(mixed, "m_mix_3", { date: 1_800_000_102_000, subject: "Giant log then replies", text: "Looks good to me." });
+
+  const firstPage = await tool(env, OWNER_TOKEN, "read_thread", { thread_id: mixed });
+  expect(firstPage.isError).toBe(false);
+  expect(byteLength(firstPage.text)).toBeLessThanOrEqual(MAX_THREAD_RESPONSE_BYTES);
+  expect(firstPage.data.truncated).toBe(true);
+  expect(firstPage.data.total_messages).toBe(3);
+  expect(firstPage.data.next.message_id).toBe("m_mix_1");
+  expect(firstPage.data.next_message_id).toBe("m_mix_2");
+
+  // Skipping ahead directly to m_mix_2 returns m_mix_2 and m_mix_3 in full in one call.
+  const skipped = await tool(env, OWNER_TOKEN, "read_thread", { thread_id: mixed, message_id: firstPage.data.next_message_id });
+  expect(skipped.isError).toBe(false);
+  expect(skipped.data.truncated).toBeUndefined();
+  expect(skipped.data.total_messages).toBe(3);
+  expect(skipped.data.messages.map((m: { id: string; text: string }) => [m.id, m.text])).toEqual([
+    ["m_mix_2", "Can you approve this?"],
+    ["m_mix_3", "Looks good to me."],
+  ]);
+
+  // Full sequential read still reconstructs all 3 messages byte-for-byte.
+  const fullMixed = await readAllPages(mixed);
+  expect(fullMixed.order).toEqual(["m_mix_1", "m_mix_2", "m_mix_3"]);
+  expect(fullMixed.byMessage.get("m_mix_1")).toBe(giant);
+  expect(fullMixed.byMessage.get("m_mix_2")).toBe("Can you approve this?");
+  expect(fullMixed.byMessage.get("m_mix_3")).toBe("Looks good to me.");
+
+  // 3) Short message followed by oversized message: starts the oversized message on page 1 instead of wasting the page.
+  const shortThenBig = await deliver(ME, "Short then big", { body: "placeholder" });
+  db.run("DELETE FROM messages WHERE thread_id = ?", [shortThenBig]);
+  const big2 = `BIG2-HEAD:${"z".repeat(30_000)}:BIG2-TAIL`;
+  insertMessage(shortThenBig, "m_sb_1", { date: 1_800_000_200_000, subject: "Short then big", text: "See log below." });
+  insertMessage(shortThenBig, "m_sb_2", { date: 1_800_000_201_000, subject: "Short then big", text: big2 });
+  insertMessage(shortThenBig, "m_sb_3", { date: 1_800_000_202_000, subject: "Short then big", text: "Done." });
+  const sb = await readAllPages(shortThenBig);
+  expect(sb.pages).toHaveLength(2);
+  expect(sb.pages[0].data.messages.map((m: { id: string }) => m.id)).toEqual(["m_sb_1", "m_sb_2"]);
+  expect(sb.pages[0].data.messages[1].truncated).toBe(true);
+  expect(sb.pages[0].data.next_message_id).toBe("m_sb_3");
+  expect(sb.byMessage.get("m_sb_1")).toBe("See log below.");
+  expect(sb.byMessage.get("m_sb_2")).toBe(big2);
+  expect(sb.byMessage.get("m_sb_3")).toBe("Done.");
+
+  // 4) 200 tiny messages whose headers alone exceed the budget still page within MAX_THREAD_RESPONSE_BYTES.
+  const many = await deliver(ME, "Many short messages", { body: "placeholder" });
+  db.run("DELETE FROM messages WHERE thread_id = ?", [many]);
+  for (let i = 0; i < 200; i++) {
+    insertMessage(many, `m_tiny_${i}`, { date: 1_800_000_300_000 + i * 1000, subject: "Many short messages", text: `hi ${i}` });
+  }
+  const allMany = await readAllPages(many);
+  expect(allMany.pages.length).toBeGreaterThanOrEqual(2);
+  expect(allMany.order).toHaveLength(200);
+  expect(allMany.byMessage.get("m_tiny_0")).toBe("hi 0");
+  expect(allMany.byMessage.get("m_tiny_199")).toBe("hi 199");
+});
+
+test("read_thread handles emoji surrogate pairs, JSON-escaped control chars, HTML-only bodies, empty bodies, and adversarial metadata within budget", async () => {
+  // 1) Surrogate pairs (4 UTF-8 bytes per emoji, 2 UTF-16 code units): never split mid-pair, exact reconstruction.
+  const emojiThread = await deliver(ME, "Emoji storm", { body: "placeholder" });
+  db.run("DELETE FROM messages WHERE thread_id = ?", [emojiThread]);
+  const emojis = `${"🎉".repeat(8_000)}DONE`;
+  insertMessage(emojiThread, "m_emoji", { date: 1_800_000_400_000, subject: "Emoji storm", text: emojis });
+  const emojiRead = await readAllPages(emojiThread);
+  expect(emojiRead.pages.length).toBeGreaterThanOrEqual(2);
+  expect(emojiRead.byMessage.get("m_emoji")).toBe(emojis);
+  // A manual odd offset landing on the low surrogate of the first emoji snaps cleanly to 0 without emitting a lone surrogate.
+  const oddOffset = await tool(env, OWNER_TOKEN, "read_thread", { thread_id: emojiThread, message_id: "m_emoji", offset: 1 });
+  expect(oddOffset.isError).toBe(false);
+  expect(oddOffset.data.messages[0].text_offset).toBe(0);
+  expect(oddOffset.data.messages[0].text.isWellFormed()).toBe(true);
+  expect(oddOffset.data.next.offset).toBeGreaterThan(1);
+
+  // 2) Control characters that expand 6x when JSON-escaped (\u0001): still strictly within MAX_THREAD_RESPONSE_BYTES.
+  const ctrlThread = await deliver(ME, "Escaped chars", { body: "placeholder" });
+  db.run("DELETE FROM messages WHERE thread_id = ?", [ctrlThread]);
+  const ctrls = `${"\x01".repeat(8_000)}END`;
+  insertMessage(ctrlThread, "m_ctrl", { date: 1_800_000_410_000, subject: "Escaped chars", text: ctrls });
+  const ctrlRead = await readAllPages(ctrlThread);
+  expect(ctrlRead.pages.length).toBeGreaterThanOrEqual(3);
+  expect(ctrlRead.byMessage.get("m_ctrl")).toBe(ctrls);
+
+  // 3) Large HTML-only message: htmlToText output is bounded and paged completely.
+  const htmlThread = await deliver(ME, "Huge HTML", { body: "placeholder" });
+  db.run("DELETE FROM messages WHERE thread_id = ?", [htmlThread]);
+  const htmlBody = `<p>HTML-HEAD</p>${"<p>newsletter paragraph content here</p>".repeat(1_200)}<p>HTML-TAIL</p>`;
+  insertMessage(htmlThread, "m_html", { date: 1_800_000_420_000, subject: "Huge HTML", text: null, html: htmlBody });
+  const htmlRead = await readAllPages(htmlThread);
+  expect(htmlRead.pages.length).toBeGreaterThanOrEqual(2);
+  expect(htmlRead.byMessage.get("m_html")).toStartWith("HTML-HEAD");
+  expect(htmlRead.byMessage.get("m_html")).toEndWith("HTML-TAIL");
+
+  // 4) Empty message body: offset 0 succeeds cleanly; offset >= 1 fails cleanly.
+  const emptyThread = await deliver(ME, "Empty body", { body: "placeholder" });
+  db.run("DELETE FROM messages WHERE thread_id = ?", [emptyThread]);
+  insertMessage(emptyThread, "m_empty", { date: 1_800_000_430_000, subject: "Empty body", text: null, html: null });
+  const emptyOk = await tool(env, OWNER_TOKEN, "read_thread", { thread_id: emptyThread });
+  expect(emptyOk.isError).toBe(false);
+  expect(emptyOk.data.messages[0].text).toBe("");
+  expect(emptyOk.data.truncated).toBeUndefined();
+  const emptyBad = await tool(env, OWNER_TOKEN, "read_thread", { thread_id: emptyThread, message_id: "m_empty", offset: 1 });
+  expect(emptyBad).toMatchObject({ isError: true, text: "offset 1 is past the end of message m_empty (0 characters)" });
+
+  // 5) Adversarial metadata (huge reply_notes, huge subject, 200 CCs, 100 long attachments, huge body): every page stays under budget and still reconstructs the full body.
+  db.run("UPDATE mailboxes SET reply_notes = ? WHERE email = ?", ["Note: ".repeat(10_000), ME]);
+  const bombThread = await deliver(ME, "S".repeat(2_000), { body: "placeholder" });
+  db.run("DELETE FROM messages WHERE thread_id = ?", [bombThread]);
+  const manyCcs = Array.from({ length: 200 }, (_, i) => ({ name: `Recipient ${i} ${"N".repeat(40)}`, email: `user${i}@example.net` }));
+  const manyAtts = Array.from({ length: 100 }, (_, i) => ({ id: `a_bomb_${i}`, filename: `report-${i}-${"f".repeat(180)}.pdf`, mime_type: "application/pdf", size: 1234 }));
+  const bombBody = `BOMB-START:${"b".repeat(40_000)}:BOMB-END`;
+  insertMessage(bombThread, "m_bomb", { date: 1_800_000_440_000, subject: "Other ".repeat(400), text: bombBody, cc: manyCcs, attachments: manyAtts });
+
+  const bombRead = await readAllPages(bombThread);
+  expect(bombRead.pages.length).toBeGreaterThanOrEqual(3);
+  expect(bombRead.pages[0].data.reply_notes_truncated).toBe(true);
+  expect(bombRead.pages[0].data.messages[0].cc_omitted).toBeGreaterThan(0);
+  expect(bombRead.pages[0].data.messages[0].attachments_omitted).toBeGreaterThan(0);
+  expect(bombRead.byMessage.get("m_bomb")).toBe(bombBody);
+
+  // 6) Oversized (>512 KiB) inbound message spilled to R2: first page stays within budget and paging reaches the tail.
+  db.run("UPDATE mailboxes SET reply_notes = ? WHERE email = ?", [NOTES, ME]);
+  const r2Body = `R2-HEAD:${"q".repeat(550_000)}:R2-TAIL`;
+  const r2Thread = await deliver(ME, "R2 spilled body", { body: r2Body });
+  const r2First = await tool(env, OWNER_TOKEN, "read_thread", { thread_id: r2Thread });
+  expect(r2First.isError).toBe(false);
+  expect(byteLength(r2First.text)).toBeLessThanOrEqual(MAX_THREAD_RESPONSE_BYTES);
+  expect(r2First.data.truncated).toBe(true);
+  expect(r2First.data.messages[0].text).toStartWith("R2-HEAD:");
+  expect(r2First.data.messages[0].text_length).toBeGreaterThan(550_000);
+  const r2Tail = await tool(env, OWNER_TOKEN, "read_thread", {
+    thread_id: r2Thread,
+    message_id: r2First.data.messages[0].id,
+    offset: r2First.data.messages[0].text_length - 128,
+  });
+  expect(r2Tail.isError).toBe(false);
+  expect(byteLength(r2Tail.text)).toBeLessThanOrEqual(MAX_THREAD_RESPONSE_BYTES);
+  expect(r2Tail.data.truncated).toBeUndefined();
+  expect(r2Tail.data.messages[0].text).toContain(":R2-TAIL");
 });
