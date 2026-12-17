@@ -86,6 +86,25 @@ jobs:
           echo "needs_rust=$needs_rust" >> "$GITHUB_OUTPUT"
           echo "needs_worker=$needs_worker" >> "$GITHUB_OUTPUT"
           echo "bin/check $arguments (needs_rust=$needs_rust needs_worker=$needs_worker)"
+      - name: Set up R2 sccache
+        if: ${{ steps.scope.outputs.needs_rust == 'true' && vars.R2_SCCACHE_BUCKET != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        uses: lockyer-labs/setup-build-caching@3a847ce6490f96158e387405f5a0ef551369aadf # v0.1.1
+        with:
+          backend: s3
+          s3-bucket: ${{ vars.R2_SCCACHE_BUCKET }}
+          s3-endpoint: ${{ vars.R2_SCCACHE_ENDPOINT }}
+          s3-key-prefix: v1/
+      # Key on Arch's toolchain/GTK/WebKit and third-party crates only so release bumps reuse the cache instead of
+      # piling up 530 MB entries past GitHub's 10 GB limit.
+      - name: Key dependency cache
+        id: deps-key
+        if: steps.scope.outputs.needs_rust == 'true'
+        shell: bash
+        run: |
+          versions=$(pacman -Q rust gtk4 webkitgtk-6.0 | sha256sum | cut -c1-16)
+          deps=$(python3 -c 'import hashlib, tomllib; pkgs = sorted((p["name"], p["version"], p["source"]) for p in tomllib.load(open("Cargo.lock", "rb")).get("package", []) if "source" in p); print(hashlib.sha256(repr(pkgs).encode()).hexdigest()[:16])')
+          echo "versions=$versions" >> "$GITHUB_OUTPUT"
+          echo "deps=$deps" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         id: cache
         if: steps.scope.outputs.needs_rust == 'true'
@@ -94,9 +113,10 @@ jobs:
             /cargo/registry
             /cargo/git
             target
-          key: check-v2-${{ hashFiles('Cargo.lock') }}
+          key: check-deps-${{ steps.deps-key.outputs.versions }}-${{ steps.deps-key.outputs.deps }}
           restore-keys: |
-            check-v2-
+            check-deps-${{ steps.deps-key.outputs.versions }}-
+            check-deps-
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         id: worker-cache
         if: steps.scope.outputs.needs_worker == 'true'
@@ -112,19 +132,36 @@ jobs:
       # beside them: it is cleaned away first, which costs that run nothing.
       # The bar widget is not run here (CLOUDMAIL_CHECK_NO_SHELL=1): it needs Omarchy's Quickshell, which Arch's own
       # repositories do not have. bin/check runs it on the machine a branch is pushed from.
-      - name: bin/check
+      - name: Prepare checker user
         shell: bash
         env:
-          CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
           NEEDS_RUST: ${{ steps.scope.outputs.needs_rust }}
         run: |
           useradd -m checker
           mkdir -p /cargo target
           if [[ $NEEDS_RUST == true ]]; then
             chown -R checker: . /cargo
-            [[ $CACHE_HIT == true ]] || su checker -c 'CARGO_HOME=/cargo cargo clean --locked -p cloudmail-api -p cloudmail -p cloudmail-gtk'
           else
             chown -R checker: .
+          fi
+      # Start sccache as checker with R2 creds scoped only to the daemon, so bin/check never sees AWS_*.
+      - name: Start sccache server
+        if: ${{ steps.scope.outputs.needs_rust == 'true' && vars.R2_SCCACHE_BUCKET != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        shell: bash
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_SCCACHE_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SCCACHE_SECRET_ACCESS_KEY }}
+          SCCACHE_SKIP_CACHE_CHECK: "1"
+        run: su checker -c "\"$RUSTC_WRAPPER\" --start-server || true"
+      - name: bin/check
+        shell: bash
+        env:
+          CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+          NEEDS_RUST: ${{ steps.scope.outputs.needs_rust }}
+          SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
+        run: |
+          if [[ $NEEDS_RUST == true && $CACHE_HIT != true ]]; then
+            su checker -c 'CARGO_HOME=/cargo cargo clean --locked -p cloudmail-api -p cloudmail -p cloudmail-gtk'
           fi
           set -o pipefail
           su checker -c 'git config --global --add safe.directory "$PWD" && WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1 CLOUDMAIL_CHECK_NO_SHELL=1 CARGO_HOME=/cargo CARGO_INCREMENTAL=0 bin/check ${{ steps.scope.outputs.arguments }}' 2>&1 | tee /tmp/check.log

@@ -34,8 +34,15 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      # No cache: a run for a tag may read only that tag's caches and the default branch's, and this runs for tags
-      # alone, so what one release saved (2.5 GB) the next never found.
+      - name: Set up R2 sccache
+        if: ${{ vars.R2_SCCACHE_BUCKET != '' }}
+        uses: lockyer-labs/setup-build-caching@3a847ce6490f96158e387405f5a0ef551369aadf # v0.1.1
+        with:
+          backend: s3
+          s3-bucket: ${{ vars.R2_SCCACHE_BUCKET }}
+          s3-endpoint: ${{ vars.R2_SCCACHE_ENDPOINT }}
+          s3-key-prefix: v1/
+          summary: false
       # The ARM image is imported only once its signature verifies against the Arch Linux ARM key this repository pins.
       - name: Prepare native Arch Linux ARM image
         if: matrix.arch == 'aarch64'
@@ -43,6 +50,9 @@ jobs:
       - name: Build and test native package
         env:
           ARM_BUILD_IMAGE: cloudmail-archlinuxarm:ci
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_SCCACHE_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SCCACHE_SECRET_ACCESS_KEY }}
+          SCCACHE_SKIP_CACHE_CHECK: "1"
         run: bin/build-package '${{ matrix.arch }}'
       # Signed by GitHub for this workflow, this repository, the commit and the ref it ran for: bin/release signs
       # only a package this attests.
