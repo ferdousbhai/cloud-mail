@@ -30,10 +30,13 @@ jobs:
     timeout-minutes: 45
     container:
       image: archlinux:base-devel
+      options: --tmpfs /tmp:rw,exec,nosuid,nodev,size=2g
     env:
       CARGO_HOME: /cargo
       # CI restores a static cache per Cargo.lock, so incremental metadata is stale on later commits and bloats the cache.
       CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      RUSTFLAGS: -C link-arg=-fuse-ld=lld
     steps:
       # gtk4 has the broadway display the QA runs on; dbus is the CLI tests' private session bus; a font, because
       # the image has none and GTK warns when it has nothing to draw text with, which fails the QA; nodejs for the
@@ -42,6 +45,7 @@ jobs:
       - name: Install what the checks need
         run: |
           sed -i "/^\[options\]$/a DisableSandbox" /etc/pacman.conf
+          sed -i "s/^#ParallelDownloads.*/ParallelDownloads = 10/" /etc/pacman.conf
           pacman-key --init
           pacman-key --populate archlinux
           pacman -Syu --needed --noconfirm base-devel rust git gtk4 webkitgtk-6.0 dbus python bun nodejs npm unzip ttf-dejavu
@@ -105,10 +109,10 @@ jobs:
             /cargo/registry
             /cargo/git
             target
-          key: check-deps-${{ steps.deps-key.outputs.versions }}-${{ steps.deps-key.outputs.deps }}
+          key: check-deps-lld-${{ steps.deps-key.outputs.versions }}-${{ steps.deps-key.outputs.deps }}
           restore-keys: |
-            check-deps-${{ steps.deps-key.outputs.versions }}-
-            check-deps-
+            check-deps-lld-${{ steps.deps-key.outputs.versions }}-
+            check-deps-lld-
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         id: worker-cache
         if: steps.scope.outputs.needs_worker == 'true'

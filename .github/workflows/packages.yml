@@ -41,6 +41,17 @@ jobs:
           bucket: ${{ vars.R2_SCCACHE_BUCKET }}
           endpoint: ${{ vars.R2_SCCACHE_ENDPOINT }}
           start-server: false
+      - name: Cache Cargo downloads
+        if: github.ref_type != 'tag'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            target/package-cache/${{ matrix.arch }}/cargo/registry/index
+            target/package-cache/${{ matrix.arch }}/cargo/registry/cache
+            target/package-cache/${{ matrix.arch }}/cargo/git/db
+          key: cargo-downloads-${{ matrix.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-downloads-${{ matrix.arch }}-
       # The ARM image is imported only once its signature verifies against the Arch Linux ARM key this repository pins.
       - name: Prepare native Arch Linux ARM image
         if: matrix.arch == 'aarch64'
