@@ -1980,7 +1980,7 @@ mod tests {
         std::fs::set_permissions(&cf, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let steps_of = |force: bool| {
             let mut args = dry_run_args(&dir, force);
-            args.cf = cf.display().to_string();
+            args.cf = format!("sh {}", cf.display());
             let resp = run_with_config(&args, false, None).unwrap();
             let steps = resp.data["steps"].as_array().unwrap().clone();
             steps
@@ -2017,7 +2017,8 @@ mod tests {
         std::fs::set_permissions(&cf, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
 
         let secret = "cm_top_secret_owner_token_123";
-        let mut w = Cf::new(cf.to_str().unwrap(), dir.clone(), false, false);
+        let cf_cmd = format!("sh {}", cf.display());
+        let mut w = Cf::new(&cf_cmd, dir.clone(), false, false);
         w.set_secret("set API_TOKEN secret", "cloud-mail", "API_TOKEN", secret)
             .unwrap();
 
@@ -2087,7 +2088,7 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&cf, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let mut args = dry_run_args(&dir, false);
-        args.cf = cf.display().to_string();
+        args.cf = format!("sh {}", cf.display());
         // This machine's config points at the worker (its token went stale), but it never ran setup.
         let cfg = config::FileConfig {
             api_url: Some("https://old-worker.me.workers.dev".into()),
@@ -2129,7 +2130,7 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&cf, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let mut args = dry_run_args(&dir, true);
-        args.cf = cf.display().to_string();
+        args.cf = format!("sh {}", cf.display());
         let resp = run_with_config(&args, false, None).unwrap();
         let steps = resp.data["steps"].as_array().unwrap();
         let step = |name: &str| steps.iter().filter(|s| s["step"] == name).count();
@@ -2255,7 +2256,8 @@ esac
         std::fs::set_permissions(&cf, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
 
         // 1. choose_account sees accounts from page 2 (non-interactive error names both).
-        let w = Cf::new(cf.to_str().unwrap(), dir.clone(), false, false);
+        let cf_cmd = format!("sh {}", cf.display());
+        let w = Cf::new(&cf_cmd, dir.clone(), false, false);
         let err = choose_account(&w, None, None, &json!({"authenticated": true, "accounts": []})).unwrap_err();
         assert!(
             err.message.contains("acc1") && err.message.contains("acc2"),
@@ -2264,7 +2266,7 @@ esac
         );
 
         // 2. route_address finds an existing rule on page 2 without creating a duplicate.
-        let mut w = Cf::new(cf.to_str().unwrap(), dir.clone(), false, false);
+        let mut w = Cf::new(&cf_cmd, dir.clone(), false, false);
         let outcome = route_address(
             &mut w,
             "hi@example.com",
@@ -2279,7 +2281,7 @@ esac
         // 3. setup --forward-to finds a verified destination on page 2 without calling addresses create.
         let mut args = dry_run_args(&dir, true);
         args.account = Some("acc1".into());
-        args.cf = cf.display().to_string();
+        args.cf = cf_cmd;
         let resp = run_with_config(&args, false, None).unwrap();
         let steps = resp.data["steps"].as_array().unwrap();
         assert!(
