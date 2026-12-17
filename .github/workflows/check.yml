@@ -86,14 +86,6 @@ jobs:
           echo "needs_rust=$needs_rust" >> "$GITHUB_OUTPUT"
           echo "needs_worker=$needs_worker" >> "$GITHUB_OUTPUT"
           echo "bin/check $arguments (needs_rust=$needs_rust needs_worker=$needs_worker)"
-      - name: Set up R2 sccache
-        if: ${{ steps.scope.outputs.needs_rust == 'true' && vars.R2_SCCACHE_BUCKET != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
-        uses: lockyer-labs/setup-build-caching@3a847ce6490f96158e387405f5a0ef551369aadf # v0.1.1
-        with:
-          backend: s3
-          s3-bucket: ${{ vars.R2_SCCACHE_BUCKET }}
-          s3-endpoint: ${{ vars.R2_SCCACHE_ENDPOINT }}
-          s3-key-prefix: v1/
       # Key on Arch's toolchain/GTK/WebKit and third-party crates only so release bumps reuse the cache instead of
       # piling up 530 MB entries past GitHub's 10 GB limit.
       - name: Key dependency cache
@@ -144,21 +136,21 @@ jobs:
           else
             chown -R checker: .
           fi
-      # Start sccache as checker with R2 creds scoped only to the daemon, so bin/check never sees AWS_*.
-      - name: Start sccache server
+      # Install sccache, isolate Arch's /usr rustc sysroot, and start the daemon as checker with R2 creds scoped only to it.
+      - name: Set up R2 sccache
         if: ${{ steps.scope.outputs.needs_rust == 'true' && vars.R2_SCCACHE_BUCKET != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
-        shell: bash
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.R2_SCCACHE_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SCCACHE_SECRET_ACCESS_KEY }}
-          SCCACHE_SKIP_CACHE_CHECK: "1"
-        run: su checker -c "\"$RUSTC_WRAPPER\" --start-server || true"
+        uses: ferdousbhai/setup-r2-sccache@e7442ce6f2f14b490ed3c18bee72cfed05583e56 # v1.0.0
+        with:
+          bucket: ${{ vars.R2_SCCACHE_BUCKET }}
+          endpoint: ${{ vars.R2_SCCACHE_ENDPOINT }}
+          access-key-id: ${{ secrets.R2_SCCACHE_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.R2_SCCACHE_SECRET_ACCESS_KEY }}
+          run-as: checker
       - name: bin/check
         shell: bash
         env:
           CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
           NEEDS_RUST: ${{ steps.scope.outputs.needs_rust }}
-          SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
         run: |
           if [[ $NEEDS_RUST == true && $CACHE_HIT != true ]]; then
             su checker -c 'CARGO_HOME=/cargo cargo clean --locked -p cloudmail-api -p cloudmail -p cloudmail-gtk'
