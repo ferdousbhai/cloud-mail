@@ -86,9 +86,9 @@ class InstallerTests(unittest.TestCase):
             repo_conf = (etc / f'pacman.d/{repo}.conf').read_text()
             self.assertIn(f'[{repo}]', repo_conf)
             expected_server = (
-                f'https://github.com/ferdousbhai/cloud-mail/releases/download/{release_tag}'
+                f'https://github.com/ferdousbhai/cloudmail/releases/download/{release_tag}'
                 if pin_release else
-                'https://github.com/ferdousbhai/cloud-mail/releases/latest/download'
+                'https://github.com/ferdousbhai/cloudmail/releases/latest/download'
             )
             self.assertIn(f'Server = {expected_server}\n', repo_conf)
             calls = log.read_text()
