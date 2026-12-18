@@ -1,9 +1,15 @@
 import { DurableObject } from "cloudflare:workers";
+import type { Caller } from "./users";
+
+const OWNER_KEY = "user_id";
 
 /**
  * The open `cloudmail watch` connections of one user: one object per user (`getByName(user id)`), so a notice
  * reaches only that user's own watchers. It holds WebSockets through the Hibernation API: an idle connection
  * keeps no object in memory and costs nothing, and a notice wakes the object only to write to its sockets.
+ *
+ * It also owns the user's durable undo-send alarm: scheduling a delayed send arms this SQLite-backed object's
+ * alarm so sending survives isolate evictions and tab closes without querying D1 on every web request.
  *
  * A notice says only that something changed (`{"event":"changed"}`); the watcher reads what with the API, under its
  * own token, as before. Each socket is tagged with the machine whose token opened it, so signing that machine out
@@ -49,6 +55,63 @@ export class Watchers extends DurableObject<Env> {
     }
   }
 
+  /** Arms the durable undo-send alarm for `sendAt` (keeping an earlier alarm if one is already pending). */
+  async scheduleSend(userId: string, sendAt: number): Promise<void> {
+    await this.ctx.storage.put(OWNER_KEY, userId);
+    const current = await this.ctx.storage.getAlarm();
+    if (current === null || sendAt < current) {
+      await this.ctx.storage.setAlarm(sendAt);
+    }
+  }
+
+  /** Re-syncs the alarm after a scheduled draft is cancelled: moves to the next pending draft, or clears it. */
+  async syncSendAlarm(userId: string): Promise<void> {
+    await this.ctx.storage.put(OWNER_KEY, userId);
+    const row = await this.env.DB.prepare("SELECT MIN(send_at) AS next FROM drafts WHERE user_id = ? AND send_at > 0")
+      .bind(userId)
+      .first<{ next: number | null }>();
+    if (row?.next != null) {
+      await this.ctx.storage.setAlarm(row.next);
+    } else {
+      await this.ctx.storage.deleteAlarm();
+    }
+  }
+
+  /** Sends every due scheduled draft for this user and re-arms the alarm if any later ones remain. */
+  async alarm(): Promise<void> {
+    const userId = await this.ctx.storage.get<string>(OWNER_KEY);
+    if (!userId) return;
+    const user = await this.env.DB.prepare("SELECT id, name, role FROM users WHERE id = ? AND revoked_at IS NULL")
+      .bind(userId)
+      .first<{ id: string; name: string; role: string }>();
+    if (!user) return;
+    const caller: Caller = { id: user.id, name: user.name, admin: user.role === "admin", machine: null };
+    const baseWatchers = (this.ctx.exports?.Watchers ?? this.env.WATCHERS) as unknown as Env["WATCHERS"] | undefined;
+    // Notify our own WebSockets directly instead of making a loopback RPC into this same object.
+    const self = this;
+    const noop = {
+      async notify() {},
+      async closeMachine() {},
+      async scheduleSend() {},
+      async syncSendAlarm() {},
+    };
+    const localWatchers = {
+      getByName(name: string) {
+        if (name === userId) return self;
+        return baseWatchers ? baseWatchers.getByName(name) : noop;
+      },
+    } as unknown as Env["WATCHERS"];
+    const fullEnv: Env = { ...this.env, WATCHERS: localWatchers };
+    const alarmCtx = {
+      waitUntil: (p: Promise<unknown>) => this.ctx.waitUntil(p),
+    } as ExecutionContext;
+    const { sendDueDrafts } = await import("./extras");
+    const nextAt = await sendDueDrafts(fullEnv, caller, alarmCtx);
+    if (nextAt !== null) {
+      await this.ctx.storage.setAlarm(Math.max(nextAt, Date.now() + 1000));
+    }
+  }
+
   async webSocketMessage(): Promise<void> {
     // Watchers only listen; "ping" is answered by the auto-response above.
   }
@@ -91,6 +154,23 @@ export async function notifyWatchers(env: Env, userId: string): Promise<void> {
 /** Schedules watcher notification via `ctx.waitUntil` so HTTP responses never block on cross-DC Durable Object RPC. */
 export function scheduleNotifyWatchers(env: Env, userId: string, ctx?: ExecutionContext): Promise<void> | void {
   const p = notifyWatchers(env, userId);
+  if (ctx) {
+    ctx.waitUntil(p);
+    return;
+  }
+  return p;
+}
+
+/** Arms the user's Watchers Durable Object alarm for a scheduled undo-send draft. */
+export async function scheduleDraftSend(env: Env, userId: string, sendAt: number): Promise<void> {
+  await watchers(env, userId).scheduleSend(userId, sendAt);
+}
+
+/** Re-syncs the user's Watchers alarm after cancelling a scheduled draft (offloaded via `ctx.waitUntil` when present). */
+export function scheduleSyncSendAlarm(env: Env, userId: string, ctx?: ExecutionContext): Promise<void> | void {
+  const p = watchers(env, userId)
+    .syncSendAlarm(userId)
+    .catch((err) => console.error("could not sync send alarm", err));
   if (ctx) {
     ctx.waitUntil(p);
     return;

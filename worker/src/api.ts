@@ -1,6 +1,6 @@
 import { drafts } from "./drafts";
 import { extras } from "./extras";
-import { LABELLED, labels, threadLabelsStmt, withLabels, type Label } from "./labels";
+import { LABELLED, labels, listLabelsStmt, threadLabelsStmt, withLabels, type Label } from "./labels";
 import { releaseSend, reserveSend } from "./limits";
 import {
   allMailboxes,
@@ -383,6 +383,86 @@ export async function readJson<T>(req: Request): Promise<T | null> {
   } catch {
     return null;
   }
+}
+
+function countsStmt(env: Env, userId: string) {
+  return env.DB.prepare(
+    `SELECT
+       (SELECT COUNT(*) FROM senders s WHERE s.user_id = ?1 AND s.status != 'blocked'
+          AND EXISTS (SELECT 1 FROM threads t WHERE t.user_id = ?1 AND t.sender_email = s.email AND t.folder = 'screener')) AS screener,
+       (SELECT COUNT(*) FROM threads WHERE user_id = ?1 AND folder = 'inbox') AS inbox,
+       (SELECT COUNT(*) FROM threads WHERE user_id = ?1 AND folder = 'inbox' AND unread = 1) AS inbox_unread`,
+  ).bind(userId);
+}
+
+/**
+ * Single-request bootstrap for API / desktop / bar clients: user role, sending identities, mailbox counts,
+ * labels, pending Screener senders, and the requested folder's threads in one D1 batch. Scoped strictly to `u.id`.
+ */
+async function boot(env: Env, u: Caller, url: URL): Promise<Response> {
+  const folder = url.searchParams.get("folder") ?? "inbox";
+  const limit = Math.max(1, Math.min(Math.trunc(Number(url.searchParams.get("limit"))) || 50, MAX_PAGE_LIMIT));
+  const unread = url.searchParams.get("unread") === "1" ? "AND unread = 1" : "";
+
+  let threadsStmt: D1PreparedStatement;
+  if (folder === "sent") {
+    threadsStmt = env.DB.prepare(
+      withHasDraft(
+        `SELECT ${THREAD_BASE_COLUMNS} FROM threads t WHERE user_id = ? AND last_sent_at IS NOT NULL ${unread} ORDER BY last_sent_at DESC, rowid DESC LIMIT ?`,
+      ),
+    ).bind(u.id, limit);
+  } else if (folder === "all" || ["inbox", "archive", "screener", "blocked"].includes(folder)) {
+    const [where, binds] = folder === "all" ? ["folder != 'blocked'", []] : ["folder = ?", [folder]];
+    threadsStmt = env.DB.prepare(
+      withHasDraft(
+        `SELECT ${THREAD_BASE_COLUMNS} FROM threads t WHERE user_id = ? AND ${where} ${unread} ORDER BY last_at DESC, rowid DESC LIMIT ?`,
+      ),
+    ).bind(u.id, ...binds, limit);
+  } else {
+    return error("unknown folder");
+  }
+
+  const [idRes, countsRes, labelsRes, screenerRes, threadsRes] = await env.DB.batch([
+    env.DB.prepare(
+      `SELECT m.email, m.name FROM mailbox_members mm JOIN mailboxes m ON m.email = mm.email
+       WHERE mm.user_id = ? ORDER BY mm.position, mm.created_at, mm.rowid`,
+    ).bind(u.id),
+    countsStmt(env, u.id),
+    listLabelsStmt(env, u.id),
+    screenerStmt(env, u.id),
+    threadsStmt,
+  ]);
+
+  const ids = idRes.results as Address[];
+  const counts = (countsRes.results[0] ?? { screener: 0, inbox: 0, inbox_unread: 0 }) as {
+    screener: number;
+    inbox: number;
+    inbox_unread: number;
+  };
+  const userLabels = labelsRes.results as (Label & { threads: number; unread: number })[];
+  const screener = (screenerRes.results as Record<string, unknown>[]).map((r) => ({ ...r, name: r.name ?? "" }));
+  const rows = threadsRes.results as ThreadRow[];
+  const mapped = folder === "sent" ? rows.map((t) => ({ ...threadSummary(t), last_at: t.last_sent_at as number })) : rows.map(threadSummary);
+  const threads = userLabels.length && mapped.length ? await withLabels(env, u.id, mapped) : mapped;
+
+  return new Response(
+    JSON.stringify({
+      user: { name: u.name, role: u.admin ? "admin" : "user" },
+      identities: ids,
+      default_identity: ids[0] ?? null,
+      counts,
+      labels: userLabels,
+      screener,
+      threads,
+    }),
+    {
+      status: 200,
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "private, no-store",
+      },
+    },
+  );
 }
 
 async function listThreads(env: Env, u: Caller, url: URL): Promise<Response> {
@@ -822,6 +902,7 @@ export async function handleApi(req: Request, env: Env, ctx?: ExecutionContext, 
   // `cloudmail watch`: a WebSocket on which the caller's own object says the moment their mail changes.
   if (method === "GET" && path === "/api/watch") return openWatcher(env, u.id, u.machine, req);
   if (method === "GET" && path === "/api/me") return json({ user: { name: u.name, role: u.admin ? "admin" : "user" } });
+  if (method === "GET" && path === "/api/boot") return boot(env, u, url);
   // Your own machines: each has its own token, so adding one never signs another out.
   if (path === "/api/machines") {
     if (method === "GET") return json({ machines: await listMachines(env, u) });
@@ -840,15 +921,7 @@ export async function handleApi(req: Request, env: Env, ctx?: ExecutionContext, 
   }
 
   if (method === "GET" && path === "/api/counts") {
-    const row = await env.DB.prepare(
-      `SELECT
-         (SELECT COUNT(*) FROM senders s WHERE s.user_id = ?1 AND s.status != 'blocked'
-            AND EXISTS (SELECT 1 FROM threads t WHERE t.user_id = ?1 AND t.sender_email = s.email AND t.folder = 'screener')) AS screener,
-         (SELECT COUNT(*) FROM threads WHERE user_id = ?1 AND folder = 'inbox') AS inbox,
-         (SELECT COUNT(*) FROM threads WHERE user_id = ?1 AND folder = 'inbox' AND unread = 1) AS inbox_unread`,
-    )
-      .bind(u.id)
-      .first<{ screener: number; inbox: number; inbox_unread: number }>();
+    const row = await countsStmt(env, u.id).first<{ screener: number; inbox: number; inbox_unread: number }>();
     return json(row);
   }
 

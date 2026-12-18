@@ -550,6 +550,31 @@ pub struct Download {
     pub filename: Option<String>,
 }
 
+/// Single-request bootstrap snapshot returned by `GET /api/boot` (or assembled in parallel from legacy endpoints).
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Boot {
+    pub user: Option<Me>,
+    pub identities: Vec<Address>,
+    pub default_identity: Option<Address>,
+    pub counts: Counts,
+    pub labels: Vec<Label>,
+    pub screener: Vec<PendingSender>,
+    pub threads: Vec<ThreadSummary>,
+}
+
+impl Boot {
+    pub fn identities_info(&self) -> Identities {
+        Identities {
+            identities: self.identities.clone(),
+            default: self
+                .default_identity
+                .clone()
+                .or_else(|| self.identities.first().cloned()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

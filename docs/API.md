@@ -65,6 +65,7 @@ Encoding: JSON in/out, Unix ms timestamps, errors `{ "error": "message" }` with 
 | Method | Path | Request / query | Response & notes |
 |---|---|---|---|
 | GET | `/health` | (no auth) | `{ "ok": true }` |
+| GET | `/api/boot` | `folder=inbox`, `limit=50`, `unread=1` | Single-RTT desktop/bar boot: `{ "user", "identities", "default_identity", "counts", "labels", "screener", "threads" }` (`Cache-Control: private, no-store`) |
 | GET | `/api/counts` | | `{ "screener", "inbox", "inbox_unread" }` (`screener` = pending sender count) |
 | GET | `/api/threads` | `folder=inbox\|archive\|screener\|sent\|blocked\|all`, `limit=50`, `before`, `since`, `unread=1`, `q`, refinements: `from`, `to`, `subject`, `exact`, `any`, `none`, `date_since`, `date_before` (exclusive ms), `in=inbox\|archive\|sent`, `attachment=any\|images\|pdfs\|calendar_invites\|documents\|spreadsheets\|presentations\|media\|zip_files`, `starred=1`, `label=<name\|id>` | `{ "threads": [ThreadSummary], "refinements"?: [...] }` newest first. `all` excludes `blocked`. For `sent`, timestamps use `last_sent_at`. `q` searches all non-blocked folders (ignores `folder`). Invalid refinement -> `400`; older workers omit `refinements` (CLI reports `worker_outdated`). |
 | GET | `/api/threads/:id` | `?state=1` (optional) | `{ "thread", "messages", "reply_notes", "state"? }` oldest first; does not mark read |
@@ -173,7 +174,7 @@ Endpoints below also accept bearer tokens (except `/api/web/session` and `/api/w
 | POST | `/api/threads/:id/snooze` | `{ "until": <ms> \| null }` | `{ "ok": true }`; marks read; new mail unsnoozes |
 | GET | `/api/messages/:id/body` | `?images=1` | Sanitized HTML (`text/html`, strips scripts/handlers/forms/frames/`javascript:`) under `Content-Security-Policy: default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox allow-same-origin allow-popups allow-popups-to-escape-sandbox` (`https: http:` added to `img-src` if `images=1`) |
 | GET | `/api/attachments/:id/preview` | | Inline preview for png, jpeg, gif, webp, avif, bmp, pdf, plain text, CSV (`sandbox` CSP for images/text; `default-src 'none'; object-src 'self'; frame-ancestors 'self'` for PDF); other MIME -> `415` |
-| POST | `/api/drafts/:id/schedule` | `{ "delay": 0-30 }` (s) | `{ "ok": true, "send_at" }`; sends via `waitUntil` + overdue sweep on later web requests (claimed once); `409` once sending |
+| POST | `/api/drafts/:id/schedule` | `{ "delay": 0-30 }` (s) | `{ "ok": true, "send_at" }`; schedules a durable `Watchers` Durable Object alarm (survives isolate eviction/tab close, claimed once); `409` once sending |
 | GET | `/api/drafts/:id/schedule` | | `{ "state": "scheduled"\|"sending"\|"sent"\|"failed"\|"draft", "send_at", "error" }` |
 | DELETE | `/api/drafts/:id/schedule` | | `{ "ok": true }` (undo send); `409` once sending |
 | GET | `/api/web/session` | browser only | `{ "user": { "name" }, "signed_in_with": "cloudflare"\|"google", "email" }` |

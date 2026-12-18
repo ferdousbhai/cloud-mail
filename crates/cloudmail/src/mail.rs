@@ -1211,6 +1211,70 @@ fn write_watch_line(line: &str) {
     }
 }
 
+/// Single-call snapshot for status bars: unread Inbox threads + pending Screener senders.
+/// Uses `GET /api/boot` (1 HTTP round-trip) and falls back to parallel legacy endpoints on older workers.
+pub fn bar(ctx: &Ctx, a: &BarArgs) -> CliResult {
+    let client = ctx.client()?;
+    let limit = a.limit.max(1);
+    let (inbox, screener, screener_ok) = match client.boot_try("inbox", limit, true)? {
+        Some(mut boot) => {
+            boot.threads.retain(|t| t.unread);
+            (boot.threads, boot.screener, true)
+        }
+        None => std::thread::scope(|s| -> CliResult<_> {
+            let screener_handle = s.spawn(|| client.screener());
+            let mut inbox = client.list_threads(&ThreadQuery {
+                folder: "inbox".into(),
+                limit,
+                unread: true,
+                ..Default::default()
+            })?;
+            inbox.retain(|t| t.unread);
+            let (screener, screener_ok) = match screener_handle.join() {
+                Ok(Ok(senders)) => (senders, true),
+                _ => (Vec::new(), false),
+            };
+            Ok((inbox, screener, screener_ok))
+        })?,
+    };
+    let summary = match (inbox.len(), screener.len()) {
+        (0, 0) if screener_ok => "no unread mail".to_string(),
+        (u, 0) => format!("{} unread", plural(u, "thread")),
+        (0, w) => format!("{} waiting in the Screener", plural(w, "sender")),
+        (u, w) => format!("{} unread, {} waiting", plural(u, "thread"), plural(w, "sender")),
+    };
+    let mut crumbs = vec![crumb("inbox", "cloudmail inbox --unread", "List unread Inbox threads")];
+    if !screener.is_empty() {
+        crumbs.insert(0, crumb("screener", "cloudmail screener", "Decide on waiting senders"));
+    }
+    let data = json!({
+        "inbox": inbox,
+        "screener": screener,
+        "screener_ok": screener_ok,
+    });
+    let mut resp = match ctx.mode {
+        Mode::Json | Mode::Quiet => Response::new(data, &summary),
+        _ => Response::from_value(serde_json::Value::Null, &summary),
+    }
+    .crumbs(crumbs)
+    .meta("limit", limit);
+    match ctx.mode {
+        Mode::Human | Mode::Markdown => {
+            let mut human = render::threads(&inbox, false);
+            if !screener.is_empty() {
+                if !human.is_empty() {
+                    human.push_str("\n\n");
+                }
+                human.push_str(&render::screener(&screener));
+            }
+            resp = resp.human(human);
+        }
+        Mode::Ids | Mode::Count => resp = resp.ids(inbox.into_iter().map(|t| t.id).collect()),
+        Mode::Json | Mode::Quiet => {}
+    }
+    Ok(resp)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

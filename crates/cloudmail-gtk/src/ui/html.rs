@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 use std::collections::hash_map::DefaultHasher;
 use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
+use std::sync::Mutex;
 
 use omui::tr;
 
@@ -45,22 +46,38 @@ impl SanitizeCache {
         }
     }
 
-    fn get_or_clean(&mut self, html: &str) -> (String, bool) {
+    fn hash_html(html: &str) -> u64 {
         let mut hasher = DefaultHasher::new();
         html.hash(&mut hasher);
-        let hash = hasher.finish();
-        if let Some(pos) = self
+        hasher.finish()
+    }
+
+    fn lookup(&mut self, html: &str, hash: u64) -> Option<(String, bool)> {
+        let pos = self
             .entries
             .iter()
-            .position(|e| e.hash == hash && e.raw.len() == html.len() && e.raw == html)
+            .position(|e| e.hash == hash && e.raw.len() == html.len() && e.raw == html)?;
+        let entry = self.entries.remove(pos).expect("found");
+        let res = (entry.clean.clone(), entry.has_remote);
+        self.entries.push_front(entry);
+        Some(res)
+    }
+
+    fn contains(&self, html: &str) -> bool {
+        let hash = Self::hash_html(html);
+        self.entries
+            .iter()
+            .any(|e| e.hash == hash && e.raw.len() == html.len() && e.raw == html)
+    }
+
+    fn insert(&mut self, html: &str, hash: u64, clean: String, has_remote: bool) {
+        if self
+            .entries
+            .iter()
+            .any(|e| e.hash == hash && e.raw.len() == html.len() && e.raw == html)
         {
-            let entry = self.entries.remove(pos).expect("found");
-            let res = (entry.clean.clone(), entry.has_remote);
-            self.entries.push_front(entry);
-            return res;
+            return;
         }
-        let has_remote = has_remote_images(html);
-        let clean = sanitize(html);
         let entry_bytes = html.len() + clean.len();
         if entry_bytes <= Self::MAX_BYTES / 2 {
             while self.entries.len() >= Self::MAX_ENTRIES || self.total_bytes + entry_bytes > Self::MAX_BYTES {
@@ -73,17 +90,66 @@ impl SanitizeCache {
             self.entries.push_front(SanitizedEntry {
                 hash,
                 raw: html.to_owned(),
-                clean: clean.clone(),
+                clean,
                 has_remote,
             });
         }
-        (clean, has_remote)
     }
+}
+
+/// Shared, thread-safe HTML sanitization cache so background fetch threads run `ammonia` off the GTK main thread.
+static SANITIZE_CACHE: Mutex<SanitizeCache> = Mutex::new(SanitizeCache::new());
+
+fn sanitize_cached(html: &str) -> (String, bool) {
+    let hash = SanitizeCache::hash_html(html);
+    if let Ok(mut cache) = SANITIZE_CACHE.lock()
+        && let Some(hit) = cache.lookup(html, hash)
+    {
+        return hit;
+    }
+    // Run ammonia outside the lock so concurrent background threads never block each other or the UI thread.
+    let has_remote = has_remote_images(html);
+    let clean = sanitize(html);
+    if let Ok(mut cache) = SANITIZE_CACHE.lock() {
+        cache.insert(html, hash, clean.clone(), has_remote);
+    }
+    (clean, has_remote)
+}
+
+/// Whether `m` should render its HTML body in the designed card rather than plain text.
+fn should_use_html(m: &Message) -> bool {
+    let text = m.text.as_deref().filter(|t| !t.trim().is_empty());
+    match (&m.html, text) {
+        (Some(html), Some(text)) => {
+            !html.trim().is_empty() && !m.outgoing && (is_designed(html) || is_stub(text, html))
+        }
+        (Some(html), None) => !html.trim().is_empty(),
+        _ => false,
+    }
+}
+
+/// Sanitizes any designed HTML bodies in `detail` into the shared `SANITIZE_CACHE` off the GTK main thread.
+pub fn prewarm_thread(detail: &ThreadDetail) {
+    for m in &detail.messages {
+        if should_use_html(m)
+            && let Some(html) = m.html.as_deref()
+        {
+            let _ = sanitize_cached(html);
+        }
+    }
+}
+
+/// Returns `true` if `detail` has any designed HTML body not yet present in `SANITIZE_CACHE`.
+pub fn needs_sanitize(detail: &ThreadDetail) -> bool {
+    let Ok(cache) = SANITIZE_CACHE.lock() else { return false };
+    detail
+        .messages
+        .iter()
+        .any(|m| should_use_html(m) && m.html.as_deref().is_some_and(|html| !cache.contains(html)))
 }
 
 thread_local! {
     static STYLE_CACHE: RefCell<Option<CachedStyle>> = const { RefCell::new(None) };
-    static SANITIZE_CACHE: RefCell<SanitizeCache> = const { RefCell::new(SanitizeCache::new()) };
 }
 
 fn theme_css(t: &omui::Tokens, radius: i32) -> String {
@@ -330,17 +396,10 @@ fn message_into(m: &Message, open: bool, blocked_remote: &mut bool, out: &mut St
     // The white card is for designed mail (newsletters, receipts). A personal note that
     // also carries a trivial HTML part, including everything sent from here, reads
     // better as text in the theme's colours.
-    let text = m.text.as_deref().filter(|t| !t.trim().is_empty());
-    let use_html = match (&m.html, text) {
-        (Some(html), Some(text)) => {
-            !html.trim().is_empty() && !m.outgoing && (is_designed(html) || is_stub(text, html))
-        }
-        (Some(html), None) => !html.trim().is_empty(),
-        _ => false,
-    };
+    let use_html = should_use_html(m);
     match (&m.html, &m.text) {
         (Some(html), _) if use_html => {
-            let (clean, has_remote) = SANITIZE_CACHE.with(|cache| cache.borrow_mut().get_or_clean(html));
+            let (clean, has_remote) = sanitize_cached(html);
             if has_remote {
                 *blocked_remote = true;
             }
@@ -853,5 +912,41 @@ mod tests {
         let html = plain("Thanks!\n\nOn Mon, Bob wrote:\n> hi\n> there");
         assert!(html.contains(r#"<details class="quoted">"#));
         assert!(html.starts_with(r#"<div class="plain" dir="auto">Thanks!"#));
+    }
+
+    #[test]
+    fn off_thread_prewarm_populates_shared_sanitize_cache() {
+        let body = r#"<table><tr><td><p>Off-thread newsletter #unique-prewarm-test</p><script>evil()</script><img src="https://tracker.example/p.gif"></td></tr></table>"#;
+        let detail = ThreadDetail {
+            messages: vec![Message {
+                html: Some(body.into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(needs_sanitize(&detail));
+        let cloned = detail.clone();
+        std::thread::spawn(move || prewarm_thread(&cloned)).join().unwrap();
+        assert!(!needs_sanitize(&detail), "worker prewarm must populate shared cache");
+        let (clean, has_remote) = sanitize_cached(body);
+        assert!(clean.contains("Off-thread newsletter #unique-prewarm-test"));
+        assert!(!clean.contains("<script"));
+        assert!(has_remote);
+
+        // Concurrent sanitization across multiple worker threads stays thread-safe and bounded.
+        std::thread::scope(|s| {
+            for t in 0..4 {
+                s.spawn(move || {
+                    for i in 0..20 {
+                        let sample = format!("<table><tr><td>worker {t} item {i}</td></tr></table>");
+                        let (out, _) = sanitize_cached(&sample);
+                        assert!(out.contains(&format!("worker {t} item {i}")));
+                    }
+                });
+            }
+        });
+        let cache = SANITIZE_CACHE.lock().unwrap();
+        assert!(cache.entries.len() <= SanitizeCache::MAX_ENTRIES);
+        assert!(cache.total_bytes <= SanitizeCache::MAX_BYTES);
     }
 }

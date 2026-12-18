@@ -144,14 +144,14 @@ opens "$work/stubs" "open.sh: app or screener, not 'x; touch $work/pwned'" "x; t
 opens "$work/stubs" "open.sh: app or screener, not ''"
 [ ! -e "$work/pwned" ] || { echo "check-plugin: open.sh ran its argument" >&2; exit 1; }
 
-# The stand-in cloudmail: `inbox` and `screener` answer with the file of that name under mail/, or fail with the
-# error in <name>.err, as the real one does on stderr; every call is written down.
+# The stand-in cloudmail: `bar` answers from bar.json or fails with bar.err, as the real one does on stderr;
+# every call is written down.
 cat >"$work/cloudmail" <<EOF
 #!/bin/sh
 echo "\$*" >>"$work/mail/calls"
-case \$1 in inbox|screener) ;; *) exit 9 ;; esac
-if [ -f "$work/mail/\$1.err" ]; then cat "$work/mail/\$1.err" >&2; exit 1; fi
-cat "$work/mail/\$1.json"
+case \$1 in bar) ;; *) exit 9 ;; esac
+if [ -f "$work/mail/bar.err" ]; then cat "$work/mail/bar.err" >&2; exit 1; fi
+cat "$work/mail/bar.json"
 EOF
 chmod +x "$work/cloudmail"
 # The widget runs with a path that holds what check.sh needs and, in bin, only what the test puts there.
@@ -234,16 +234,40 @@ look() {
   ask "check $looks"
   last looked 10 "$looks"
 }
-# What the stand-in cloudmail answers: an envelope as the real one prints it.
-answers() { # inbox|screener data [meta]
-  rm -f "$work/mail/$1.err"
-  jq -n --argjson data "$2" --argjson meta "${3:-null}" '{ok: true, data: $data, summary: "", breadcrumbs: [], meta: ($meta // {})}' \
-    >"$work/mail/$1.json"
+# What the stand-in cloudmail answers: an envelope as `cloudmail bar --json` prints it.
+printf '[]' >"$work/mail/inbox_data.json"
+printf '[]' >"$work/mail/screener_data.json"
+sync_bar() {
+  if [ -f "$work/mail/inbox.err" ]; then
+    cp "$work/mail/inbox.err" "$work/mail/bar.err"
+    return
+  fi
+  rm -f "$work/mail/bar.err"
+  local screener_ok=true
+  local screener_file="$work/mail/screener_data.json"
+  if [ -f "$work/mail/screener.err" ]; then
+    screener_ok=false
+    screener_file=/dev/null
+  fi
+  jq -n --slurpfile inbox "$work/mail/inbox_data.json" \
+    --argjson screener "$( [ "$screener_ok" = true ] && cat "$screener_file" || echo '[]' )" \
+    --argjson screener_ok "$screener_ok" \
+    '{ok: true, data: {inbox: $inbox[0], screener: $screener, screener_ok: $screener_ok}, summary: "", breadcrumbs: [], meta: {limit: 100}}' \
+    >"$work/mail/bar.json"
 }
-inbox() { answers inbox "$@"; }
-screener() { answers screener "$@"; }
+inbox() {
+  rm -f "$work/mail/inbox.err"
+  printf '%s' "$1" >"$work/mail/inbox_data.json"
+  sync_bar
+}
+screener() {
+  rm -f "$work/mail/screener.err"
+  printf '%s' "$1" >"$work/mail/screener_data.json"
+  sync_bar
+}
 fails() { # inbox|screener code kind
   jq -n --arg code "$2" --arg kind "$3" '{ok: false, error: {code: $code, kind: $kind, message: "made up", hint: null}}' >"$work/mail/$1.err"
+  sync_bar
 }
 thread() { # name email subject last_at
   jq -cn --arg name "$1" --arg email "$2" --arg subject "$3" --argjson at "$4" \
@@ -375,21 +399,21 @@ fails inbox unauthorized auth
 look
 shows 5 'trouble dim timed | 󰛏 1 | Cloudmail: Sign in again in Cloudmail'
 # An error that names no kind goes by its code, and one that is no JSON is only a failure.
-jq -n '{ok: false, error: {code: "network_error", message: "made up"}}' >"$work/mail/inbox.err"
+jq -n '{ok: false, error: {code: "network_error", message: "made up"}}' >"$work/mail/bar.err"
 look
 shows 5 "trouble dim timed | 󰛏 1 | Cloudmail: Couldn't reach your mail"
-printf '<b>panic</b> NEVER SHOWN\n' >"$work/mail/inbox.err"
+printf '<b>panic</b> NEVER SHOWN\n' >"$work/mail/bar.err"
 look
 shows 5 "trouble dim timed | 󰛏 1 | Cloudmail: Couldn't check mail"
 # An answer that is no JSON, or far too much of it, is a failure too.
-rm "$work/mail/inbox.err"
-printf 'half an ans' >"$work/mail/inbox.json"
+rm -f "$work/mail/bar.err" "$work/mail/inbox.err"
+printf 'half an ans' >"$work/mail/bar.json"
 look
 shows 5 "trouble dim timed | 󰛏 1 | Cloudmail: Couldn't check mail"
 inbox '[]'
 look
 shows 5 'ok timed | 󰇰 | Cloudmail: No unread mail'
-head -c 2100000 /dev/zero | tr '\0' ' ' >"$work/mail/inbox.json"
+head -c 2100000 /dev/zero | tr '\0' ' ' >"$work/mail/bar.json"
 look
 shows 5 "trouble dim timed | 󰛏 | Cloudmail: Couldn't check mail"
 # An account that was removed: back to the quiet glyph, with nothing kept of the mail and no timer.
@@ -403,12 +427,12 @@ reads 5 'Cloudmail | NO ACCOUNT SET UP | Open Cloudmail | Open Cloudmail to set 
 plain
 [ ! -e "$work/pwned" ] || { echo "check-plugin: a sender's or a subject's words were run" >&2; exit 1; }
 
-# The widget asked cloudmail its two questions and nothing else: it read mail, and changed none.
-if grep -vxE 'inbox --unread --limit 100 --json|screener --json' "$work/mail/calls"; then
-  echo "check-plugin: the widget ran a cloudmail command that is not one of its two" >&2
+# The widget asked cloudmail one read-only `bar` command and nothing else: it read mail, and changed none.
+if grep -vxE 'bar --limit 100 --json' "$work/mail/calls"; then
+  echo "check-plugin: the widget ran a cloudmail command other than bar" >&2
   exit 1
 fi
-grep -qx 'screener --json' "$work/mail/calls" || { echo "check-plugin: the Screener was never asked" >&2; exit 1; }
+grep -qx 'bar --limit 100 --json' "$work/mail/calls" || { echo "check-plugin: cloudmail bar was never called" >&2; exit 1; }
 
 # The words come from the catalog, and follow it as it changes.
 inbox '[]'

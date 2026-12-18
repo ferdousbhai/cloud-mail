@@ -3283,3 +3283,53 @@ fn local_cache_defaults_on_and_wipes_on_disable_or_logout() {
 
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[test]
+fn bar_uses_single_boot_request_and_falls_back_cleanly_on_older_workers() {
+    // Current worker: 1 HTTP call to /api/boot returns both unread inbox and screener.
+    let m = mock(|r| match (r.method.as_str(), r.path.as_str()) {
+        ("GET", p) if p.starts_with("/api/boot?") => ok(json!({
+            "user": { "name": "owner", "role": "admin" },
+            "identities": [{ "name": "Me", "email": "hi@example.com" }],
+            "default_identity": { "name": "Me", "email": "hi@example.com" },
+            "counts": { "screener": 1, "inbox": 2, "inbox_unread": 1 },
+            "labels": [],
+            "screener": [{ "email": "new@y.com", "name": "New", "thread_count": 1, "last_subject": "Hi", "last_at": 5 }],
+            "threads": [thread_summary("t_1", "inbox", 1000)]
+        })),
+        _ => default_handler(r),
+    });
+    let out = cloudmail(&m, &["bar", "--limit", "100", "--json"], None);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v = json_out(&out);
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["data"]["screener_ok"], true);
+    assert_eq!(v["data"]["inbox"].as_array().unwrap().len(), 1);
+    assert_eq!(v["data"]["inbox"][0]["id"], "t_1");
+    assert_eq!(v["data"]["screener"].as_array().unwrap().len(), 1);
+    assert_eq!(v["data"]["screener"][0]["email"], "new@y.com");
+    let reqs = requests(&m);
+    assert_eq!(reqs.len(), 1, "should collapse into 1 HTTP request: {reqs:?}");
+    assert_eq!(reqs[0].path, "/api/boot?folder=inbox&limit=100&unread=1");
+
+    // Older worker without /api/boot (404): falls back to parallel inbox + screener.
+    let old = mock(default_handler);
+    let out = cloudmail(&old, &["bar", "--limit", "100", "--json"], None);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v = json_out(&out);
+    assert_eq!(v["data"]["screener_ok"], true);
+    assert_eq!(v["data"]["inbox"].as_array().unwrap().len(), 2);
+    assert_eq!(v["data"]["screener"].as_array().unwrap().len(), 1);
+
+    // Older worker where screener fails with 503: returns ok: true with screener_ok: false and unread inbox intact.
+    let partial = mock(|r| match (r.method.as_str(), r.path.as_str()) {
+        ("GET", "/api/screener") => (503, br#"{"error":"busy"}"#.to_vec(), "application/json"),
+        _ => default_handler(r),
+    });
+    let out = cloudmail(&partial, &["bar", "--limit", "100", "--json"], None);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v = json_out(&out);
+    assert_eq!(v["data"]["screener_ok"], false);
+    assert_eq!(v["data"]["inbox"].as_array().unwrap().len(), 2);
+    assert!(v["data"]["screener"].as_array().unwrap().is_empty());
+}

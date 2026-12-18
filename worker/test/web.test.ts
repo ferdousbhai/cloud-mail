@@ -49,6 +49,7 @@ beforeEach(() => {
     WEB_HOST: HOST,
     GOOGLE_CLIENT_SECRET: "g-secret",
   } as unknown as Env;
+  ns.bindEnv(env);
 });
 
 let sessions: Map<string, string>;
@@ -332,22 +333,29 @@ test("pictures, PDFs and text are shown; anything that could run is only downloa
 
 type Schedule = { state: string; error: string | null; send_at: number | null };
 
-test("a draft given a delay is sent when it comes, once, unless it is taken back", async () => {
+test("a draft given a delay is sent by Watchers DO alarm when due, once, unless cancelled first", async () => {
+  const mine = (await web(ME, "GET", "/api/watch", undefined, { upgrade: "websocket", origin: `https://${HOST}` })) as Response & { webSocket: FakeSocket };
   const draft = (await webJson<{ draft: { id: string } }>(ME, "POST", "/api/drafts", { to: ["ann@a.example"], subject: "Hi", text: "hello" })).body.draft;
-  // Taken back in time: nothing goes.
-  expect((await webJson(ME, "POST", `/api/drafts/${draft.id}/schedule`, { delay: 0.25 })).status).toBe(200);
+  // Taken back in time: alarm is cleared and nothing goes.
+  expect((await webJson(ME, "POST", `/api/drafts/${draft.id}/schedule`, { delay: 10 })).status).toBe(200);
+  expect(ns.alarmTime("owner")).not.toBeNull();
   expect((await webJson<Schedule>(ME, "GET", `/api/drafts/${draft.id}/schedule`)).body.state).toBe("scheduled");
   expect((await webJson(ME, "DELETE", `/api/drafts/${draft.id}/schedule`)).status).toBe(200);
   await Promise.all(waits);
+  expect(ns.alarmTime("owner")).toBeNull();
+  expect(await ns.runDueAlarms(Date.now() + 60_000)).toBe(0);
   expect(sent).toHaveLength(0);
   expect((await webJson<Schedule>(ME, "GET", `/api/drafts/${draft.id}/schedule`)).body.state).toBe("draft");
 
-  // Left alone: sent, and the draft is gone.
+  // Left alone: Watchers DO alarm sends it and notifies connected sockets.
   await webJson(ME, "POST", `/api/drafts/${draft.id}/schedule`, { delay: 0 });
-  await Promise.all(waits);
+  expect(ns.alarmTime("owner")).not.toBeNull();
+  expect(await ns.runDueAlarms(Date.now() + 1000)).toBe(1);
   expect(sent).toHaveLength(1);
+  expect(mine.webSocket.received).toContain(NOTICE);
+  expect(ns.alarmTime("owner")).toBeNull();
   expect((await webJson<Schedule>(ME, "GET", `/api/drafts/${draft.id}/schedule`)).body.state).toBe("sent");
-  // Too late to take back, and the net under a stopped timer sends nothing twice.
+  // Too late to take back, and subsequent requests send nothing twice.
   expect((await webJson(ME, "DELETE", `/api/drafts/${draft.id}/schedule`)).status).toBe(404);
   await webJson(ME, "GET", "/api/views");
   await Promise.all(waits);
@@ -358,22 +366,63 @@ test("a draft given a delay is sent when it comes, once, unless it is taken back
   expect((await webJson(ME, "POST", `/api/drafts/${other.id}/schedule`, { delay: 600 })).status).toBe(400);
 });
 
-test("a timer the platform stopped is caught up by the next request; a send that fails stays a draft, saying why", async () => {
+test("multiple scheduled drafts share one Watchers DO alarm, re-arming for the next, and normal web API calls do not poll overdue drafts", async () => {
+  const first = (await webJson<{ draft: { id: string } }>(ME, "POST", "/api/drafts", { to: ["ann@a.example"], subject: "First", text: "1" })).body.draft;
+  const second = (await webJson<{ draft: { id: string } }>(ME, "POST", "/api/drafts", { to: ["ann@a.example"], subject: "Second", text: "2" })).body.draft;
+
+  // Schedule the later one first, then an earlier one: DO alarm moves to the earlier timestamp.
+  const s2 = (await webJson<{ send_at: number }>(ME, "POST", `/api/drafts/${second.id}/schedule`, { delay: 20 })).body.send_at;
+  expect(ns.alarmTime("owner")).toBe(s2);
+  const s1 = (await webJson<{ send_at: number }>(ME, "POST", `/api/drafts/${first.id}/schedule`, { delay: 0 })).body.send_at;
+  expect(ns.alarmTime("owner")).toBe(s1);
+
+  // First alarm fires: sends only `first`, then re-arms the alarm for `second`.
+  expect(await ns.runDueAlarms(Date.now() + 1000)).toBe(1);
+  expect(sent.map((m) => m.subject)).toEqual(["First"]);
+  expect(ns.alarmTime("owner")).toBeGreaterThanOrEqual(s2);
+
+  // Cancelling `second` clears the re-armed alarm.
+  expect((await webJson(ME, "DELETE", `/api/drafts/${second.id}/schedule`)).status).toBe(200);
+  await Promise.all(waits);
+  expect(ns.alarmTime("owner")).toBeNull();
+
+  // Normal web API requests no longer fire a per-request D1 `sendOverdue` query on `drafts`.
+  const queries: string[] = [];
+  const origPrepare = env.DB.prepare.bind(env.DB);
+  env.DB.prepare = ((sql: string) => {
+    queries.push(sql);
+    return origPrepare(sql);
+  }) as typeof env.DB.prepare;
+  waits.length = 0;
+  await webJson(ME, "GET", "/api/labels");
+  await Promise.all(waits);
+  expect(queries.some((q) => q.includes("drafts") && q.includes("send_at"))).toBe(false);
+});
+
+test("legacy overdue drafts are drained safely on upgrade; a send that fails stays a draft, saying why", async () => {
   const draft = (await webJson<{ draft: { id: string } }>(ME, "POST", "/api/drafts", { to: ["ann@a.example"], text: "late" })).body.draft;
   db.run("UPDATE drafts SET send_at = ? WHERE id = ?", [Date.now() - 60_000, draft.id]);
   await webJson(ME, "GET", "/api/views");
   await Promise.all(waits);
   expect(sent).toHaveLength(1);
+  // Internal sentinel must never leak in the public counts payload.
+  const views = await webJson<{ counts: Record<string, unknown> }>(ME, "GET", "/api/views");
+  expect("has_overdue_send" in views.body.counts).toBe(false);
 
   const empty = (await webJson<{ draft: { id: string } }>(ME, "POST", "/api/drafts", { text: "nobody" })).body.draft;
   await webJson(ME, "POST", `/api/drafts/${empty.id}/schedule`, { delay: 0 });
-  await Promise.all(waits);
+  await ns.runDueAlarms(Date.now() + 1000);
   expect((await webJson<Schedule>(ME, "GET", `/api/drafts/${empty.id}/schedule`)).body).toEqual({ state: "failed", send_at: null, error: "no recipients" });
   expect((await webJson(ME, "GET", `/api/drafts/${empty.id}`)).status).toBe(200);
 
-  // Someone else's draft is nobody's to schedule.
+  // Someone else's draft is nobody's to schedule, and a revoked user's alarm sends nothing.
   await inviteSara();
   expect((await webJson(SARA, "POST", `/api/drafts/${draft.id}/schedule`, { delay: 0 })).status).toBe(404);
+  const saraDraft = (await webJson<{ draft: { id: string } }>(SARA, "POST", "/api/drafts", { to: ["ann@a.example"], text: "bye" })).body.draft;
+  expect((await webJson(SARA, "POST", `/api/drafts/${saraDraft.id}/schedule`, { delay: 0 })).status).toBe(200);
+  await request(env, OWNER_TOKEN, "DELETE", "/api/users/sara");
+  await ns.runDueAlarms(Date.now() + 1000);
+  expect(sent).toHaveLength(1);
 });
 
 // ---------- stars, labels and forwarding ----------
@@ -404,7 +453,7 @@ test("in the browser a thread is starred, labelled and forwarded, the forward se
   expect(made.body.draft.text).toContain("---------- Forwarded message ---------\nFrom: Ann <ann@a.example>");
   await webJson(ME, "PATCH", `/api/drafts/${made.body.draft.id}`, { to: ["bo@b.example"], text: `See below.${made.body.draft.text}` });
   await webJson(ME, "POST", `/api/drafts/${made.body.draft.id}/schedule`, { delay: 0 });
-  await Promise.all(waits);
+  await ns.runDueAlarms(Date.now() + 1000);
   expect(sent).toHaveLength(1);
   expect(sent[0]).toMatchObject({ subject: "Fwd: Trail map", to: ["bo@b.example"] });
   expect(String(sent[0].text)).toStartWith("See below.\n\n---------- Forwarded message");

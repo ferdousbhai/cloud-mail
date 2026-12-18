@@ -78,13 +78,15 @@ BarWidget {
     return true
   }
 
-  // One of check.sh's two answers: { ok, data } when the command worked, else { ok: false, code, kind }
+  // One command's answer from check.sh: { ok, data } when the command worked, else { ok: false, code, kind }
   // from the error it printed. A part that is missing or is no JSON is a failure of no particular kind.
   function answer(out, status, err) {
     if (String(status).trim() === "0") {
       try {
         const envelope = JSON.parse(out)
-        if (envelope && envelope.ok === true && Array.isArray(envelope.data)) return { ok: true, data: envelope.data }
+        if (envelope && envelope.ok === true && envelope.data !== undefined && envelope.data !== null) {
+          return { ok: true, data: envelope.data }
+        }
       } catch (e) {}
       return { ok: false, code: "", kind: "" }
     }
@@ -109,19 +111,36 @@ BarWidget {
     text = String(text)
     if (text.trim() === "missing") { stand = "missing"; forget(); return }
     var parts = text.length > answerLimit ? [] : text.split("\u001e")
-    var inbox = answer(parts[0], parts[1], parts[2])
-    if (!inbox.ok) {
-      if (inbox.code === "not_configured") { stand = "setup"; forget(); return }
-      trouble = named(inbox)
+    var first = answer(parts[0], parts[1], parts[2])
+    if (!first.ok) {
+      if (first.code === "not_configured") { stand = "setup"; forget(); return }
+      trouble = named(first)
       // What was known before the first good answer is nothing.
+      stand = "trouble"
+      return
+    }
+    var inboxData = null
+    var screenerOk = false
+    var screenerCount = 0
+    if (Array.isArray(first.data)) {
+      inboxData = first.data
+      const screener = parts.length > 5 ? answer(parts[3], parts[4], parts[5]) : { ok: false }
+      screenerOk = screener.ok && Array.isArray(screener.data)
+      screenerCount = screenerOk ? screener.data.length : 0
+    } else if (typeof first.data === "object" && Array.isArray(first.data.inbox)) {
+      inboxData = first.data.inbox
+      screenerOk = first.data.screener_ok !== false && Array.isArray(first.data.screener)
+      screenerCount = screenerOk ? first.data.screener.length : 0
+    } else {
+      trouble = "failed"
       stand = "trouble"
       return
     }
     var top = []
     var count = 0
-    var limit = Math.min(inbox.data.length, asked)
+    var limit = Math.min(inboxData.length, asked)
     for (let i = 0; i < limit; i++) {
-      const t = inbox.data[i]
+      const t = inboxData[i]
       if (!t || typeof t !== "object" || Array.isArray(t) || t.unread === false) continue
       count++
       const at = Number(t.last_at) || 0
@@ -138,11 +157,10 @@ BarWidget {
       const from = t.from && typeof t.from === "object" ? t.from : {}
       found.push({ from: line(from.name) || line(from.email), subject: line(t.subject) })
     }
-    var screener = parts.length > 5 ? answer(parts[3], parts[4], parts[5]) : { ok: false }
     if (!sameThreads(threads, found)) threads = found
     unread = count
-    waiting = screener.ok ? screener.data.length : 0
-    partial = !screener.ok
+    waiting = screenerCount
+    partial = !screenerOk
     trouble = ""
     stand = "ok"
   }

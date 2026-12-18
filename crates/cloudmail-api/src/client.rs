@@ -3,6 +3,7 @@ use serde::de::{DeserializeOwned, IgnoredAny};
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::config::Config;
@@ -30,6 +31,7 @@ struct ClientInner {
     base: String,
     auth_header: String,
     agent: ureq::Agent,
+    boot_unsupported: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -67,6 +69,7 @@ impl Client {
                 base: config.api_url.trim_end_matches('/').to_string(),
                 auth_header: format!("Bearer {}", config.api_token),
                 agent: agent(),
+                boot_unsupported: AtomicBool::new(false),
             }),
         }
     }
@@ -190,6 +193,76 @@ impl Client {
 
     pub fn counts(&self) -> Result<Counts> {
         self.get("/api/counts")
+    }
+
+    /// Tries the single-request `/api/boot` endpoint; returns `Ok(None)` when talking to an older Worker (404).
+    pub fn boot_try(&self, folder: &str, limit: u32, unread: bool) -> Result<Option<Boot>> {
+        if self.inner.boot_unsupported.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let folder = if folder.is_empty() { "inbox" } else { folder };
+        let limit = limit.clamp(1, WORKER_MAX_PAGE);
+        let mut path = String::with_capacity(64);
+        path.push_str("/api/boot?folder=");
+        crate::text::percent_encode_into(folder, &mut path);
+        let _ = write!(path, "&limit={limit}");
+        if unread {
+            path.push_str("&unread=1");
+        }
+        match self.get::<Boot>(&path) {
+            Ok(mut b) => {
+                if unread {
+                    b.threads.retain(|t| t.unread);
+                }
+                Ok(Some(b))
+            }
+            Err(e) if e.kind == ErrorKind::NotFound => {
+                self.inner.boot_unsupported.store(true, Ordering::Relaxed);
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Fetches startup/sync data (`user`, `identities`, `counts`, `labels`, `screener`, `threads`) in one
+    /// `/api/boot` request, falling back in parallel to the legacy endpoints on older Workers.
+    pub fn boot(&self, folder: &str, limit: u32, unread: bool) -> Result<Boot> {
+        if let Some(boot) = self.boot_try(folder, limit, unread)? {
+            return Ok(boot);
+        }
+        let folder = if folder.is_empty() { "inbox" } else { folder };
+        let panic_err = || Error::new(ErrorKind::Network, "worker thread panicked");
+        std::thread::scope(|s| {
+            let me = s.spawn(|| self.me().ok());
+            let ids = s.spawn(|| self.identities());
+            let counts = s.spawn(|| self.counts());
+            let labels = s.spawn(|| self.labels().ok().unwrap_or_default());
+            let screener = s.spawn(|| self.screener());
+            let threads = self.list_threads(&ThreadQuery {
+                folder: folder.to_string(),
+                limit,
+                unread,
+                ..Default::default()
+            });
+            let mut threads = threads?;
+            if unread {
+                threads.retain(|t| t.unread);
+            }
+            let counts = counts.join().unwrap_or_else(|_| Err(panic_err()))?;
+            let screener = screener.join().unwrap_or_else(|_| Err(panic_err()))?;
+            let ids = ids.join().unwrap_or_else(|_| Err(panic_err()))?;
+            let labels = labels.join().unwrap_or_default();
+            let user = me.join().ok().flatten();
+            Ok(Boot {
+                user,
+                identities: ids.identities,
+                default_identity: ids.default,
+                counts,
+                labels,
+                screener,
+                threads,
+            })
+        })
     }
 
     pub fn threads(
@@ -844,5 +917,131 @@ mod tests {
             Some("a; b.pdf")
         );
         assert_eq!(filename_from_disposition("inline"), None);
+    }
+
+    fn spawn_http_mock(
+        handler: impl Fn(&str) -> (u16, String) + Send + Sync + 'static,
+    ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let paths = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let paths_bg = paths.clone();
+        let handler = Arc::new(handler);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (paths, handler) = (paths_bg.clone(), handler.clone());
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut stream = stream;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+                        loop {
+                            let mut h = String::new();
+                            if reader.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+                                break;
+                            }
+                        }
+                        paths.lock().unwrap().push(path.clone());
+                        let (status, body) = handler(&path);
+                        let resp = format!(
+                            "HTTP/1.1 {status} OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        if stream.write_all(resp.as_bytes()).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (url, paths)
+    }
+
+    #[test]
+    fn boot_uses_single_request_on_current_worker() {
+        let (url, paths) = spawn_http_mock(|path| {
+            assert_eq!(path, "/api/boot?folder=inbox&limit=50");
+            (
+                200,
+                serde_json::json!({
+                    "user": { "name": "owner", "role": "admin" },
+                    "identities": [{ "name": "Me", "email": "me@example.org" }],
+                    "default_identity": { "name": "Me", "email": "me@example.org" },
+                    "counts": { "screener": 1, "inbox": 2, "inbox_unread": 1 },
+                    "labels": [{ "id": "l_1", "name": "Work", "color": "#1d76db", "threads": 1, "unread": 1 }],
+                    "screener": [{ "email": "new@example.net", "name": "New", "thread_count": 1, "last_at": 100 }],
+                    "threads": [{ "id": "t_1", "subject": "Hello", "folder": "inbox", "unread": true, "last_at": 200 }]
+                })
+                .to_string(),
+            )
+        });
+        let client = Client::new(&Config {
+            api_url: url,
+            api_token: "tok".into(),
+            poll_seconds: 60,
+            local_cache: true,
+        });
+        let boot = client.boot("inbox", 50, false).unwrap();
+        assert_eq!(boot.user.as_ref().map(|u| u.is_admin()), Some(true));
+        assert_eq!(boot.counts.inbox_unread, 1);
+        assert_eq!(boot.labels.len(), 1);
+        assert_eq!(boot.screener.len(), 1);
+        assert_eq!(boot.threads.len(), 1);
+        assert_eq!(paths.lock().unwrap().as_slice(), &["/api/boot?folder=inbox&limit=50"]);
+    }
+
+    #[test]
+    fn boot_falls_back_cleanly_on_older_worker_without_api_boot() {
+        let (url, paths) = spawn_http_mock(|path| {
+            match path {
+            p if p.starts_with("/api/boot") => (404, r#"{"error":"not found"}"#.into()),
+            "/api/me" => (200, r#"{"user":{"name":"owner","role":"admin"}}"#.into()),
+            "/api/identities" => (
+                200,
+                r#"{"identities":[{"name":"Me","email":"me@example.org"}],"default":{"name":"Me","email":"me@example.org"}}"#
+                    .into(),
+            ),
+            "/api/counts" => (200, r#"{"screener":1,"inbox":1,"inbox_unread":1}"#.into()),
+            "/api/labels" => (404, r#"{"error":"not found"}"#.into()),
+            "/api/screener" => (
+                200,
+                r#"{"senders":[{"email":"new@example.net","name":"New","thread_count":1,"last_at":5}]}"#.into(),
+            ),
+            p if p.starts_with("/api/threads?") => (
+                200,
+                r#"{"threads":[{"id":"t_1","subject":"Unread","folder":"inbox","unread":true,"last_at":10},{"id":"t_2","subject":"Read","folder":"inbox","unread":false,"last_at":9}]}"#
+                    .into(),
+            ),
+            _ => (404, r#"{"error":"not found"}"#.into()),
+        }
+        });
+        let client = Client::new(&Config {
+            api_url: url,
+            api_token: "tok".into(),
+            poll_seconds: 60,
+            local_cache: true,
+        });
+        let boot = client.boot("inbox", 50, true).unwrap();
+        assert_eq!(boot.user.as_ref().map(|u| u.name.as_str()), Some("owner"));
+        assert_eq!(boot.identities.len(), 1);
+        assert_eq!(boot.counts.screener, 1);
+        assert!(boot.labels.is_empty(), "pre-label workers still fall back cleanly");
+        assert_eq!(boot.screener.len(), 1);
+        assert_eq!(boot.threads.len(), 1, "unread=true filters threads from old workers");
+        assert_eq!(boot.threads[0].id, "t_1");
+
+        // Second boot remembers 404 and skips hitting /api/boot again.
+        paths.lock().unwrap().clear();
+        let _ = client.boot("inbox", 50, false).unwrap();
+        assert!(
+            !paths.lock().unwrap().iter().any(|p| p.starts_with("/api/boot")),
+            "should cache boot_unsupported after 404"
+        );
     }
 }

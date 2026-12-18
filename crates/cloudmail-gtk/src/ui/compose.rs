@@ -92,9 +92,9 @@ pub fn open_forward(ui: &Rc<Ui>, draft: Draft) {
 }
 
 fn open_with(ui: &Rc<Ui>, draft: Draft, fresh: bool) {
-    if ui.client.is_none() {
+    let Some(client) = ui.client() else {
         return;
-    }
+    };
     let window = gtk::Window::builder()
         .transient_for(&ui.window)
         // Hyprland centres a dialog on its parent, so one wider than a half-screen tile hangs off the edge.
@@ -233,7 +233,7 @@ fn open_with(ui: &Rc<Ui>, draft: Draft, fresh: bool) {
         save_timer: Default::default(),
         save_failed: Cell::new(false),
         sending: Cell::new(false),
-        client: ui.client.clone().expect("checked above"),
+        client,
         ui: Rc::downgrade(ui),
         remote: RefCell::new(draft.remote.clone()),
         kept: RefCell::new(draft.files.clone()),
@@ -320,7 +320,7 @@ fn open_with(ui: &Rc<Ui>, draft: Draft, fresh: bool) {
 
     fill_from(&c, ui, draft.from.as_deref());
     if ui.identities.borrow().is_none()
-        && let Some(client) = ui.client.clone()
+        && let Some(client) = ui.client()
     {
         let wanted = draft.from;
         util::run(
@@ -553,7 +553,7 @@ fn send_message(c: &Rc<Compose>, ui: &Rc<Ui>) {
     if !c.send.is_sensitive() {
         return;
     }
-    let Some(client) = ui.client.clone() else { return };
+    let Some(client) = ui.client() else { return };
     let now = fields(c);
     let to = util::split_addresses(&now[0]);
     if to.is_empty() {
@@ -644,6 +644,7 @@ fn send_failed_out_of_sight(c: &Rc<Compose>, ui: &Ui, error: &str) {
                 "{}\n\nIt is kept as a draft and opens when Cloudmail next starts.",
                 error
             ),
+            None,
         );
         c.window.destroy();
     } else {
@@ -827,7 +828,7 @@ thread_local! {
 /// a main window opened again later in the same run would otherwise open the drafts of windows that are still up,
 /// or of a message that is on its way.
 pub fn restore(ui: &Rc<Ui>) {
-    if ui.client.is_none() || RESTORED.replace(true) {
+    if !ui.has_client() || RESTORED.replace(true) {
         return;
     }
     let drafts = drafts::Store::open().map(|store| store.load()).unwrap_or_default();

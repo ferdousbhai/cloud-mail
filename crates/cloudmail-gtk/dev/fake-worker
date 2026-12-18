@@ -15,8 +15,12 @@ before drafts, which knows no `/api/drafts`, until a search for "worker new". A 
 anything.
 """
 
+import base64
+import hashlib
 import json
+import struct
 import sys
+import threading
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -314,12 +318,73 @@ def write_labels(method, path, asked):
 
 DOWN = {"error": "the stand-in worker is down"}
 MISSING = {"error": "draft not found"}
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+SCREENER = [{"email": "deals@brightline.example", "name": "Brightline Offers", "thread_count": 1, "last_thread_id": "t8", "last_subject": "You have been selected", "last_at": NOW - 40 * HOUR}]
 down = False
 old = False
+push_armed = False
+watchers = []
+watchers_lock = threading.Lock()
+
+
+def current_counts():
+    inbox = [t for t in THREADS if t["folder"] == "inbox"]
+    screener = [t for t in THREADS if t["folder"] == "screener"]
+    return {
+        "screener": len(screener),
+        "inbox": len(inbox),
+        "inbox_unread": sum(1 for t in inbox if t["unread"]),
+    }
+
+
+def ws_frame(opcode, payload):
+    n = len(payload)
+    if n < 126:
+        header = bytes([0x80 | opcode, n])
+    elif n < 65536:
+        header = struct.pack("!BBH", 0x80 | opcode, 126, n)
+    else:
+        header = struct.pack("!BBQ", 0x80 | opcode, 127, n)
+    return header + payload
+
+
+def broadcast_changed():
+    frame = ws_frame(0x1, b'{"event":"changed"}')
+    with watchers_lock:
+        targets = list(watchers)
+    dead = []
+    for sock, lock in targets:
+        try:
+            with lock:
+                sock.sendall(frame)
+        except OSError:
+            dead.append((sock, lock))
+    if dead:
+        with watchers_lock:
+            for item in dead:
+                if item in watchers:
+                    watchers.remove(item)
+
+
+def deliver_pushed_mail():
+    if not any(t["id"] == "t100" for t in THREADS):
+        THREADS.insert(
+            0,
+            thread(
+                100,
+                "inbox",
+                address("Nora Lind", "nora@example.com"),
+                "Live arrival over push",
+                "Delivered through /api/watch without polling.",
+                unread=True,
+            ),
+        )
+        THREADS[0]["last_at"] = NOW + HOUR
+    broadcast_changed()
 
 
 def answer(path, query):
-    global down, old
+    global down, old, push_armed
     words = query.get("q", [""])[0].lower().split()
     if path == "/api/threads" and words in (["worker", "old"], ["worker", "new"]):
         old = words[1] == "old"
@@ -327,8 +392,26 @@ def answer(path, query):
     if path == "/api/threads" and words in (["worker", "down"], ["worker", "up"]):
         down = words[1] == "down"
         return {"threads": []}
+    if path == "/api/threads" and words == ["worker", "push"]:
+        push_armed = True
+        return {"threads": []}
     if down:
         return DOWN
+    if path == "/api/boot":
+        if old:
+            return None
+        folder = query.get("folder", ["inbox"])[0]
+        unread_only = query.get("unread") == ["1"]
+        threads = [t for t in THREADS if t["folder"] == folder and (not unread_only or t["unread"])]
+        return {
+            "user": {"name": "owner", "role": "admin"},
+            "identities": [ME, address("Robin Vale", "billing@example.org")],
+            "default_identity": ME,
+            "counts": current_counts(),
+            "labels": labels_listed(),
+            "screener": SCREENER,
+            "threads": threads,
+        }
     if path == "/api/me":
         return {"user": {"name": "owner", "role": "admin"}}
     if path == "/api/threads":
@@ -351,6 +434,11 @@ def answer(path, query):
         # A search looks in every box, as the worker's does, here by words in the subject or the snippet.
         if words:
             return {"threads": [t for t in THREADS if all(w in f"{t['subject']} {t['snippet']}".lower() for w in words)]}
+        if folder == "inbox" and push_armed:
+            push_armed = False
+            timer = threading.Timer(0.25, deliver_pushed_mail)
+            timer.daemon = True
+            timer.start()
         return {"threads": [t for t in THREADS if t["folder"] == folder]}
     if path.startswith("/api/threads/"):
         found = [t for t in THREADS if t["id"] == path.rsplit("/", 1)[1]]
@@ -358,9 +446,9 @@ def answer(path, query):
     if path == "/api/labels":
         return {"labels": labels_listed()}
     if path == "/api/screener":
-        return {"senders": [{"email": "deals@brightline.example", "name": "Brightline Offers", "thread_count": 1, "last_thread_id": "t8", "last_subject": "You have been selected", "last_at": NOW - 40 * HOUR}]}
+        return {"senders": SCREENER}
     if path == "/api/counts":
-        return {"screener": 1, "inbox": 5, "inbox_unread": 2}
+        return current_counts()
     if path == "/api/identities":
         return {"identities": [ME, address("Robin Vale", "billing@example.org")], "default": ME}
     if path == "/api/users":
@@ -391,7 +479,81 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         url = urlparse(self.path)
+        if url.path == "/api/watch":
+            return self.serve_watch()
         self.reply(answer(url.path, parse_qs(url.query)))
+
+    def serve_watch(self):
+        if down:
+            return self.reply(DOWN)
+        if old:
+            return self.reply(None)
+        key = self.headers.get("Sec-WebSocket-Key")
+        if not key or self.headers.get("Upgrade", "").lower() != "websocket":
+            return self.reply({"error": "upgrade required"}, 426)
+        accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
+        self.wfile.write(
+            f"HTTP/1.1 101 Switching Protocols\r\n"
+            f"Upgrade: websocket\r\n"
+            f"Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Accept: {accept}\r\n\r\n".encode()
+        )
+        self.wfile.flush()
+        self.close_connection = True
+        lock = threading.Lock()
+        entry = (self.connection, lock)
+        with watchers_lock:
+            watchers.append(entry)
+        try:
+            while True:
+                head = self._recv_exact(2)
+                if not head:
+                    break
+                opcode = head[0] & 0x0F
+                masked = bool(head[1] & 0x80)
+                length = head[1] & 0x7F
+                if length == 126:
+                    ext = self._recv_exact(2)
+                    if not ext:
+                        break
+                    length = struct.unpack("!H", ext)[0]
+                elif length == 127:
+                    ext = self._recv_exact(8)
+                    if not ext:
+                        break
+                    length = struct.unpack("!Q", ext)[0]
+                mask = self._recv_exact(4) if masked else None
+                if masked and not mask:
+                    break
+                payload = self._recv_exact(length) if length else b""
+                if length and not payload:
+                    break
+                if mask:
+                    payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+                if opcode == 0x8:
+                    with lock:
+                        self.connection.sendall(ws_frame(0x8, b""))
+                    break
+                if opcode == 0x9:
+                    with lock:
+                        self.connection.sendall(ws_frame(0xA, payload))
+        except OSError:
+            pass
+        finally:
+            with watchers_lock:
+                if entry in watchers:
+                    watchers.remove(entry)
+
+    def _recv_exact(self, n):
+        chunks = []
+        remaining = n
+        while remaining > 0:
+            chunk = self.connection.recv(remaining)
+            if not chunk:
+                return None
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
 
     def write(self):
         sent = self.rfile.read(int(self.headers.get("Content-Length") or 0))
@@ -419,7 +581,11 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+
+server = Server(("127.0.0.1", 0), Handler)
 with open(sys.argv[1], "w") as port_file:
     port_file.write(str(server.server_address[1]))
 server.serve_forever()

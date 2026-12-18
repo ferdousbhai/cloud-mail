@@ -1,5 +1,5 @@
 pub use cloudmail_api::text::{format_addresses, quote, reply_subject, split_addresses, unused_path};
-use gtk::{gio, glib};
+use gtk::{gio, glib, prelude::*};
 
 /// Runs `work` on a worker thread and hands its result to `done` on the GTK main loop.
 pub fn run<T, E, W, D>(work: W, done: D)
@@ -133,16 +133,29 @@ pub fn parse_mailto(uri: &str) -> Draft {
     draft
 }
 
-pub fn notify(title: &str, body: &str) {
-    // Notification daemons read the body as Pango markup; `--` keeps a subject like "-20% off"
-    // from being taken for an option.
-    let title = title.to_string();
-    let body = escape_html(body);
-    std::thread::spawn(move || {
-        let _ = std::process::Command::new("notify-send")
-            .args(["-a", "Cloudmail", "-i", crate::NAME, "--", &title, &body])
-            .status();
-    });
+/// Builds a native desktop notification with Cloudmail's icon and an optional click-to-open target link.
+pub fn build_notification(title: &str, body: &str, link: Option<&str>) -> gio::Notification {
+    let notification = gio::Notification::new(title);
+    if !body.is_empty() {
+        notification.set_body(Some(body));
+    }
+    notification.set_icon(&gio::ThemedIcon::new(crate::NAME));
+    if let Some(link) = link {
+        notification.set_default_action_and_target_value("app.open-link", Some(&link.to_variant()));
+    }
+    notification
+}
+
+/// Sends a desktop notification through `GApplication` (no `notify-send` fork). Quietly skips when no
+/// registered application or session D-Bus connection is active (such as headless Broadway QA runs).
+pub fn notify(title: &str, body: &str, link: Option<&str>) {
+    let Some(app) = gio::Application::default() else {
+        return;
+    };
+    if !app.is_registered() || app.dbus_connection().is_none() {
+        return;
+    }
+    app.send_notification(None, &build_notification(title, body, link));
 }
 
 pub fn open_uri(uri: &str) {
@@ -233,5 +246,13 @@ mod tests {
         assert_eq!(d.cc, "x@y.z");
         assert_eq!(d.bcc, "w@y.z");
         assert_eq!(d.body, "Hi you");
+    }
+
+    #[test]
+    fn builds_gio_notifications_and_skips_safely_without_bus() {
+        let _n1 = build_notification("Sam", "Lunch?", Some("cloudmail:thread/t_1"));
+        let _n2 = build_notification("3 new emails", "", None);
+        // Must be a clean no-op without an active GApplication / D-Bus session.
+        notify("Sam", "Lunch?", Some("cloudmail:thread/t_1"));
     }
 }

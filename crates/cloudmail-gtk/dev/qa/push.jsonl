@@ -1,0 +1,41 @@
+# Lazy WebKitGTK + single /api/boot + live /api/watch WebSocket push updating the Inbox and local SQLite cache.
+
+# At cold launch (booted via GET /api/boot), the Inbox renders without creating WebKitGTK's WebView yet.
+{"do":"wait","role":"label","name":"5 conversations · 2 unread"}
+{"do":"wait","role":"list-item","name":"Trail map for Saturday","visible":true,"selected":false}
+{"do":"wait","name":"message-webview","visible":false}
+
+# Arm a live /api/watch WebSocket push on the stand-in worker, then return to the Inbox and sit idle.
+{"do":"key","keys":"slash"}
+{"do":"type","text":"worker push"}
+{"do":"key","keys":"Return"}
+{"do":"wait","role":"label","name":"No matches.","visible":true}
+{"do":"key","keys":"Escape"}
+{"do":"wait","role":"list-item","name":"Trail map for Saturday","visible":true}
+
+# Without polling or user input, /api/watch delivers the new message, updating the list, subtitle, and title live.
+{"do":"wait","role":"list-item","name":"Live arrival over push","visible":true}
+{"do":"wait","role":"label","name":"6 conversations · 3 unread"}
+{"do":"wait","role":"window","name":"Cloudmail (3)","visible":true}
+{"do":"wait","name":"message-webview","visible":false}
+
+# Taking the worker down and switching away and back proves /api/watch persisted the new thread to the 0600 SQLite cache.
+{"do":"key","keys":"slash"}
+{"do":"type","text":"worker down"}
+{"do":"key","keys":"Return"}
+{"do":"wait","role":"label","name":"No matches.","visible":true}
+{"do":"key","keys":"Escape"}
+{"do":"wait","role":"list-item","name":"Live arrival over push","visible":true}
+{"do":"key","keys":"slash"}
+{"do":"type","text":"worker up"}
+{"do":"key","keys":"Return"}
+{"do":"wait","role":"label","name":"No matches.","visible":true}
+{"do":"key","keys":"Escape"}
+{"do":"wait","role":"list-item","name":"Live arrival over push","visible":true}
+
+# Opening the pushed thread lazily creates WebKitGTK's WebView for the first time and marks it read.
+{"do":"key","keys":"j"}
+{"do":"wait","role":"list-item","name":"Live arrival over push","selected":true}
+{"do":"wait","name":"message-webview","visible":true}
+{"do":"wait","role":"label","name":"6 conversations · 2 unread"}
+{"do":"quit"}

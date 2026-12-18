@@ -153,3 +153,61 @@ test("mutations hand watcher notifications to ctx.waitUntil instead of blocking 
   releaseNotify();
   await Promise.all(pending);
 });
+
+test("GET /api/boot collapses startup data into one user-scoped private no-store response", async () => {
+  const sara = await inviteSara();
+  await deliver(ME, "Ann <ann@example.net>", "Owner unread");
+  await deliver(ME, "New <new@example.net>", "Owner screener");
+  await deliver(SARA, "Bob <bob@example.net>", "Sara screener");
+  expect((await api(OWNER_TOKEN, "POST", "/api/senders/ann%40example.net", { status: "approved" })).status).toBe(200);
+  await deliver(ME, "Ann <ann@example.net>", "Owner read");
+  const ownerInbox = (await api<{ threads: { id: string; subject: string }[] }>(OWNER_TOKEN, "GET", "/api/threads?folder=inbox")).body.threads;
+  const readThread = ownerInbox.find((t) => t.subject === "Owner read")!;
+  await api(OWNER_TOKEN, "POST", `/api/threads/${readThread.id}/read`, { unread: false });
+  await api(OWNER_TOKEN, "POST", "/api/labels", { name: "Work", color: "#1d76db" });
+  const unreadThread = ownerInbox.find((t) => t.subject === "Owner unread")!;
+  await api(OWNER_TOKEN, "POST", `/api/threads/${unreadThread.id}/labels`, { add: ["Work"] });
+
+  // Unauthenticated callers are rejected.
+  expect((await request(env, "", "GET", "/api/boot")).status).toBe(401);
+  expect((await request(env, OWNER_TOKEN, "GET", "/api/boot?folder=bogus")).status).toBe(400);
+
+  const ownerRes = await request(env, OWNER_TOKEN, "GET", "/api/boot?folder=inbox&limit=50");
+  expect(ownerRes.status).toBe(200);
+  expect(ownerRes.headers.get("cache-control")).toBe("private, no-store");
+  const ownerBoot = (await ownerRes.json()) as {
+    user: { name: string; role: string };
+    identities: { email: string }[];
+    default_identity: { email: string } | null;
+    counts: { screener: number; inbox: number; inbox_unread: number };
+    labels: { name: string }[];
+    screener: { email: string }[];
+    threads: { id: string; subject: string; unread: boolean; labels: { name: string }[] }[];
+  };
+  expect(ownerBoot.user).toEqual({ name: "owner", role: "admin" });
+  expect(ownerBoot.identities.map((i) => i.email)).toEqual([ME]);
+  expect(ownerBoot.default_identity?.email).toBe(ME);
+  expect(ownerBoot.counts).toEqual({ screener: 1, inbox: 2, inbox_unread: 1 });
+  expect(ownerBoot.labels.map((l) => l.name)).toEqual(["Work"]);
+  expect(ownerBoot.screener.map((s) => s.email)).toEqual(["new@example.net"]);
+  expect(ownerBoot.threads).toHaveLength(2);
+  expect(ownerBoot.threads.find((t) => t.id === unreadThread.id)?.labels.map((l) => l.name)).toEqual(["Work"]);
+
+  // unread=1 filters the returned threads while preserving counts and screener (used by `cloudmail bar`).
+  const unreadOnly = (await api<{ threads: { subject: string }[]; screener: { email: string }[] }>(
+    OWNER_TOKEN,
+    "GET",
+    "/api/boot?folder=inbox&unread=1&limit=100",
+  )).body;
+  expect(unreadOnly.threads.map((t) => t.subject)).toEqual(["Owner unread"]);
+  expect(unreadOnly.screener.map((s) => s.email)).toEqual(["new@example.net"]);
+
+  // Strict user_id isolation: Sara sees only her own mailbox, counts, labels, screener, and threads.
+  const saraBoot = (await api<typeof ownerBoot>(sara, "GET", "/api/boot?folder=inbox")).body;
+  expect(saraBoot.user).toEqual({ name: "sara", role: "user" });
+  expect(saraBoot.identities.map((i) => i.email)).toEqual([SARA]);
+  expect(saraBoot.counts).toEqual({ screener: 1, inbox: 0, inbox_unread: 0 });
+  expect(saraBoot.labels).toEqual([]);
+  expect(saraBoot.screener.map((s) => s.email)).toEqual(["bob@example.net"]);
+  expect(saraBoot.threads).toEqual([]);
+});

@@ -9,6 +9,7 @@ const HOUR = 3_600_000;
 
 let db: Database;
 let env: Env;
+let ns: ReturnType<typeof watchers>;
 let sent: Record<string, unknown>[];
 let waits: Promise<unknown>[];
 const ctx = { waitUntil: (p: Promise<unknown>) => void waits.push(p), passThroughOnException() {} } as unknown as ExecutionContext;
@@ -19,10 +20,11 @@ beforeEach(() => {
   addMailbox(db, ME, { name: "Me" });
   sent = [];
   waits = [];
+  ns = watchers();
   env = {
     DB: d1(db),
     BUCKET: r2(),
-    WATCHERS: watchers(),
+    WATCHERS: ns,
     API_TOKEN: OWNER_TOKEN,
     EMAIL: {
       send: async (m: Record<string, unknown>) => {
@@ -31,6 +33,7 @@ beforeEach(() => {
       },
     },
   } as unknown as Env;
+  ns.bindEnv(env);
 });
 
 async function api<T = Record<string, unknown>>(token: string, method: string, path: string, body?: unknown) {
@@ -138,7 +141,7 @@ test("a draft over the limit stays a draft; one sent when its undo window closes
     ctx,
   );
   expect(scheduled.status).toBe(200);
-  await Promise.all(waits);
+  await ns.runDueAlarms(Date.now() + 1000);
   const state = (await api<{ state: string; error: string }>(OWNER_TOKEN, "GET", `/api/drafts/${draft.id}/schedule`)).body;
   expect(state.state).toBe("failed");
   expect(state.error).toMatch(/^sending limit reached: you have sent 1 message in the last hour, and your limit is 1; you can send again in 60 minutes$/);

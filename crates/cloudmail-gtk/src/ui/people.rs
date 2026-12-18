@@ -40,7 +40,7 @@ fn state(u: &User) -> String {
 }
 
 pub fn show(ui: &Rc<Ui>) {
-    let Some(client) = ui.client.clone() else { return };
+    let Some(client) = ui.client() else { return };
     let (window, root, heading) = tool_window(ui, "people", 620);
     bind_title(&window, "People");
     omui::i18n::bind_label(&heading, "People on your worker");

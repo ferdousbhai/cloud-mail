@@ -240,6 +240,14 @@ pub const EXAMPLES: &[(&str, &[&str])] = &[
             "cloudmail watch --json | while read -r line; do echo \"$line\" | jq .thread.subject; done",
         ],
     ),
+    (
+        "bar",
+        &[
+            "cloudmail bar",
+            "cloudmail bar --json",
+            "cloudmail bar --limit 100 --json",
+        ],
+    ),
     ("mailbox", &["cloudmail mailbox list"]),
     (
         "mailbox list",
@@ -444,6 +452,10 @@ pub const GROUPS: &[(&str, &[(&str, &str)])] = &[
             ("attachment", "List and save files from a thread"),
             ("raw", "Download a message's original .eml"),
             ("watch", "Stream new and updated threads as they arrive"),
+            (
+                "bar",
+                "Fetch unread Inbox threads and waiting Screener senders in one call",
+            ),
         ],
     ),
     (

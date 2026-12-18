@@ -5,7 +5,7 @@
  * script, under a nonce-based Content-Security-Policy; nothing comes from anywhere else.
  */
 import { handleApi } from "./api";
-import { sendOverdue, webBoot } from "./extras";
+import { webBoot } from "./extras";
 import { handleAuth, sessionFor, signInConfig, signInPage } from "./signin";
 import { error, isWebRequest, json, webSettings } from "./util";
 import { openWatcher } from "./watchers";
@@ -175,9 +175,7 @@ export async function handleWeb(req: Request, env: Env, ctx?: ExecutionContext):
     return withHeaders(json({ user: { name: caller.name }, signed_in_with: session.provider, email: session.provider === "google" ? session.identity : null }));
   }
 
-  // Undo send hands a draft to a timer; this is the net under a timer the platform stopped.
-  ctx?.waitUntil(sendOverdue(env, caller).catch((err) => console.error("overdue sends", err)));
-  if (path === "/api/web/boot" && req.method === "GET") return withHeaders(await webBoot(env, caller, url));
+  if (path === "/api/web/boot" && req.method === "GET") return withHeaders(await webBoot(env, caller, url, ctx));
   return withHeaders(await handleApi(req, env, ctx, caller));
 }
 

@@ -20,11 +20,12 @@ import { type Label, LABELLED, listLabelsStmt, withLabels } from "./labels";
 import { CLIENT_ID_RE, signInConfig } from "./signin";
 import { findUser, type Caller, OWNER } from "./users";
 import { error, json, normalizeEmail, textToHtml } from "./util";
+import { scheduleDraftSend, scheduleSyncSendAlarm } from "./watchers";
 
 const VIEWS = ["inbox", "reply_later", "set_aside", "snoozed"] as const;
 type View = (typeof VIEWS)[number];
 
-/** The longest an undo-send window may be: a Worker may finish work for 30 s after it has answered. */
+/** The longest an undo-send window may be. */
 export const MAX_SEND_DELAY_S = 30;
 
 interface PileRow extends ThreadRow {
@@ -93,19 +94,36 @@ function viewCountsStmt(env: Env, userId: string, now: number) {
        (SELECT COUNT(*) FROM threads t WHERE t.user_id = ?2 AND t.folder != 'blocked' AND ${SNOOZED}) AS snoozed,
        (SELECT COUNT(*) FROM senders s WHERE s.user_id = ?2 AND s.status != 'blocked'
           AND EXISTS (SELECT 1 FROM threads t2 WHERE t2.user_id = ?2 AND t2.sender_email = s.email AND t2.folder = 'screener')) AS screener,
-       (SELECT COUNT(*) FROM drafts WHERE user_id = ?2) AS drafts`,
+       (SELECT COUNT(*) FROM drafts WHERE user_id = ?2) AS drafts,
+       (SELECT 1 FROM drafts WHERE user_id = ?2 AND send_at > 0 AND send_at <= ?1 - 5000 LIMIT 1) AS has_overdue_send`,
   ).bind(now, userId);
 }
 
-async function viewCounts(env: Env, u: Caller): Promise<Response> {
-  return json({ counts: await viewCountsStmt(env, u.id, Date.now()).first() });
+/** Strips the internal overdue-send sentinel from `viewCountsStmt` and drains any legacy overdue drafts when set. */
+function unpackCounts(
+  env: Env,
+  u: Caller,
+  row: Record<string, number | null> | null | undefined,
+  ctx?: ExecutionContext,
+): Record<string, number> {
+  const { has_overdue_send, ...counts } = row ?? {};
+  if (has_overdue_send) {
+    const p = sendOverdue(env, u, ctx).catch((err) => console.error("overdue sends", err));
+    if (ctx) ctx.waitUntil(p);
+  }
+  return counts as Record<string, number>;
+}
+
+async function viewCounts(env: Env, u: Caller, ctx?: ExecutionContext): Promise<Response> {
+  const row = await viewCountsStmt(env, u.id, Date.now()).first<Record<string, number | null>>();
+  return json({ counts: unpackCounts(env, u, row, ctx) });
 }
 
 /**
  * Initial data for the web client in one request and one D1 batch: user name, sending identities,
  * sidebar counts, labels, and the initial view's list. Scoped strictly to `u.id`.
  */
-export async function webBoot(env: Env, u: Caller, url: URL): Promise<Response> {
+export async function webBoot(env: Env, u: Caller, url: URL, ctx?: ExecutionContext): Promise<Response> {
   const view = url.searchParams.get("view") ?? "inbox";
   const label = url.searchParams.get("label") ?? "";
   const limit = Math.max(1, Math.min(Math.trunc(Number(url.searchParams.get("limit"))) || 50, MAX_PAGE_LIMIT));
@@ -161,7 +179,7 @@ export async function webBoot(env: Env, u: Caller, url: URL): Promise<Response> 
 
   const res = await env.DB.batch(stmts);
   const identities = res[0].results as { name: string; email: string }[];
-  const counts = (res[1].results[0] ?? {}) as Record<string, number>;
+  const counts = unpackCounts(env, u, res[1].results[0] as Record<string, number | null> | undefined, ctx);
   const userLabels = res[2].results as (Label & { threads: number; unread: number })[];
 
   const out: Record<string, unknown> = {
@@ -295,14 +313,14 @@ async function preview(env: Env, u: Caller, id: string): Promise<Response> {
 // ---------- undo send ----------
 
 /** Sends a draft whose time has come, once: whoever takes it from waiting sends it. */
-export async function sendIfDue(env: Env, u: Caller, id: string): Promise<void> {
+export async function sendIfDue(env: Env, u: Caller, id: string, ctx?: ExecutionContext): Promise<void> {
   const taken = await env.DB.prepare("UPDATE drafts SET send_at = -1, send_error = NULL WHERE id = ? AND user_id = ? AND send_at > 0 AND send_at <= ?")
     .bind(id, u.id, Date.now())
     .run();
   if (!taken.meta.changes) return;
   let res: Response;
   try {
-    res = await sendTaken(env, u, id);
+    res = await sendTaken(env, u, id, ctx);
   } catch (err) {
     res = error(`send failed: ${String(err)}`, 500);
   }
@@ -313,12 +331,27 @@ export async function sendIfDue(env: Env, u: Caller, id: string): Promise<void> 
   await env.DB.prepare("UPDATE drafts SET send_at = NULL, send_error = ? WHERE id = ? AND user_id = ?").bind(why, id, u.id).run();
 }
 
-/** Sends the caller's drafts whose time has passed and that nothing sent: the net under a Worker stopped early. */
-export async function sendOverdue(env: Env, u: Caller): Promise<void> {
-  const due = await env.DB.prepare("SELECT id FROM drafts WHERE user_id = ? AND send_at > 0 AND send_at <= ?")
+/**
+ * Sends every due scheduled draft for `u` (called by `Watchers.alarm()`), returning the earliest remaining
+ * future `send_at` timestamp (or `null` when none remain) so the Durable Object can re-arm its alarm.
+ */
+export async function sendDueDrafts(env: Env, u: Caller, ctx?: ExecutionContext): Promise<number | null> {
+  const due = await env.DB.prepare("SELECT id FROM drafts WHERE user_id = ? AND send_at > 0 AND send_at <= ? ORDER BY send_at ASC")
+    .bind(u.id, Date.now())
+    .all<{ id: string }>();
+  for (const d of due.results) await sendIfDue(env, u, d.id, ctx);
+  const next = await env.DB.prepare("SELECT MIN(send_at) AS next FROM drafts WHERE user_id = ? AND send_at > 0")
+    .bind(u.id)
+    .first<{ next: number | null }>();
+  return next?.next ?? null;
+}
+
+/** Fallback drain for any legacy overdue drafts scheduled before Durable Object alarms (or a missed alarm). */
+export async function sendOverdue(env: Env, u: Caller, ctx?: ExecutionContext): Promise<void> {
+  const due = await env.DB.prepare("SELECT id FROM drafts WHERE user_id = ? AND send_at > 0 AND send_at <= ? ORDER BY send_at ASC")
     .bind(u.id, Date.now() - 5000)
     .all<{ id: string }>();
-  for (const d of due.results) await sendIfDue(env, u, d.id);
+  for (const d of due.results) await sendIfDue(env, u, d.id, ctx);
 }
 
 async function schedule(env: Env, u: Caller, req: Request, id: string, ctx: ExecutionContext | undefined): Promise<Response> {
@@ -328,6 +361,10 @@ async function schedule(env: Env, u: Caller, req: Request, id: string, ctx: Exec
   if (req.method === "GET") {
     // Gone is sent: a sent draft is removed.
     if (!row) return json({ state: "sent" });
+    if (row.send_at && row.send_at > 0 && row.send_at <= Date.now() - 5000) {
+      const drain = sendIfDue(env, u, id, ctx).catch((err) => console.error("overdue send", err));
+      if (ctx) ctx.waitUntil(drain);
+    }
     // Taken for sending with an error: it may have gone, and is not sent again (sendTaken in drafts.ts).
     const state = row.send_at === -1 ? (row.send_error ? "failed" : "sending") : row.send_at ? "scheduled" : row.send_error ? "failed" : "draft";
     return json({ state, send_at: row.send_at && row.send_at > 0 ? row.send_at : null, error: row.send_error });
@@ -336,10 +373,12 @@ async function schedule(env: Env, u: Caller, req: Request, id: string, ctx: Exec
   if (req.method === "DELETE") {
     // Undo: back to a draft, if it has not started going.
     const res = await env.DB.prepare("UPDATE drafts SET send_at = NULL WHERE id = ? AND user_id = ? AND send_at > 0").bind(id, u.id).run();
-    return res.meta.changes ? json({ ok: true }) : error("too late: it is already being sent", 409);
+    if (!res.meta.changes) return error("too late: it is already being sent", 409);
+    if (env.WATCHERS) await scheduleSyncSendAlarm(env, u.id, ctx);
+    return json({ ok: true });
   }
   if (req.method !== "POST") return error("method not allowed", 405);
-  if (!ctx) return error("scheduled sending needs the Worker's context", 500);
+  if (!env.WATCHERS) return error("scheduled sending needs the Watchers Durable Object", 500);
   const body = await readJson<{ delay?: unknown }>(req);
   const delay = Number(body?.delay ?? 10);
   if (!Number.isFinite(delay) || delay < 0 || delay > MAX_SEND_DELAY_S) return error(`delay must be 0 to ${MAX_SEND_DELAY_S} seconds`);
@@ -350,12 +389,14 @@ async function schedule(env: Env, u: Caller, req: Request, id: string, ctx: Exec
     .bind(at, id, u.id)
     .run();
   if (!set.meta.changes) return error("it is already being sent", 409);
-  ctx.waitUntil(
-    (async () => {
-      await new Promise((r) => setTimeout(r, Math.max(0, at - Date.now())));
-      await sendIfDue(env, u, id);
-    })(),
-  );
+  try {
+    await scheduleDraftSend(env, u.id, at);
+  } catch (err) {
+    // Never leave a draft marked scheduled without an armed Durable Object alarm.
+    await env.DB.prepare("UPDATE drafts SET send_at = NULL WHERE id = ? AND user_id = ? AND send_at = ?").bind(id, u.id, at).run().catch(() => {});
+    console.error("could not arm undo-send alarm", err);
+    return error("could not schedule send", 503);
+  }
   return json({ ok: true, send_at: at });
 }
 
@@ -434,7 +475,7 @@ export async function extras(env: Env, u: Caller, req: Request, url: URL, ctx?: 
   const method = req.method;
   let m: RegExpMatchArray | null;
 
-  if (method === "GET" && path === "/api/views") return viewCounts(env, u);
+  if (method === "GET" && path === "/api/views") return viewCounts(env, u, ctx);
   if (method === "GET" && (m = path.match(/^\/api\/views\/(\w+)$/))) {
     return (VIEWS as readonly string[]).includes(m[1]) ? listView(env, u, m[1] as View, url) : error(`view must be one of: ${VIEWS.join(", ")}`, 404);
   }

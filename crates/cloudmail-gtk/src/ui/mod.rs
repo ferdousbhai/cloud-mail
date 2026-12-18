@@ -14,13 +14,17 @@ use omui::tr;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use webkit6::prelude::*;
 
-use crate::api::{Client, Draft as Saved, Identities, Label, PendingSender, SearchQuery, ThreadDetail, ThreadSummary};
+use crate::api::push::{PushEvent, PushStop, spawn_watcher};
+use crate::api::{
+    Boot, Client, Draft as Saved, Identities, Label, PendingSender, SearchQuery, ThreadDetail, ThreadSummary,
+};
 use crate::cache::LocalCache;
-use crate::config::{self, Config};
+use crate::config::{self, Config, FastConfig};
 use crate::util::{self, Draft};
 
 const PAGE: u32 = 50;
@@ -30,6 +34,22 @@ const THREAD_CACHE_CAP: usize = 48;
 /// so holding j/k through a list doesn't flood the worker with cancelled fetches.
 const OPEN_RAPID_WINDOW: Duration = Duration::from_millis(120);
 const OPEN_COALESCE_DELAY: Duration = Duration::from_millis(50);
+/// Coalesces bursts of `/api/watch` push notices into one single-request sync.
+const PUSH_DEBOUNCE: Duration = Duration::from_millis(150);
+
+static NEXT_UI_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    /// Main-thread registry of open windows for waking `Ui` from background `/api/watch` threads via `MainContext::invoke`.
+    static PUSH_TARGETS: RefCell<HashMap<u64, std::rc::Weak<Ui>>> = RefCell::new(HashMap::new());
+}
+
+enum PendingLaunch {
+    Screener,
+    Thread(String),
+    Draft(String),
+    Mailto(String),
+}
 
 /// How long an archive or a delete can be taken back from its toast.
 const UNDO_SECONDS: u32 = 6;
@@ -260,9 +280,14 @@ struct RenderKey {
 }
 
 pub struct Ui {
+    id: u64,
     pub window: gtk::ApplicationWindow,
-    pub client: Option<Client>,
+    client: RefCell<Option<Client>>,
     api_url: Option<String>,
+    /// True while Secret Service keyring lookup is running asynchronously after `window.present()`.
+    keyring_pending: Cell<bool>,
+    /// Startup links/actions requested before async keyring loading finished.
+    pending_launches: RefCell<Vec<PendingLaunch>>,
     /// Private local SQLite cache (`$XDG_CACHE_HOME/cloudmail/cache.db`, `0600`). On by default; `None` when disabled.
     local_cache: RefCell<Option<Arc<Mutex<LocalCache>>>>,
     backfilled: Cell<bool>,
@@ -275,10 +300,14 @@ pub struct Ui {
     trouble: gtk::Label,
     /// Deletes waiting out their undo toast; the window closing sends them.
     deleting: RefCell<Vec<Rc<Deleting>>>,
-    /// How often mail is checked for while the window is active, the timer that does it, and when it last was.
-    poll_seconds: u32,
+    /// How often mail is checked for while the window is active (fallback when `/api/watch` is offline/unsupported).
+    poll_seconds: Cell<u32>,
     poll_timer: RefCell<Option<glib::SourceId>>,
     last_poll: Cell<Option<Instant>>,
+    /// Real-time `/api/watch` WebSocket push state; suppresses 60s idle polling & focus refreshes while live.
+    push_live: Cell<bool>,
+    push_stop: RefCell<Option<PushStop>>,
+    push_debounce: RefCell<Option<glib::SourceId>>,
     /// Open compose windows, so closing the main window goes through their discard prompts.
     pub composes: RefCell<Vec<glib::WeakRef<gtk::Window>>>,
     /// The drafts open in a compose window, by ID, so that opening one again shows its window.
@@ -329,7 +358,10 @@ pub struct Ui {
     /// The worker's counts as last heard, for the badges and the window's title to be written again from.
     counts: RefCell<crate::api::Counts>,
     wide_only: Vec<gtk::Widget>,
+    root: gtk::Box,
     sidebar: gtk::Box,
+    people_btn: gtk::Button,
+    settings_btn: gtk::Button,
     paned: gtk::Paned,
     compact: Cell<Option<bool>>,
     thread_store: gio::ListStore,
@@ -350,6 +382,7 @@ pub struct Ui {
     /// The window's overlay, for toasts and the delete question.
     pub shell: Rc<omui::Shell>,
     search: gtk::SearchEntry,
+    reader: gtk::Box,
     reader_stack: gtk::Stack,
     reader_subject: gtk::Label,
     archive_btn: gtk::Button,
@@ -357,7 +390,8 @@ pub struct Ui {
     star_btn: gtk::Button,
     unstar_btn: gtk::Button,
     forward_all_btn: gtk::Button,
-    webview: webkit6::WebView,
+    /// Lazily created on first thread open so cold start and idle browsing spawn zero WebKitGTK processes.
+    webview: RefCell<Option<webkit6::WebView>>,
     /// The window's single keys, which do nothing while the search field has the keyboard.
     pub keys: omui::Keys,
     /// Where an attachment is chosen: the desktop portal's dialog, or a stand-in in tests and scripted QA.
@@ -516,7 +550,56 @@ pub(super) fn keep_until_closed<T: 'static>(window: &gtk::Window, state: &Rc<T>)
 }
 
 impl Ui {
-    pub fn new(app: &gtk::Application, config: Result<Config, crate::api::Error>) -> Rc<Self> {
+    pub fn client(&self) -> Option<Client> {
+        self.client.borrow().clone()
+    }
+
+    pub fn has_client(&self) -> bool {
+        self.client.borrow().is_some()
+    }
+
+    fn can_browse(&self) -> bool {
+        self.has_client() || self.keyring_pending.get()
+    }
+
+    pub fn new(app: &gtk::Application, fast: Result<FastConfig, crate::api::Error>) -> Rc<Self> {
+        let (api_url, initial_client, keyring_pending, needs_legacy_migration, poll_seconds, cache_enabled, setup_err) =
+            match fast {
+                Ok(f) => match f.api_url {
+                    Some(url) => {
+                        let initial = f.env_token.map(|token| {
+                            Client::new(&Config {
+                                api_url: url.clone(),
+                                api_token: token,
+                                poll_seconds: f.poll_seconds,
+                                local_cache: f.local_cache,
+                            })
+                        });
+                        let pending = initial.is_none();
+                        let migrate = initial.is_some() && f.has_legacy_token;
+                        (
+                            Some(url),
+                            initial,
+                            pending,
+                            migrate,
+                            f.poll_seconds,
+                            f.local_cache,
+                            None,
+                        )
+                    }
+                    None => (
+                        None,
+                        None,
+                        false,
+                        false,
+                        f.poll_seconds,
+                        f.local_cache,
+                        Some(config::unconfigured_error(false)),
+                    ),
+                },
+                Err(e) => (None, None, false, false, config::DEFAULT_POLL_SECONDS, true, Some(e)),
+            };
+
         let window = gtk::ApplicationWindow::builder()
             .application(app)
             .title("Cloudmail")
@@ -612,7 +695,7 @@ impl Ui {
         let (settings_btn, settings_label) = sidebar_button(name::SETTINGS, &mut wide_only);
         omui::i18n::bind_label(&settings_label, "Settings");
         omui::i18n::bind_tooltip(&settings_btn, "Settings");
-        settings_btn.set_visible(config.is_ok());
+        settings_btn.set_visible(setup_err.is_none());
         sidebar.append(&settings_btn);
         let hint = gtk::Label::builder().xalign(0.0).build();
         omui::i18n::bind_label(&hint, "? all shortcuts");
@@ -797,19 +880,8 @@ impl Ui {
         }
         bar.append(&more_btn);
         reader.append(&bar);
-
-        let settings = webkit6::Settings::new();
-        settings.set_enable_javascript(false);
-        settings.set_enable_javascript_markup(false);
-        settings.set_enable_developer_extras(false);
-        settings.set_enable_back_forward_navigation_gestures(false);
-        let webview = webkit6::WebView::builder()
-            .network_session(&webkit6::NetworkSession::new_ephemeral())
-            .settings(&settings)
-            .vexpand(true)
-            .hexpand(true)
-            .build();
-        reader.append(&webview);
+        // WebKitGTK (`webkit6::WebView`) is constructed lazily in `ensure_webview` on the first thread open,
+        // avoiding WebKitWebProcess/WebKitNetworkProcess/EGL initialization during cold start and idle browsing.
 
         let placeholder = Rc::new(omui::EmptyState::new(Some(name::MAIL), "", None));
         let write_placeholder = {
@@ -838,30 +910,28 @@ impl Ui {
 
         let root = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         root.append(&sidebar);
-        match &config {
-            Ok(_) => root.append(&paned),
-            Err(e) => root.append(&setup_page(e)),
+        match &setup_err {
+            None => root.append(&paned),
+            Some(e) => root.append(&setup_page(e)),
         }
         let shell = omui::Shell::new(&window, &root);
         let keys = omui::Keys::new(&window);
         // A QA script answers the portal's requests itself, with files or a failure (omui's `picker` command).
         let picker: Rc<dyn omui::FilePicker> = Rc::new(omui::PortalFilePicker::new());
 
-        let poll_seconds = config
-            .as_ref()
-            .map(|c| c.poll_seconds)
-            .unwrap_or(config::DEFAULT_POLL_SECONDS);
-        let api_url = config.as_ref().ok().map(|c| c.api_url.clone());
-        let local_cache = config
-            .as_ref()
-            .ok()
-            .filter(|c| c.local_cache)
-            .and_then(|c| LocalCache::open(&c.api_url).ok())
+        let local_cache = api_url
+            .as_deref()
+            .filter(|_| cache_enabled)
+            .and_then(|url| LocalCache::open(url).ok())
             .map(|c| Arc::new(Mutex::new(c)));
+        let id = NEXT_UI_ID.fetch_add(1, Ordering::Relaxed);
         let ui = Rc::new(Self {
+            id,
             window,
-            client: config.as_ref().ok().map(Client::new),
+            client: RefCell::new(initial_client),
             api_url,
+            keyring_pending: Cell::new(keyring_pending),
+            pending_launches: RefCell::new(Vec::new()),
             local_cache: RefCell::new(local_cache),
             backfilled: Cell::new(false),
             identities: RefCell::new(None),
@@ -870,9 +940,12 @@ impl Ui {
             troubles: RefCell::new(BTreeMap::new()),
             trouble,
             deleting: RefCell::new(Vec::new()),
-            poll_seconds,
+            poll_seconds: Cell::new(poll_seconds),
             poll_timer: RefCell::new(None),
             last_poll: Cell::new(None),
+            push_live: Cell::new(false),
+            push_stop: RefCell::new(None),
+            push_debounce: RefCell::new(None),
             composes: RefCell::new(Vec::new()),
             draft_windows: Default::default(),
             draft_opening: Default::default(),
@@ -906,7 +979,10 @@ impl Ui {
             badges,
             counts: RefCell::new(Default::default()),
             wide_only,
+            root,
             sidebar,
+            people_btn: people_btn.clone(),
+            settings_btn: settings_btn.clone(),
             paned,
             compact: Cell::new(None),
             thread_store,
@@ -923,6 +999,7 @@ impl Ui {
             subtitle,
             shell,
             search,
+            reader,
             reader_stack,
             reader_subject,
             archive_btn,
@@ -930,11 +1007,11 @@ impl Ui {
             star_btn,
             unstar_btn,
             forward_all_btn,
-            webview,
+            webview: RefCell::new(None),
             keys,
             picker,
         });
-        ui.apply_webview_background();
+        PUSH_TARGETS.with(|m| m.borrow_mut().insert(id, Rc::downgrade(&ui)));
         // GTK4 has no resize signal on windows. The window is given its size in its surface's `layout` signal, which
         // runs only in a frame that lays the window out (a tiling resize among them), so a handler connected after
         // GTK's reads the new width there. A tick callback did this before, and kept the frame clock running, the
@@ -1132,14 +1209,6 @@ impl Ui {
             move |_| ui.load_images()
         ));
 
-        ui.webview.connect_decide_policy(clone!(
-            #[weak]
-            ui,
-            #[upgrade_or]
-            false,
-            move |_, decision, kind| ui.decide_policy(decision, kind)
-        ));
-
         people_btn.connect_clicked(clone!(
             #[weak]
             ui,
@@ -1150,12 +1219,6 @@ impl Ui {
             ui,
             move |_| settings::show(&ui)
         ));
-        if let Some(client) = ui.client.clone() {
-            util::run(
-                move || client.me().map_err(|e| e.to_string()),
-                move |me: Result<crate::api::Me, String>| people_btn.set_visible(me.is_ok_and(|m| m.is_admin())),
-            );
-        }
 
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -1203,6 +1266,8 @@ impl Ui {
             #[weak]
             ui,
             move |_| {
+                PUSH_TARGETS.with(|m| m.borrow_mut().remove(&ui.id));
+                ui.stop_push();
                 ui.stop_polling();
                 if let Some(timer) = ui.open_timer.take() {
                     timer.remove();
@@ -1214,27 +1279,49 @@ impl Ui {
             }
         ));
 
-        if ui.client.is_some() {
+        if setup_err.is_none() {
             ui.hydrate_sidebar_from_cache();
-            ui.set_view(View::Inbox);
-            // `set_view(View::Inbox)` already fetches the Inbox page; `check_new` only needs the Screener.
-            ui.check_new(false, true);
-            ui.load_identities();
-            ui.last_poll.set(Some(Instant::now()));
-            // Mail is only checked for while the window is the active one: the timer stops when it is not (behind
-            // another window, on another workspace, minimised), and coming back checks at once.
+            ui.view.set(View::Inbox);
+            ui.select_nav(View::Inbox);
+            ui.set_title(Some(View::Inbox.icon()), || View::Inbox.title());
+            ui.subtitle.set_plain("");
+            let hydrated = ui.hydrate_view_from_cache(View::Inbox);
+            if !hydrated {
+                ui.list_loading.set(true);
+                ui.empty.set(|| tr("Loading…"));
+                ui.list_stack.set_visible_child_name("empty");
+            }
+            // Fallback polling only runs while the window is active and `/api/watch` push is disconnected/unsupported.
             ui.window.connect_is_active_notify(clone!(
                 #[weak]
                 ui,
                 move |_| ui.sync_polling()
             ));
-            ui.sync_polling();
-            // Once the main window is up, so that the drafts' windows open over it.
-            glib::idle_add_local_once(clone!(
-                #[weak]
-                ui,
-                move || compose::restore(&ui)
-            ));
+            if ui.has_client() {
+                ui.on_client_ready(hydrated);
+                if needs_legacy_migration {
+                    std::thread::spawn(|| {
+                        let _ = config::load();
+                    });
+                }
+            } else {
+                // Load the Secret Service keyring asynchronously after `window.present()` so the cached Inbox
+                // appears immediately with zero D-Bus blocking on cold start.
+                glib::idle_add_local_once(clone!(
+                    #[weak]
+                    ui,
+                    move || {
+                        util::run_api(
+                            config::load,
+                            clone!(
+                                #[weak]
+                                ui,
+                                move |res| ui.finish_keyring_load(res, hydrated)
+                            ),
+                        );
+                    }
+                ));
+            }
         } else {
             ui.select_nav(View::Inbox);
         }
@@ -1243,13 +1330,277 @@ impl Ui {
         ui
     }
 
+    fn finish_keyring_load(self: &Rc<Self>, result: Result<Config, crate::api::Error>, hydrated: bool) {
+        self.keyring_pending.set(false);
+        match result {
+            Ok(cfg) => {
+                self.poll_seconds.set(cfg.poll_seconds);
+                *self.client.borrow_mut() = Some(Client::new(&cfg));
+                if cfg.local_cache
+                    && self.local_cache.borrow().is_none()
+                    && let Ok(cache) = LocalCache::open(&cfg.api_url)
+                {
+                    *self.local_cache.borrow_mut() = Some(Arc::new(Mutex::new(cache)));
+                }
+                self.on_client_ready(hydrated);
+                let launches: Vec<PendingLaunch> = self.pending_launches.borrow_mut().drain(..).collect();
+                for launch in launches {
+                    match launch {
+                        PendingLaunch::Screener => self.show_screener(),
+                        PendingLaunch::Thread(id) => self.show_thread(&id),
+                        PendingLaunch::Draft(id) => self.show_draft(&id),
+                        PendingLaunch::Mailto(uri) => self.open_mailto(&uri),
+                    }
+                }
+            }
+            Err(e) => {
+                self.pending_launches.borrow_mut().clear();
+                self.settings_btn.set_visible(false);
+                self.people_btn.set_visible(false);
+                if self.paned.parent().is_some() {
+                    self.root.remove(&self.paned);
+                }
+                self.root.append(&setup_page(&e));
+            }
+        }
+    }
+
+    fn on_client_ready(self: &Rc<Self>, hydrated: bool) {
+        self.boot_startup(hydrated);
+        if self.view.get() != View::Inbox {
+            let soft = self.thread_store.n_items() > 0 || self.screener_list.row_at_index(0).is_some();
+            self.load_list(soft);
+        }
+        if let Some(pending_id) = self.opening.borrow().clone() {
+            self.open_thread(&pending_id, false);
+        }
+        self.start_push();
+        self.last_poll.set(Some(Instant::now()));
+        self.sync_polling();
+        // Once the main window is up, so that the drafts' windows open over it.
+        glib::idle_add_local_once(clone!(
+            #[weak(rename_to = ui)]
+            self,
+            move || compose::restore(&ui)
+        ));
+    }
+
+    /// Single-request startup bootstrap (`GET /api/boot`, falling back cleanly in parallel on older workers).
+    fn boot_startup(self: &Rc<Self>, soft: bool) {
+        let Some(client) = self.client() else { return };
+        let generation = self.list_gen.get() + 1;
+        self.list_gen.set(generation);
+        util::run_api(
+            move || client.boot("inbox", PAGE, false),
+            clone!(
+                #[weak(rename_to = ui)]
+                self,
+                move |result: Result<Boot, crate::api::Error>| match result {
+                    Ok(boot) => ui.apply_boot(boot, Some(generation)),
+                    Err(e) => {
+                        if e.kind == cloudmail_api::ErrorKind::Unauthorized {
+                            ui.wipe_local_cache();
+                            ui.stop_push();
+                        }
+                        if ui.list_gen.get() != generation {
+                            return;
+                        }
+                        ui.list_loading.set(false);
+                        let msg = e.to_string();
+                        if soft {
+                            ui.set_trouble(Trouble::List, Some(msg));
+                        } else {
+                            ui.set_trouble(Trouble::List, None);
+                            ui.empty
+                                .set(move || omui::tr!("Couldn't load mail\n\n{}\n\nPress R to retry", msg));
+                            ui.empty.label.add_css_class("error");
+                            ui.sync_empty();
+                        }
+                    }
+                }
+            ),
+        );
+    }
+
+    fn apply_boot(self: &Rc<Self>, boot: Boot, startup_gen: Option<u64>) {
+        if let Some(me) = &boot.user {
+            self.people_btn.set_visible(me.is_admin());
+        }
+        self.set_trouble(Trouble::Addresses, None);
+        *self.identities.borrow_mut() = Some(boot.identities_info());
+        if self.view.get() != View::Screener && !self.list_loading.get() && self.sync_list_ctx() {
+            self.rebind_visible_rows();
+        }
+
+        self.set_trouble(Trouble::Counts, None);
+        if let Some(handle) = self.cache_handle()
+            && let Ok(mut cache) = handle.lock()
+        {
+            cache.save_counts(&boot.counts);
+            cache.save_labels(&boot.labels);
+            cache.save_screener(&boot.screener);
+        }
+        self.show_counts(&boot.counts, false);
+        self.show_labels(boot.labels);
+
+        self.set_trouble(Trouble::NewMail, None);
+        self.observe_screener(&boot.screener);
+
+        let mut threads = boot.threads;
+        let deleting = self.deleting.borrow();
+        threads.retain(|t| !deleting.iter().any(|d| d.id == t.id));
+        drop(deleting);
+        if let Some(open) = self.current.borrow().as_ref()
+            && !open.thread.unread
+            && let Some(row) = threads.iter_mut().find(|t| {
+                t.id == open.thread.id
+                    && t.last_at == open.thread.last_at
+                    && t.message_count == open.thread.message_count
+            })
+        {
+            row.unread = false;
+        }
+        if let Some(handle) = self.cache_handle() {
+            let need_backfill = if let Ok(mut cache) = handle.lock() {
+                cache.save_view("inbox", &threads, true);
+                !self.backfilled.replace(true) && (!cache.has_view("archive") || !cache.has_view("sent"))
+            } else {
+                false
+            };
+            if need_backfill {
+                self.backfill_cache(handle, &["archive", "sent"]);
+            }
+        }
+        // Drop any cached full conversation whose server metadata advanced so next open fetches fresh messages.
+        self.thread_cache.borrow_mut().retain(|cached| {
+            threads.iter().find(|t| t.id == cached.thread.id).is_none_or(|fresh| {
+                fresh.last_at == cached.thread.last_at && fresh.message_count == cached.thread.message_count
+            })
+        });
+        self.observe_inbox(&threads);
+
+        let view = self.view.get();
+        if view == View::Inbox {
+            let matches_gen = startup_gen.is_none_or(|g| self.list_gen.get() == g);
+            let paginated = startup_gen.is_none() && self.threads.borrow().len() > PAGE as usize;
+            if matches_gen && !paginated {
+                self.list_loading.set(false);
+                self.oldest.set(threads.last().map(|t| t.last_at));
+                self.exhausted.set(threads.len() < PAGE as usize);
+                *self.threads.borrow_mut() = threads;
+                self.set_trouble(Trouble::List, None);
+                self.sync_threads_view();
+            }
+        } else if view == View::Screener && startup_gen.is_none() {
+            if boot.screener.iter().any(|s| s.last_thread_id.is_none()) {
+                self.load_list(true);
+            } else {
+                let changed = *self.senders.borrow() != boot.screener;
+                *self.screener_threads.borrow_mut() = Vec::new();
+                *self.senders.borrow_mut() = boot.screener;
+                self.rebuild_screener_rows(changed);
+            }
+        } else if startup_gen.is_none() && view != View::Search && self.threads.borrow().len() <= PAGE as usize {
+            self.load_list(true);
+        }
+    }
+
+    fn start_push(self: &Rc<Self>) {
+        self.stop_push();
+        let Some(client) = self.client() else { return };
+        let ui_id = self.id;
+        let stop = spawn_watcher(client, move |event| {
+            glib::MainContext::default().invoke(move || {
+                let target = PUSH_TARGETS.with(|m| m.borrow().get(&ui_id).and_then(std::rc::Weak::upgrade));
+                if let Some(ui) = target {
+                    ui.on_push_event(event);
+                }
+            });
+        });
+        *self.push_stop.borrow_mut() = Some(stop);
+    }
+
+    fn stop_push(&self) {
+        self.push_live.set(false);
+        if let Some(timer) = self.push_debounce.take() {
+            timer.remove();
+        }
+        if let Some(stop) = self.push_stop.take() {
+            stop.stop();
+        }
+    }
+
+    fn on_push_event(self: &Rc<Self>, event: PushEvent) {
+        match event {
+            PushEvent::Connected { reconnected } => {
+                self.push_live.set(true);
+                self.stop_polling();
+                if reconnected {
+                    self.sync_from_push();
+                }
+            }
+            PushEvent::Changed => {
+                self.push_live.set(true);
+                self.stop_polling();
+                if self.push_debounce.borrow().is_some() {
+                    return;
+                }
+                let timer = glib::timeout_add_local_once(
+                    PUSH_DEBOUNCE,
+                    clone!(
+                        #[weak(rename_to = ui)]
+                        self,
+                        move || {
+                            ui.push_debounce.borrow_mut().take();
+                            ui.sync_from_push();
+                        }
+                    ),
+                );
+                *self.push_debounce.borrow_mut() = Some(timer);
+            }
+            PushEvent::Disconnected | PushEvent::Unsupported => {
+                self.push_live.set(false);
+                self.sync_polling();
+            }
+            PushEvent::Unauthorized => {
+                self.stop_push();
+                self.stop_polling();
+                self.wipe_local_cache();
+            }
+        }
+    }
+
+    /// Reconciles the local `0600` SQLite cache, active view, badges, and desktop notifications on a `/api/watch` event.
+    fn sync_from_push(self: &Rc<Self>) {
+        let Some(client) = self.client() else { return };
+        self.last_poll.set(Some(Instant::now()));
+        util::run_api(
+            move || client.boot("inbox", PAGE, false),
+            clone!(
+                #[weak(rename_to = ui)]
+                self,
+                move |result: Result<Boot, crate::api::Error>| match result {
+                    Ok(boot) => ui.apply_boot(boot, None),
+                    Err(e) => {
+                        if e.kind == cloudmail_api::ErrorKind::Unauthorized {
+                            ui.stop_push();
+                            ui.stop_polling();
+                            ui.wipe_local_cache();
+                        }
+                        ui.set_trouble(Trouble::NewMail, Some(e.to_string()));
+                    }
+                }
+            ),
+        );
+    }
+
     /// The single keys, which act unless a text field has the keyboard (where they are characters) or a dialog is
     /// open. A bare letter is that key alone and `<Shift>` names its upper case, which here is a different action.
     fn add_keys(self: &Rc<Self>) {
         let on = |key: &str, action: fn(&Rc<Ui>)| {
             let ui = Rc::downgrade(self);
             self.keys.on(key, move || {
-                if let Some(ui) = ui.upgrade().filter(|ui| ui.client.is_some()) {
+                if let Some(ui) = ui.upgrade().filter(|ui| ui.can_browse()) {
                     action(&ui);
                 }
             });
@@ -1257,8 +1608,10 @@ impl Ui {
         on("j", |ui| ui.move_selection(1));
         on("k", |ui| ui.move_selection(-1));
         on("o", |ui| {
-            if ui.current.borrow().is_some() {
-                ui.webview.grab_focus();
+            if ui.current.borrow().is_some()
+                && let Some(wv) = ui.webview.borrow().as_ref()
+            {
+                wv.grab_focus();
             }
         });
         on("e", |ui| ui.move_current("archive"));
@@ -1285,13 +1638,16 @@ impl Ui {
             ui.last_poll.set(Some(Instant::now()));
             let view = ui.view.get();
             ui.check_new(view != View::Inbox, view != View::Screener);
+            if ui.identities.borrow().is_none() {
+                ui.load_identities();
+            }
             ui.shell.toast(&tr("Refreshed"));
         });
         on("<Shift>l", |ui| ui.load_images());
         for digit in 1..=9u8 {
             let ui = Rc::downgrade(self);
             self.keys.on(&digit.to_string(), move || {
-                if let Some(ui) = ui.upgrade().filter(|ui| ui.client.is_some())
+                if let Some(ui) = ui.upgrade().filter(|ui| ui.can_browse())
                     && let Some(view) = ui.nav_views.get(usize::from(digit - 1))
                 {
                     ui.set_view(*view);
@@ -1306,7 +1662,7 @@ impl Ui {
         let counts = self.counts.borrow().clone();
         self.show_counts(&counts, true);
         // The rows carry dates and "(no subject)"; a load under way builds them itself.
-        if self.client.is_some() && !self.list_loading.get() {
+        if self.can_browse() && !self.list_loading.get() {
             if self.view.get() == View::Screener {
                 self.rebuild_screener_rows(true);
             } else {
@@ -1321,11 +1677,24 @@ impl Ui {
         self.window.present();
     }
 
+    /// Opens a `mailto:` composer, queuing until async keyring startup completes if needed.
+    pub fn open_mailto(self: &Rc<Self>, uri: &str) {
+        if self.has_client() {
+            compose::open(self, util::parse_mailto(uri));
+        } else if self.keyring_pending.get() {
+            self.pending_launches
+                .borrow_mut()
+                .push(PendingLaunch::Mailto(uri.to_string()));
+        }
+    }
+
     /// Shows the Screener, as a click on it in the sidebar does: for `cloudmail open cloudmail:screener`. Without a
     /// worker there is none to show, and the window stays as it is.
     pub fn show_screener(self: &Rc<Self>) {
-        if self.client.is_some() {
+        if self.has_client() {
             self.set_view(View::Screener);
+        } else if self.keyring_pending.get() {
+            self.pending_launches.borrow_mut().push(PendingLaunch::Screener);
         }
     }
 
@@ -1333,7 +1702,13 @@ impl Ui {
     /// one of Ghost's answers runs. The list stays where it is when the thread is in it, and is the Inbox otherwise;
     /// the thread's row is the selected one wherever the list has it.
     pub fn show_thread(self: &Rc<Self>, id: &str) {
-        if self.client.is_none() {
+        if !self.has_client() {
+            if self.keyring_pending.get() {
+                self.pending_launches
+                    .borrow_mut()
+                    .push(PendingLaunch::Thread(id.to_string()));
+                self.open_thread(id, false);
+            }
             return;
         }
         let view = self.view.get();
@@ -1358,6 +1733,14 @@ impl Ui {
     /// Opens one draft by its ID in a compose window, as Enter on its row in Drafts does: for
     /// `cloudmail open <draft id>`.
     pub fn show_draft(self: &Rc<Self>, id: &str) {
+        if !self.has_client() {
+            if self.keyring_pending.get() {
+                self.pending_launches
+                    .borrow_mut()
+                    .push(PendingLaunch::Draft(id.to_string()));
+            }
+            return;
+        }
         self.open_draft_id(id.to_string());
     }
 
@@ -1405,9 +1788,44 @@ impl Ui {
         self.paned.set_position(if compact { 280 } else { 430 });
     }
 
-    fn apply_webview_background(&self) {
+    /// Lazily constructs and attaches the `webkit6::WebView` on first thread open.
+    fn ensure_webview(self: &Rc<Self>) -> webkit6::WebView {
+        if let Some(wv) = self.webview.borrow().as_ref() {
+            return wv.clone();
+        }
+        let settings = webkit6::Settings::new();
+        settings.set_enable_javascript(false);
+        settings.set_enable_javascript_markup(false);
+        settings.set_enable_developer_extras(false);
+        settings.set_enable_back_forward_navigation_gestures(false);
+        let webview = webkit6::WebView::builder()
+            .network_session(&webkit6::NetworkSession::new_ephemeral())
+            .settings(&settings)
+            .vexpand(true)
+            .hexpand(true)
+            .build();
+        webview.connect_decide_policy(clone!(
+            #[weak(rename_to = ui)]
+            self,
+            #[upgrade_or]
+            false,
+            move |_, decision, kind| ui.decide_policy(decision, kind)
+        ));
         if let Ok(rgba) = gdk::RGBA::parse(tokens().background) {
-            self.webview.set_background_color(&rgba);
+            webview.set_background_color(&rgba);
+        }
+        #[cfg(feature = "qa")]
+        webview.update_property(&[gtk::accessible::Property::Label("message-webview")]);
+        self.reader.append(&webview);
+        *self.webview.borrow_mut() = Some(webview.clone());
+        webview
+    }
+
+    fn apply_webview_background(&self) {
+        if let Some(wv) = self.webview.borrow().as_ref()
+            && let Ok(rgba) = gdk::RGBA::parse(tokens().background)
+        {
+            wv.set_background_color(&rgba);
         }
     }
 
@@ -1589,7 +2007,7 @@ impl Ui {
 
     /// Warms the local cache with recent box headers in the background so local `~` Recall search covers the mailbox.
     fn backfill_cache(&self, handle: Arc<Mutex<LocalCache>>, folders: &'static [&'static str]) {
-        let Some(client) = self.client.clone() else { return };
+        let Some(client) = self.client() else { return };
         std::thread::spawn(move || {
             const BACKFILL_PAGE: u32 = 100;
             const BACKFILL_PAGES: usize = 2;
@@ -1739,13 +2157,11 @@ impl Ui {
 
     fn load_list(self: &Rc<Self>, soft: bool) {
         self.semantic_base.borrow_mut().clear();
-        let Some(client) = self.client.clone() else { return };
-        let generation = self.list_gen.get() + 1;
-        self.list_gen.set(generation);
-        self.exhausted.set(false);
-        self.loading_more.set(false);
+        if !self.can_browse() {
+            return;
+        }
         let view = self.view.get();
-        self.list_loading.set(!soft);
+        let client = self.client();
         if !soft {
             self.empty.set(|| tr("Loading…"));
             self.list_stack.set_visible_child_name("empty");
@@ -1757,6 +2173,15 @@ impl Ui {
             }
             self.suppress.set(false);
         }
+        let Some(client) = client else {
+            self.list_loading.set(!soft);
+            return;
+        };
+        let generation = self.list_gen.get() + 1;
+        self.list_gen.set(generation);
+        self.exhausted.set(false);
+        self.loading_more.set(false);
+        self.list_loading.set(!soft);
         let query = self.query.borrow().clone();
         let refined = self.refined(None);
         let cache_key = self.view_cache_key(view);
@@ -1856,6 +2281,8 @@ impl Ui {
                         }
                         Err(e) => {
                             if e.kind == cloudmail_api::ErrorKind::Unauthorized {
+                                ui.stop_push();
+                                ui.stop_polling();
                                 ui.wipe_local_cache();
                             }
                             let msg = e.to_string();
@@ -1883,7 +2310,7 @@ impl Ui {
         if matches!(view, View::Screener | View::Drafts) || self.exhausted.get() || self.loading_more.get() {
             return;
         }
-        let Some(client) = self.client.clone() else { return };
+        let Some(client) = self.client() else { return };
         let Some(before) = self.oldest.get() else { return };
         self.loading_more.set(true);
         let generation = self.list_gen.get();
@@ -2033,7 +2460,7 @@ impl Ui {
     }
 
     fn sync_threads_view(&self) {
-        if self.client.is_none() {
+        if !self.can_browse() {
             return;
         }
         let keep = self.keep_id();
@@ -2063,7 +2490,7 @@ impl Ui {
     }
 
     fn rebuild_screener_rows(self: &Rc<Self>, force: bool) {
-        if self.client.is_none() {
+        if !self.can_browse() {
             return;
         }
         self.empty.label.remove_css_class("error");
@@ -2259,7 +2686,7 @@ impl Ui {
     /// Fallback for older workers that omit `last_thread_id` on `/api/screener`: find this sender's latest
     /// screener thread directly so selecting any pending sender opens their message.
     fn open_screener_sender(self: &Rc<Self>, email: &str) {
-        let Some(client) = self.client.clone() else { return };
+        let Some(client) = self.client() else { return };
         if let Some(timer) = self.open_timer.take() {
             timer.remove();
         }
@@ -2338,10 +2765,11 @@ impl Ui {
         if !force && let Some(detail) = self.cache_get(id) {
             *self.opening.borrow_mut() = None;
             self.last_open_at.set(Some(Instant::now()));
-            self.present_thread(detail);
+            self.present_thread_sanitized(detail, generation, false);
             return;
         }
         // Check persistent SQLite body cache for 0 ms cold-start thread opens (stale-while-revalidate if outdated).
+        let mut stale_cached: Option<ThreadDetail> = None;
         if !force
             && let Some(handle) = self.cache_handle()
             && let Ok(mut disk) = handle.lock()
@@ -2359,15 +2787,27 @@ impl Ui {
                 }
                 self.cache_put(detail.clone());
                 self.last_open_at.set(Some(Instant::now()));
-                self.present_thread(detail);
                 if fresh {
                     *self.opening.borrow_mut() = None;
+                    self.present_thread_sanitized(detail, generation, false);
                     return;
                 }
+                stale_cached = Some(detail);
             }
         }
-        let Some(client) = self.client.clone() else { return };
+        let Some(client) = self.client() else {
+            if self.keyring_pending.get() {
+                *self.opening.borrow_mut() = Some(id.to_string());
+            }
+            if let Some(detail) = stale_cached {
+                self.present_thread_sanitized(detail, generation, false);
+            }
+            return;
+        };
         *self.opening.borrow_mut() = Some(id.to_string());
+        if let Some(detail) = stale_cached {
+            self.present_thread_sanitized(detail, generation, true);
+        }
         let now = Instant::now();
         let rapid = !force
             && self
@@ -2399,7 +2839,11 @@ impl Ui {
     fn fetch_thread(self: &Rc<Self>, client: Client, id: String, generation: u64, force: bool) {
         let fetch_id = id.clone();
         util::run_api(
-            move || client.thread(&fetch_id),
+            move || {
+                let detail = client.thread(&fetch_id)?;
+                html::prewarm_thread(&detail);
+                Ok(detail)
+            },
             clone!(
                 #[weak(rename_to = ui)]
                 self,
@@ -2423,6 +2867,8 @@ impl Ui {
                         }
                         Err(e) => {
                             if e.kind == cloudmail_api::ErrorKind::Unauthorized {
+                                ui.stop_push();
+                                ui.stop_polling();
                                 ui.wipe_local_cache();
                             } else if e.kind == cloudmail_api::ErrorKind::NotFound {
                                 ui.cache_remove(&id);
@@ -2434,6 +2880,30 @@ impl Ui {
                 }
             ),
         );
+    }
+
+    /// Presents `detail`, moving any uncached `ammonia` HTML sanitization off the GTK main thread first.
+    fn present_thread_sanitized(self: &Rc<Self>, detail: ThreadDetail, generation: u64, stale_only: bool) {
+        if !html::needs_sanitize(&detail) {
+            self.present_thread(detail);
+            return;
+        }
+        let ui = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let warmed = gio::spawn_blocking(move || {
+                html::prewarm_thread(&detail);
+                detail
+            })
+            .await
+            .ok();
+            let Some(ui) = ui.upgrade() else { return };
+            if ui.open_gen.get() != generation || (stale_only && ui.opening.borrow().is_none()) {
+                return;
+            }
+            if let Some(detail) = warmed {
+                ui.present_thread(detail);
+            }
+        });
     }
 
     fn present_thread(self: &Rc<Self>, detail: ThreadDetail) {
@@ -2459,7 +2929,7 @@ impl Ui {
     }
 
     fn open_draft_id(self: &Rc<Self>, id: String) {
-        let Some(client) = self.client.clone() else { return };
+        let Some(client) = self.client() else { return };
         self.draft_windows
             .borrow_mut()
             .retain(|(_, w)| w.upgrade().is_some_and(|w| w.is_visible()));
@@ -2523,7 +2993,7 @@ impl Ui {
             omui::Appearance::Destructive,
             move || {
                 let Some(ui) = ui.upgrade() else { return };
-                let Some(client) = ui.client.clone() else { return };
+                let Some(client) = ui.client() else { return };
                 let idx = ui.threads.borrow().iter().position(|t| t.id == id);
                 if let Some(idx) = idx {
                     ui.threads.borrow_mut().remove(idx);
@@ -2559,7 +3029,7 @@ impl Ui {
         self.forward_all_btn.set_visible(detail.messages.len() > 1);
     }
 
-    fn render_current(&self) {
+    fn render_current(self: &Rc<Self>) {
         let current = self.current.borrow();
         let Some(detail) = current.as_ref() else { return };
         self.sync_reader_bar(detail);
@@ -2597,13 +3067,14 @@ impl Ui {
         }
         let html = html::thread(detail, &key.tokens, radius, images);
         *self.last_render.borrow_mut() = Some(key);
-        self.webview.load_html(&html, Some("about:blank"));
+        let webview = self.ensure_webview();
+        webview.load_html(&html, Some("about:blank"));
         if self.reader_stack.visible_child_name().as_deref() != Some("thread") {
             self.reader_stack.set_visible_child_name("thread");
         }
     }
 
-    fn load_images(&self) {
+    fn load_images(self: &Rc<Self>) {
         // For the messages on screen, which are what the user is looking at when they press L.
         let consent = self.current.borrow().as_ref().map(|d| {
             (
@@ -2649,7 +3120,7 @@ impl Ui {
     }
 
     fn download_attachment(self: &Rc<Self>, id: &str) {
-        let Some(client) = self.client.clone() else { return };
+        let Some(client) = self.client() else { return };
         // Only this thread's own attachments: a link in a message body can't fetch and open
         // some other file by naming its id.
         let Some(filename) = self.current.borrow().as_ref().and_then(|d| {
@@ -2781,7 +3252,7 @@ impl Ui {
             self.delete_draft();
             return;
         }
-        if self.client.is_none() {
+        if !self.has_client() {
             return;
         }
         let id = {
@@ -2874,7 +3345,7 @@ impl Ui {
         {
             cache.delete_thread(&delete.id);
         }
-        let Some(client) = self.client.clone() else { return };
+        let Some(client) = self.client() else { return };
         let id = delete.id.clone();
         util::write(
             move || client.delete_thread(&id),
@@ -2977,7 +3448,7 @@ impl Ui {
         if view == View::Screener {
             return;
         }
-        let Some(client) = self.client.clone() else { return };
+        let Some(client) = self.client() else { return };
         let (idx, id, current_folder) = {
             let threads = self.threads.borrow();
             let idx = self.selected_index().filter(|&i| i < threads.len()).or_else(|| {
@@ -3077,7 +3548,7 @@ impl Ui {
 
     /// Moves an undone conversation back to the box it was in.
     fn send_move_back(self: &Rc<Self>, moved: &Rc<Moved>) {
-        let Some(client) = self.client.clone() else { return };
+        let Some(client) = self.client() else { return };
         let (id, folder) = (moved.taken.thread.id.clone(), moved.taken.thread.folder.clone());
         let view = moved.taken.view;
         util::write(
@@ -3101,7 +3572,7 @@ impl Ui {
     }
 
     fn set_unread(self: &Rc<Self>, id: &str, unread: bool) {
-        let Some(client) = self.client.clone() else { return };
+        let Some(client) = self.client() else { return };
         self.mutate_thread_summary(id, true, |t| t.unread = unread);
         if let Some(d) = self.current.borrow_mut().as_mut().filter(|d| d.thread.id == id) {
             d.thread.unread = unread;
@@ -3148,7 +3619,7 @@ impl Ui {
     }
 
     fn decide(self: &Rc<Self>, email: &str, status: &'static str) {
-        let Some(client) = self.client.clone() else { return };
+        let Some(client) = self.client() else { return };
         let Some(idx) = self.senders.borrow().iter().position(|s| s.email == email) else {
             return;
         };
@@ -3297,7 +3768,7 @@ impl Ui {
     }
 
     pub fn load_identities(self: &Rc<Self>) {
-        let Some(client) = self.client.clone() else { return };
+        let Some(client) = self.client() else { return };
         util::run(
             move || client.identities(),
             clone!(
@@ -3322,7 +3793,7 @@ impl Ui {
     // ---- polling ----------------------------------------------------------
 
     fn refresh_counts(self: &Rc<Self>) {
-        let Some(client) = self.client.clone() else {
+        let Some(client) = self.client() else {
             self.show_counts(&Default::default(), false);
             return;
         };
@@ -3344,6 +3815,8 @@ impl Ui {
                     // The badges keep their last numbers, which may no longer be right.
                     Err(e) => {
                         if e.kind == cloudmail_api::ErrorKind::Unauthorized {
+                            ui.stop_push();
+                            ui.stop_polling();
                             ui.wipe_local_cache();
                         }
                         ui.set_trouble(Trouble::Counts, Some(e.to_string()));
@@ -3374,10 +3847,10 @@ impl Ui {
         self.window.set_title(Some(&title));
     }
 
-    /// Starts the timer that checks for mail when the window becomes the active one, and stops it when it no
-    /// longer is. The window coming back checks at once ([`refresh_on_return`]) and then every `poll_seconds`.
+    /// Starts the fallback poll timer when the window is active and `/api/watch` push is not connected, and stops it
+    /// otherwise. While push is connected, `/api/watch` keeps the cache, view, and notifications fresh in real time.
     fn sync_polling(self: &Rc<Self>) {
-        if !self.window.is_active() {
+        if self.push_live.get() || !self.window.is_active() || !self.has_client() {
             self.stop_polling();
             return;
         }
@@ -3388,7 +3861,7 @@ impl Ui {
             self.poll();
         }
         let timer = glib::timeout_add_seconds_local(
-            self.poll_seconds,
+            self.poll_seconds.get(),
             clone!(
                 #[weak(rename_to = ui)]
                 self,
@@ -3427,34 +3900,38 @@ impl Ui {
     fn observe_inbox(&self, inbox: &[ThreadSummary]) {
         let new_mail = self.seen.borrow_mut().observe_inbox(inbox);
         if new_mail.len() > 3 {
-            util::notify(&omui::trn!("{n} new emails", new_mail.len()), "");
+            util::notify(&omui::trn!("{n} new emails", new_mail.len()), "", None);
         } else {
             for t in new_mail {
                 let who = t.sender().unwrap_or_default();
-                util::notify(&who, &t.subject);
+                let link = cloudmail_api::open::Target::Thread(t.id.clone()).link();
+                util::notify(&who, &t.subject, Some(&link));
             }
         }
     }
 
     fn observe_screener(&self, screener: &[PendingSender]) {
         let new_senders = self.seen.borrow_mut().observe_screener(screener);
+        let link = cloudmail_api::open::Target::Screener.link();
         if new_senders.len() > 3 {
             util::notify(
                 &tr("The Screener"),
                 &omui::trn!("{n} new senders waiting", new_senders.len()),
+                Some(&link),
             );
         } else {
             for s in new_senders {
                 util::notify(
                     &omui::tr!("Screener: {}", s.display()),
                     s.last_subject.as_deref().unwrap_or(""),
+                    Some(&link),
                 );
             }
         }
     }
 
     fn check_new(self: &Rc<Self>, fetch_inbox: bool, fetch_screener: bool) {
-        let Some(client) = self.client.clone() else { return };
+        let Some(client) = self.client() else { return };
         self.refresh_counts();
         self.load_labels();
         if !fetch_inbox && !fetch_screener {
@@ -3484,6 +3961,8 @@ impl Ui {
                         Ok(new) => new,
                         Err(e) => {
                             if e.kind == cloudmail_api::ErrorKind::Unauthorized {
+                                ui.stop_push();
+                                ui.stop_polling();
                                 ui.wipe_local_cache();
                             }
                             ui.set_trouble(Trouble::NewMail, Some(e.to_string()));
@@ -3525,7 +4004,7 @@ impl Ui {
 
     /// Reads the labels again, for the sidebar's entries and their counts.
     pub(super) fn load_labels(self: &Rc<Self>) {
-        let Some(client) = self.client.clone() else { return };
+        let Some(client) = self.client() else { return };
         util::run(
             move || client.labels(),
             clone!(
@@ -3549,7 +4028,7 @@ impl Ui {
     pub(super) fn labels_changed(self: &Rc<Self>) {
         self.thread_cache.borrow_mut().clear();
         self.load_labels();
-        if self.client.is_some() && !self.list_loading.get() {
+        if self.has_client() && !self.list_loading.get() {
             self.load_list(true);
         }
         let open = self.current.borrow().as_ref().map(|d| d.thread.id.clone());
@@ -3646,7 +4125,7 @@ impl Ui {
     }
 
     /// Changes a thread in the list and on show, and draws its row and its page again.
-    pub(super) fn update_thread(&self, id: &str, change: impl Fn(&mut ThreadSummary)) {
+    pub(super) fn update_thread(self: &Rc<Self>, id: &str, change: impl Fn(&mut ThreadSummary)) {
         self.mutate_thread_summary(id, true, &change);
         let shown = {
             let mut current = self.current.borrow_mut();
@@ -3664,7 +4143,7 @@ impl Ui {
     }
 
     fn toggle_star(self: &Rc<Self>) {
-        let Some(client) = self.client.clone() else { return };
+        let Some(client) = self.client() else { return };
         let Some(thread) = self.target_thread() else { return };
         let starred = !thread.starred;
         let id = thread.id.clone();
@@ -3689,7 +4168,7 @@ impl Ui {
     /// Forwards the open conversation's latest message, or with `all` every message of it, as a new draft in a
     /// compose window: the worker quotes them the way Gmail does and puts their files on it.
     fn forward(self: &Rc<Self>, all: bool) {
-        let Some(client) = self.client.clone() else { return };
+        let Some(client) = self.client() else { return };
         let req = {
             let current = self.current.borrow();
             let Some(detail) = current.as_ref() else { return };
@@ -3748,14 +4227,16 @@ impl Ui {
             return Proceed;
         }
         let enter = matches!(key, gdk::Key::Return | gdk::Key::KP_Enter);
-        if !typing && self.client.is_some() && enter && self.view.get() == View::Drafts {
+        if !typing && self.has_client() && enter && self.view.get() == View::Drafts {
             if let Some(idx) = self.selected_index() {
                 self.open_draft(idx);
             }
             return Stop;
         }
-        if !typing && self.client.is_some() && enter && self.current.borrow().is_some() {
-            self.webview.grab_focus();
+        if !typing && self.can_browse() && enter && self.current.borrow().is_some() {
+            if let Some(wv) = self.webview.borrow().as_ref() {
+                wv.grab_focus();
+            }
             return Stop;
         }
         Proceed

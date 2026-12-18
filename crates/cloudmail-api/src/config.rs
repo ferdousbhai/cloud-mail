@@ -326,6 +326,48 @@ pub fn keyring_token() -> Result<Option<String>> {
     crate::keyring::get(crate::keyring::API_TOKEN)
 }
 
+/// Fast, non-blocking startup configuration read from env + `config.toml` only (no Secret Service D-Bus calls).
+#[derive(Debug, Clone)]
+pub struct FastConfig {
+    pub api_url: Option<String>,
+    /// Token already available without D-Bus (from `CLOUDMAIL_API_TOKEN` env var).
+    pub env_token: Option<String>,
+    /// True if a legacy plaintext `api_token` exists in `config.toml` and needs keyring migration.
+    pub has_legacy_token: bool,
+    pub poll_seconds: u32,
+    pub local_cache: bool,
+}
+
+/// Loads local config metadata without touching Secret Service, so desktop UI can open its cached view immediately.
+pub fn load_fast() -> Result<FastConfig> {
+    let file = read_file(&path())?.unwrap_or_default();
+    let api_url = env_value(API_URL_ENV).or(file.api_url).filter(|v| !v.trim().is_empty());
+    let env_token = env_value(API_TOKEN_ENV).filter(|v| !v.trim().is_empty());
+    let has_legacy_token = file.api_token.as_deref().is_some_and(|t| !t.trim().is_empty());
+    Ok(FastConfig {
+        api_url,
+        env_token,
+        has_legacy_token,
+        poll_seconds: file.poll_seconds.unwrap_or(DEFAULT_POLL_SECONDS).max(10),
+        local_cache: file.local_cache.unwrap_or(true),
+    })
+}
+
+/// Builds the standard "not configured" error without invoking Secret Service.
+pub fn unconfigured_error(has_url: bool) -> Error {
+    Error::new(
+        ErrorKind::Config,
+        format!(
+            "cloudmail isn't configured: {} (or set CLOUDMAIL_API_URL / CLOUDMAIL_API_TOKEN); `cloudmail connect <invite link>` or `cloudmail setup` sets both",
+            if !has_url {
+                format!("api_url is missing from {}", path().display())
+            } else {
+                "the API token isn't in the keyring".to_string()
+            }
+        ),
+    )
+}
+
 /// Loads config: the URL from env (CLOUDMAIL_API_URL) over the file, the token from env (CLOUDMAIL_API_TOKEN)
 /// over the keyring.
 pub fn load() -> Result<Config> {
@@ -342,17 +384,7 @@ pub fn load() -> Result<Config> {
 
     let (api_url, api_token) = match (api_url, api_token) {
         (Some(url), Some(token)) => Ok((url, token)),
-        (url, _) => Err(Error::new(
-            ErrorKind::Config,
-            format!(
-                "cloudmail isn't configured: {} (or set CLOUDMAIL_API_URL / CLOUDMAIL_API_TOKEN); `cloudmail connect <invite link>` or `cloudmail setup` sets both",
-                if url.is_none() {
-                    format!("api_url is missing from {}", path().display())
-                } else {
-                    "the API token isn't in the keyring".to_string()
-                }
-            ),
-        )),
+        (url, _) => Err(unconfigured_error(url.is_some())),
     }?;
     Ok(Config {
         api_url,

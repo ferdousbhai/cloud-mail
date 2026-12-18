@@ -59,7 +59,7 @@ fn check(label: &Label, on: bool) -> gtk::CheckButton {
 
 /// The labels of the conversation selected or on show, to check and uncheck, and a new one to make with a colour.
 pub fn pick(ui: &Rc<Ui>) {
-    let Some(client) = ui.client.clone() else { return };
+    let Some(client) = ui.client() else { return };
     let Some(thread) = ui.target_thread() else { return };
     util::run(
         move || client.labels(),
@@ -83,7 +83,7 @@ struct Picker {
 }
 
 fn show_picker(ui: &Rc<Ui>, thread_id: String, on: &[Label], labels: Vec<Label>) {
-    let Some(client) = ui.client.clone() else { return };
+    let Some(client) = ui.client() else { return };
     let dialog = omui::Dialog::new(Some(""), None);
     dialog.add_response("cancel", "");
     dialog.add_response("apply", "");
@@ -256,7 +256,7 @@ struct Line {
 /// Renames, recolours and deletes the labels: a line each, with its name to edit, its colour to pick and a button
 /// that deletes it (after asking). Save sends the names and colours changed.
 pub fn manage(ui: &Rc<Ui>) {
-    let Some(client) = ui.client.clone() else { return };
+    let Some(client) = ui.client() else { return };
     util::run(
         move || client.labels(),
         clone!(
@@ -271,7 +271,7 @@ pub fn manage(ui: &Rc<Ui>) {
 }
 
 fn show_manage(ui: &Rc<Ui>, labels: Vec<Label>) {
-    let Some(client) = ui.client.clone() else { return };
+    let Some(client) = ui.client() else { return };
     let dialog = omui::Dialog::new(Some(""), None);
     dialog.add_response("cancel", "");
     dialog.add_response("save", "");

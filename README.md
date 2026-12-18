@@ -202,7 +202,7 @@ omarchy plugin remove ferdousbhai.cloudmail
 
 If an updated widget keeps showing the old code ([omacom/omarchy#21053](https://github.com/omacom/omarchy/issues/21053)), run `omarchy restart shell` once.
 
-Requires the `cloudmail` package ([Install](#install)); without it, the card shows an *Install Cloudmail…* button pointing to `#install`. The widget makes no network calls itself: it runs `cloudmail inbox --unread` and `cloudmail screener` at startup, every fifteen minutes, and when you open the card.
+Requires the `cloudmail` package ([Install](#install)); without it, the card shows an *Install Cloudmail…* button pointing to `#install`. The widget makes no network calls itself: it runs `cloudmail bar --json` at startup, every fifteen minutes, and when you open the card.
 
 ## Share it with someone
 

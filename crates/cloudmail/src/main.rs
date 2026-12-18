@@ -176,6 +176,7 @@ fn dispatch(ctx: &Ctx, command: Option<Command>) -> CliResult {
         Command::Attachment(a) => mail::attachment(ctx, a),
         Command::Raw(a) => mail::raw(ctx, &a),
         Command::Watch(a) => mail::watch(ctx, &a),
+        Command::Bar(a) => mail::bar(ctx, &a),
         Command::Mailbox(m) => admin::mailbox(ctx, m),
         Command::Settings(s) => admin::settings(ctx, s),
         Command::User(u) => admin::user(ctx, u),

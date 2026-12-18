@@ -89,26 +89,101 @@ export function r2() {
 
 /**
  * The WATCHERS namespace: one Watchers object per name, as `getByName` gives, on a state that keeps its accepted
- * sockets (with their tags) the way the Hibernation API does. `sockets(name)` lists an object's open ones.
+ * sockets (with their tags), Durable Object KV storage, and alarm schedule the way workerd does.
+ * `sockets(name)` lists an object's open sockets; `bindEnv(env)` provides bindings (`DB`, `BUCKET`, `EMAIL`, ...)
+ * so `alarm()` can send scheduled drafts.
  */
-export function watchers() {
-  const objects = new Map<string, { object: Watchers; accepted: { ws: FakeSocket; tags: string[] }[] }>();
-  const get = (name: string) => {
+export function watchers(getEnv?: () => Env) {
+  let boundEnv: Env | null = null;
+  const envProxy = new Proxy({} as Env, {
+    get(_target, prop) {
+      const e = boundEnv ?? getEnv?.();
+      return e ? Reflect.get(e, prop) : undefined;
+    },
+    ownKeys() {
+      const e = boundEnv ?? getEnv?.();
+      return e ? Reflect.ownKeys(e) : [];
+    },
+    getOwnPropertyDescriptor(_target, prop) {
+      const e = boundEnv ?? getEnv?.();
+      return e ? Reflect.getOwnPropertyDescriptor(e, prop) : undefined;
+    },
+  });
+  type Entry = {
+    object: Watchers;
+    accepted: { ws: FakeSocket; tags: string[] }[];
+    kv: Map<string, unknown>;
+    alarm: number | null;
+    waits: Promise<unknown>[];
+  };
+  const objects = new Map<string, Entry>();
+  const ns = {
+    bindEnv: (env: Env) => {
+      boundEnv = env;
+    },
+    getByName: (name: string) => get(name).object,
+    sockets: (name: string) => get(name).accepted.filter((a) => a.ws.closed === null),
+    alarmTime: (name: string) => objects.get(name)?.alarm ?? null,
+    runAlarm: async (name: string) => {
+      const entry = objects.get(name);
+      if (!entry || entry.alarm === null) return false;
+      entry.alarm = null;
+      await entry.object.alarm();
+      if (entry.waits.length) {
+        const pending = entry.waits.splice(0);
+        await Promise.all(pending);
+      }
+      return true;
+    },
+    runDueAlarms: async (now = Date.now()) => {
+      let ran = 0;
+      for (;;) {
+        let due: string | null = null;
+        for (const [name, entry] of objects) {
+          if (entry.alarm !== null && entry.alarm <= now) {
+            due = name;
+            break;
+          }
+        }
+        if (!due) break;
+        if (await ns.runAlarm(due)) ran++;
+      }
+      return ran;
+    },
+  };
+  const get = (name: string): Entry => {
     let entry = objects.get(name);
     if (!entry) {
       const accepted: { ws: FakeSocket; tags: string[] }[] = [];
+      const kv = new Map<string, unknown>();
+      const waits: Promise<unknown>[] = [];
+      const rec: Entry = { object: null as unknown as Watchers, accepted, kv, alarm: null, waits };
       const state = {
         acceptWebSocket: (ws: FakeSocket, tags: string[] = []) => void accepted.push({ ws, tags }),
         getWebSockets: (tag?: string) => accepted.filter((a) => a.ws.closed === null && (tag === undefined || a.tags.includes(tag))).map((a) => a.ws),
         setWebSocketAutoResponse: () => {},
+        waitUntil: (p: Promise<unknown>) => void waits.push(p),
+        exports: { Watchers: ns },
+        storage: {
+          get: async (k: string) => kv.get(k),
+          put: async (k: string, v: unknown) => {
+            kv.set(k, v);
+          },
+          delete: async (k: string) => kv.delete(k),
+          getAlarm: async () => rec.alarm,
+          setAlarm: async (t: number | Date) => {
+            rec.alarm = t instanceof Date ? t.getTime() : t;
+          },
+          deleteAlarm: async () => {
+            rec.alarm = null;
+          },
+        },
       };
-      entry = { object: new Watchers(state as unknown as DurableObjectState, {} as Env), accepted };
+      rec.object = new Watchers(state as unknown as DurableObjectState, envProxy);
+      entry = rec;
       objects.set(name, entry);
     }
     return entry;
   };
-  return {
-    getByName: (name: string) => get(name).object,
-    sockets: (name: string) => get(name).accepted.filter((a) => a.ws.closed === null),
-  };
+  return ns;
 }

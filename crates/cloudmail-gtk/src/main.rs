@@ -33,7 +33,7 @@ fn main() -> glib::ExitCode {
     let ensure = move |app: &gtk::Application| {
         let open = main_ui.borrow().clone().filter(|ui| ui.is_open());
         open.unwrap_or_else(|| {
-            let ui = ui::Ui::new(app, config::load());
+            let ui = ui::Ui::new(app, config::load_fast());
             main_ui.replace(Some(ui.clone()));
             ui
         })
@@ -52,7 +52,7 @@ fn main() -> glib::ExitCode {
         let ui = ensure(app);
         ui.present();
         if uri.starts_with("mailto:") {
-            ui::compose::open(&ui, util::parse_mailto(uri));
+            ui.open_mailto(uri);
             return;
         }
         match Link::parse(uri) {

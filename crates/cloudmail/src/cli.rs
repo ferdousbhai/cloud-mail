@@ -93,6 +93,8 @@ pub enum Command {
 
     /// Stream new and updated threads as they arrive
     Watch(WatchArgs),
+    /// Fetch unread Inbox threads and pending Screener senders in one call (for status bars)
+    Bar(BarArgs),
 
     /// Manage the addresses the worker receives and sends from
     #[command(subcommand)]
@@ -146,6 +148,13 @@ pub enum SkillCommand {
     Install,
     /// Remove the skill and link that `skill install` created; anything else is left alone
     Remove,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct BarArgs {
+    /// Maximum number of unread Inbox threads
+    #[arg(long, short = 'n', default_value_t = 100)]
+    pub limit: u32,
 }
 
 #[derive(Args, Debug, Clone)]
