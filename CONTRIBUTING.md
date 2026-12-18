@@ -1,6 +1,6 @@
 # Contributing to Cloudmail
 
-Issues and pull requests: [github.com/ferdousbhai/cloud-mail](https://github.com/ferdousbhai/cloud-mail).
+Issues and pull requests: [github.com/ferdousbhai/cloudmail](https://github.com/ferdousbhai/cloudmail).
 Architecture index and coding invariants: [AGENTS.md](AGENTS.md).
 
 ## Development

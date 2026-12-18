@@ -1,5 +1,5 @@
 {
-  "product": "cloud-mail",
+  "product": "cloudmail",
   "groups": {
     "agent_skill.rs": "67ca2428b5930d9be33a6425fa28b83e8ea6d430f75255f2a8eafad5c74af397",
     "recall_client.rs": "6584268e8c85ef945f3334a729653f241f5df863b377eb330a160f656b6820f0",

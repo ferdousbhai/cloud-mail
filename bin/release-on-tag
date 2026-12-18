@@ -18,7 +18,7 @@ cd "$(dirname "$0")/.."
 version="${1:?usage: bin/release-on-tag <version> [--dry-run|--omarchy-pkgs]}"
 dry_run=$([[ ${2:-} == --dry-run ]] && echo 1 || echo 0)
 tag="v$version"
-gh_repo=ferdousbhai/cloud-mail
+gh_repo=ferdousbhai/cloudmail
 log_dir="${XDG_STATE_HOME:-$HOME/.local/state}/cloudmail"
 mkdir -p "$log_dir"
 log="$log_dir/release-$version.log"

@@ -56,7 +56,7 @@ docker run --rm --platform "$platform" -e BUILD_ARCH="$architecture" -e BUILD_VE
     git config --global --add safe.directory /source/.git
     commit=$(git -C /source rev-parse HEAD)
     mkdir /build
-    git -C /source archive --prefix="cloud-mail-$BUILD_VERSION/" HEAD | gzip -n > /build/source.tar.gz
+    git -C /source archive --prefix="cloudmail-$BUILD_VERSION/" HEAD | gzip -n > /build/source.tar.gz
     git -C /source show HEAD:packaging/aur/cloudmail/PKGBUILD > /build/PKGBUILD
     sum=$(sha256sum /build/source.tar.gz | cut -d" " -f1)
     sed -i -e "s|^source=.*|source=(source.tar.gz)|" -e "s/^sha256sums=.*/sha256sums=(\x27$sum\x27)/" /build/PKGBUILD

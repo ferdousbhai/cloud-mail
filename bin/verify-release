@@ -11,7 +11,7 @@ case "$arch" in
 esac
 [[ $(uname -m) == "$arch" ]] || { echo 'A native runner is required.' >&2; exit 1; }
 cd "$(dirname "$0")/.."
-releases=https://github.com/ferdousbhai/cloud-mail/releases/download/v$version
+releases=https://github.com/ferdousbhai/cloudmail/releases/download/v$version
 # The published installer is this checkout's, byte for byte, or nothing runs: the release's tag is what is checked out
 # (verify-release.yml), so for a sound release the two are one file. What then runs is the copy here, and nothing
 # downloaded is executed.

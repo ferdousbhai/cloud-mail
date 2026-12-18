@@ -4,7 +4,7 @@ pkgver=0.13.7
 pkgrel=1
 pkgdesc="Email for people and organizations on their own domains, run from their own Cloudflare account (CLI + GTK app)"
 arch=('x86_64' 'aarch64')
-url="https://github.com/ferdousbhai/cloud-mail"
+url="https://github.com/ferdousbhai/cloudmail"
 license=('MIT' 'ISC')  # ISC: the Lucide icons compiled into cloudmail-gtk (THIRD_PARTY_NOTICES.md)
 # The API token and other secrets live only in the Secret Service, so one is
 # required; Omarchy ships gnome-keyring with an unlocked default keyring.
@@ -19,7 +19,7 @@ optdepends=(
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('SKIP')  # bin/release-on-tag pins it in the omarchy-pkgs copy, bin/build-package in CI
 
-_srcdir() { echo "$srcdir/cloud-mail-$pkgver"; }
+_srcdir() { echo "$srcdir/cloudmail-$pkgver"; }
 
 prepare() {
   cd "$(_srcdir)"

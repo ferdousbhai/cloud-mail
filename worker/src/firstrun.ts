@@ -323,7 +323,7 @@ export function resultPage(plan: Plan, outcome: SetupOutcome): Response {
 <p>Mail to ${esc(plan.address)} comes to your Cloudmail. Read it at <a href="https://${esc(plan.host)}/">${esc(plan.host)}</a>, signing in with your Cloudflare account. The address can take a few minutes to start working.</p>
 <p><a class="button" href="https://${esc(plan.host)}/">Open ${esc(plan.host)}</a></p>
 <h2>Your admin key</h2>
-<p>Save it in your password manager now; it won't be shown again. The <a href="https://github.com/ferdousbhai/cloud-mail#readme">cloudmail</a> command signs in with it to invite people and manage the Worker.</p>
+<p>Save it in your password manager now; it won't be shown again. The <a href="https://github.com/ferdousbhai/cloudmail#readme">cloudmail</a> command signs in with it to invite people and manage the Worker.</p>
 <code>${esc(outcome.adminKey)}</code>
 ${steps}`,
   );

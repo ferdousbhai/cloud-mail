@@ -2,7 +2,7 @@
 
 Self-hosted email on your own domains, running entirely inside your Cloudflare account (Email Routing, Email Service, D1, R2, Durable Objects): no mail server, no IMAP, no third-party mail provider. Ships with a HEY-style **Screener**, a fast native Linux desktop app (GTK4 + WebKitGTK), a browser PWA, an Omarchy bar widget, a JSON-first CLI, and a remote MCP server for AI agents.
 
-No command line? [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/ferdousbhai/cloud-mail/tree/main/worker) deploys Cloudmail to your Cloudflare account and configures it from a browser ([guide](docs/deploy.md)).
+No command line? [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/ferdousbhai/cloudmail/tree/main/worker) deploys Cloudmail to your Cloudflare account and configures it from a browser ([guide](docs/deploy.md)).
 
 <sub>Not affiliated with [maillab/cloud-mail](https://github.com/maillab/cloud-mail) or [CloudMailin](https://www.cloudmailin.com).</sub>
 
@@ -42,7 +42,7 @@ Requirements:
 
 ```sh
 sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT &&
-  curl -fsSLo "$f" https://github.com/ferdousbhai/cloud-mail/releases/download/v0.13.7/install.sh &&
+  curl -fsSLo "$f" https://github.com/ferdousbhai/cloudmail/releases/download/v0.13.7/install.sh &&
   echo "0b7b199c601ebc2010eeffa2d9de82b64560228a920bb8aff80772b420ba8d1c  $f" | sha256sum -c && bash "$f"'
 ```
 
@@ -50,7 +50,7 @@ Downloads `install.sh` to a root-owned temp file, verifies its SHA-256, pins sig
 
 ```sh
 repo=cloudmail; [ "$(uname -m)" = aarch64 ] && repo=cloudmail-aarch64
-release=https://github.com/ferdousbhai/cloud-mail/releases/latest/download
+release=https://github.com/ferdousbhai/cloudmail/releases/latest/download
 curl -fsSLO "$release/$repo-signing-key.asc"
 gpg --show-keys "$repo-signing-key.asc"       # must show 52130299581DAD685226900CA89CA1A6A1E74251
 sudo pacman-key --add "$repo-signing-key.asc"
@@ -64,7 +64,7 @@ sudo pacman -Syu cloudmail npm                # Omarchy: omarchy pkg add cloudma
 **Other Linux (CLI only):** download a static musl release archive (`x86_64` / `aarch64`, with `SHA256SUMS`); keep the unpacked `worker/` directory for `cloudmail setup` (or pass `--worker-dir`). Or build via Cargo from a clone:
 
 ```sh
-cargo install --locked --git https://github.com/ferdousbhai/cloud-mail cloudmail
+cargo install --locked --git https://github.com/ferdousbhai/cloudmail cloudmail
 ```
 
 ### From source
@@ -72,7 +72,7 @@ cargo install --locked --git https://github.com/ferdousbhai/cloud-mail cloudmail
 Needs Rust **1.89+** (CLI) / **1.95+** (desktop app), Node.js, GTK 4.16+, and WebKitGTK 6.0 (Debian 13: `apt install libgtk-4-dev libwebkitgtk-6.0-dev`):
 
 ```sh
-git clone https://github.com/ferdousbhai/cloud-mail && cd cloud-mail
+git clone https://github.com/ferdousbhai/cloudmail && cd cloudmail
 ./install.sh                       # installs cloudmail (cmail) to ~/.local/bin + desktop app
 # CLOUDMAIL_NO_GTK=1 ./install.sh  # CLI only
 ```
@@ -195,7 +195,7 @@ cloudmail web status
 </p>
 
 ```sh
-omarchy plugin add https://github.com/ferdousbhai/cloud-mail.git --enable
+omarchy plugin add https://github.com/ferdousbhai/cloudmail.git --enable
 omarchy plugin update ferdousbhai.cloudmail
 omarchy plugin remove ferdousbhai.cloudmail
 ```

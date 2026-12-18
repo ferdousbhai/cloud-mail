@@ -23,18 +23,18 @@ pinned=0
 for page in ../../README.md ../../CONTRIBUTING.md ../../docs/*.md ../../skills/cloudmail/SKILL.md; do
   ! grep -nE '\|[[:space:]]*(sudo[[:space:]]+)?(ba|z)?sh([[:space:]]|$)' "$page" \
     || { echo "$page pipes into a shell: download install.sh, check its SHA-256, then run it" >&2; exit 1; }
-  ! grep -nE 'curl.*install\.sh' "$page" | grep -vE '^[0-9]+:  curl -fsSLo "\$f" https://github\.com/ferdousbhai/cloud-mail/releases/download/v[0-9.]+/install\.sh &&$' \
+  ! grep -nE 'curl.*install\.sh' "$page" | grep -vE '^[0-9]+:  curl -fsSLo "\$f" https://github\.com/ferdousbhai/cloudmail/releases/download/v[0-9.]+/install\.sh &&$' \
     || { echo "$page downloads install.sh some other way than root's own checked file" >&2; exit 1; }
   # Each download is the middle of one root command: its own file before it, the check of this tree's file and
   # that same file run after it.
   before="sudo bash -c 'f=\$(mktemp) && trap \"rm -f \$f\" EXIT &&" check="  echo \"$(sha256sum install.sh | cut -d' ' -f1)  \$f\" | sha256sum -c && bash \"\$f\"" \
     awk '
       wanted { if (index($0, ENVIRON["check"]) != 1 || $0 !~ /\x27$/) bad = 1; wanted = 0 }
-      /^  curl -fsSLo "\$f" https:\/\/github\.com\/ferdousbhai\/cloud-mail\/releases\/download\/v[0-9.]+\/install\.sh &&$/ { wanted = 1; if (last != ENVIRON["before"]) bad = 1 }
+      /^  curl -fsSLo "\$f" https:\/\/github\.com\/ferdousbhai\/cloudmail\/releases\/download\/v[0-9.]+\/install\.sh &&$/ { wanted = 1; if (last != ENVIRON["before"]) bad = 1 }
       { last = $0 }
       END { exit bad || wanted }' "$page" \
     || { echo "$page downloads install.sh without root checking this tree's SHA-256 and running that same file" >&2; exit 1; }
-  pinned=$((pinned + $(sed -n 's|^  curl -fsSLo "\$f" https://github.com/ferdousbhai/cloud-mail/releases/download/v\([0-9.]*\)/install.sh &&$|\1|p' "$page" | grep -c . || true)))
+  pinned=$((pinned + $(sed -n 's|^  curl -fsSLo "\$f" https://github.com/ferdousbhai/cloudmail/releases/download/v\([0-9.]*\)/install.sh &&$|\1|p' "$page" | grep -c . || true)))
 done
 (( pinned >= 2 )) || { echo "The README and the agent skill each need a checked install command" >&2; exit 1; }
 

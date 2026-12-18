@@ -775,7 +775,7 @@ fn resolve_worker_dir_in(flag: Option<&Path>, local: &Path, packaged: &[&Path], 
         return Ok(dest);
     }
     Err(CliError::usage("couldn't find the cloudmail worker source")
-        .hint("install the cloudmail package, run from a clone (git clone https://github.com/ferdousbhai/cloud-mail), or pass --worker-dir"))
+        .hint("install the cloudmail package, run from a clone (git clone https://github.com/ferdousbhai/cloudmail), or pass --worker-dir"))
 }
 
 /// Whether node_modules was installed after package.json and package-lock.json last changed (a package upgrade
@@ -1136,7 +1136,7 @@ fn login(w: &mut Cf, cf: &str) -> CliResult<Value> {
         }
     }
     Err(CliError::new("not_logged_in", Kind::Auth, "not logged in to Cloudflare").hint(format!(
-        "run `{cf} auth login`, or set CLOUDFLARE_API_TOKEN to a token with the permissions listed in the README (https://github.com/ferdousbhai/cloud-mail#get-started)"
+        "run `{cf} auth login`, or set CLOUDFLARE_API_TOKEN to a token with the permissions listed in the README (https://github.com/ferdousbhai/cloudmail#get-started)"
     )))
 }
 

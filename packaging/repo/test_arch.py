@@ -157,14 +157,14 @@ class VerificationTests(unittest.TestCase):
                        CURL_LOG=str(root / 'curl-args'), PUBLISHED=str(published))
             # From anywhere: the installer compared and mounted is the one beside the script.
             subprocess.run(['bash', str(ROOT / 'bin/verify-release'), '0.4.2', 'aarch64'], env=env, check=True, cwd=root)
-            self.assertIn('https://github.com/ferdousbhai/cloud-mail/releases/download/v0.4.2/install.sh\n',
+            self.assertIn('https://github.com/ferdousbhai/cloudmail/releases/download/v0.4.2/install.sh\n',
                           (root / 'curl-args').read_text())
             args = log.read_text()
             # The installer that runs is the checkout's, mounted read-only: nothing in the container downloads one.
             self.assertIn(f'-v\n{ROOT}/packaging/repo/install.sh:/source/packaging/repo/install.sh:ro\n', args)
             self.assertIn('\n    bash /source/packaging/repo/install.sh\n', args)
             self.assertNotRegex(args, r'(curl|wget) --')
-            self.assertIn('CLOUDMAIL_RELEASES_URL=https://github.com/ferdousbhai/cloud-mail/releases/download/v0.4.2', args)
+            self.assertIn('CLOUDMAIL_RELEASES_URL=https://github.com/ferdousbhai/cloudmail/releases/download/v0.4.2', args)
             self.assertNotIn('releases/latest', args)
             self.assertIn('test-arm:latest', args)
             self.assertIn('linux/arm64', args)
@@ -296,7 +296,7 @@ class ReleaseTests(unittest.TestCase):
             (root / 'packaging/repo/install.sh').write_text('installer fixture\n')
             # The install command of the README and the skill names the release whose install.sh it checks.
             pin = '0.4.1' if failure == 'install-pin' else '0.4.2'
-            command = f'  curl -fsSLo "$f" https://github.com/ferdousbhai/cloud-mail/releases/download/v{pin}/install.sh &&\n'
+            command = f'  curl -fsSLo "$f" https://github.com/ferdousbhai/cloudmail/releases/download/v{pin}/install.sh &&\n'
             (root / 'skills/cloudmail').mkdir(parents=True)
             for page in ('README.md', 'skills/cloudmail/SKILL.md'):
                 (root / page).write_text(command)
@@ -413,8 +413,8 @@ done
                 # Each package was signed only once GitHub's attestation tied it to the packages workflow, the tag
                 # and its commit.
                 for arch in ('x86_64', 'aarch64'):
-                    self.assertRegex(calls, rf'gh attestation verify \S+/cloudmail-0\.4\.2-1-{arch}\.pkg\.tar\.zst --repo ferdousbhai/cloud-mail '
-                                     rf'--signer-workflow ferdousbhai/cloud-mail/\.github/workflows/packages\.yml --source-ref refs/tags/v0\.4\.2 '
+                    self.assertRegex(calls, rf'gh attestation verify \S+/cloudmail-0\.4\.2-1-{arch}\.pkg\.tar\.zst --repo ferdousbhai/cloudmail '
+                                     rf'--signer-workflow ferdousbhai/cloudmail/\.github/workflows/packages\.yml --source-ref refs/tags/v0\.4\.2 '
                                      rf'--source-digest {commit} --deny-self-hosted-runners\n')
                 self.assertLess(calls.index('gh attestation verify'), calls.index('--detach-sign'))
                 self.assertEqual((assets / 'install.sh').read_text(), 'installer fixture\n')

@@ -1,4 +1,4 @@
-# cloud-mail
+# cloudmail
 
 Self-hosted email on user-owned domains: a Cloudflare Worker (`cloudmail setup`, multi-user via `user invite` / `connect`), `cloudmail` CLI (alias `cmail`), GTK4 desktop app, browser PWA, Omarchy bar widget, and remote MCP server. Not for HEY, Gmail, or iCloud Mail (`hey`, `gwscli`, `icloud`).
 Docs: `README.md`, `docs/API.md`, `docs/deploy.md`, `docs/screening.md`, `CONTRIBUTING.md`, `CHANGELOG.md`. CI speedups: `.agents/skills/faster-ci/SKILL.md`.

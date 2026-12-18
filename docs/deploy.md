@@ -1,6 +1,6 @@
 # Cloudmail from a browser
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/ferdousbhai/cloud-mail/tree/main/worker)
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/ferdousbhai/cloudmail/tree/main/worker)
 
 Deploy your own Cloudmail Worker with no command line: Cloudflare clones `worker/` to your GitHub account, deploys it to your Cloudflare account, and runs first-time setup from the Worker's own page. Equivalent to `cloudmail setup` ([README](../README.md#get-started)).
 

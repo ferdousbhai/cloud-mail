@@ -62,7 +62,7 @@ done
 # The plugin reaches nothing itself, and has the one timer, whose period the README states. The one address it holds
 # is the install page, which a card with no cloudmail hands the browser.
 if grep -nE 'XMLHttpRequest|fetch\(|https?://|WebSocket' "$plugin"/*.qml "$plugin"/*.sh \
-  | grep -vE '/Widget\.qml:[0-9]+:  readonly property string installPage: "https://github\.com/ferdousbhai/cloud-mail#install"$'; then
+  | grep -vE '/Widget\.qml:[0-9]+:  readonly property string installPage: "https://github\.com/ferdousbhai/cloudmail#install"$'; then
   echo "check-plugin: the plugin reaches the network" >&2
   exit 1
 fi
@@ -201,7 +201,7 @@ reads() { last card "$1" "$2"; }
 ran() { last ran "$1" "$2"; }
 # A click on the card's install button has to hand the browser the install page, and nothing else, within the
 # seconds given.
-page=https://github.com/ferdousbhai/cloud-mail#install
+page=https://github.com/ferdousbhai/cloudmail#install
 installs() { # seconds
   rm -f "$work/opened"
   ask 'click Install Cloudmail…'

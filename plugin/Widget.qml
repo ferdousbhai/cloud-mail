@@ -208,7 +208,7 @@ BarWidget {
   function openScreener() { run("bash " + quoted(here + "/open.sh") + " screener") }
   // With no cloudmail, the page that says how to install it, in the browser. A fixed address: nothing from settings,
   // the environment or a command's output is part of what runs.
-  readonly property string installPage: "https://github.com/ferdousbhai/cloud-mail#install"
+  readonly property string installPage: "https://github.com/ferdousbhai/cloudmail#install"
   function openInstallPage() {
     popupOpen = false
     Quickshell.execDetached(["xdg-open", installPage])
