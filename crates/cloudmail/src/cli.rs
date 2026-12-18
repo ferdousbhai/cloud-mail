@@ -980,6 +980,7 @@ pub enum ConfigKey {
     ApiUrl,
     ApiToken,
     PollSeconds,
+    LocalCache,
 }
 
 #[derive(Args, Debug)]

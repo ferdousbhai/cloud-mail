@@ -282,6 +282,8 @@ test("signing out ends the session in the Worker, not only in the browser; only 
   expect((await web("GET", "/auth/logout", [session!])).status).toBe(405);
   const out = await web("POST", "/auth/logout", [session!], { "x-cloudmail": "web" });
   expect(out.status).toBe(200);
+  expect(out.headers.get("clear-site-data")).toBe('"cache", "storage"');
+  expect(out.headers.get("cache-control")).toBe("no-store");
   expect(out.headers.getSetCookie()[0]).toStartWith("__Host-cloudmail-session=; Path=/; Max-Age=0");
   expect(db.query("SELECT COUNT(*) AS n FROM web_sessions").get()).toEqual({ n: 0 });
   // The cookie kept anyway opens nothing.

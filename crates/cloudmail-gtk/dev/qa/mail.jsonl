@@ -89,15 +89,17 @@
 {"do":"key","keys":"<Control>a"}
 {"do":"key","keys":"BackSpace"}
 
-# A worker that stops answering (the stand-in goes down on a search for "worker down"): the list says why it could
-# not load, and what the window does on its own account, here checking for new mail and the counts in the sidebar,
-# says so in a line above the list for as long as it fails. Up again, R loads the list and the line goes.
+# A worker that stops answering (the stand-in goes down on a search for "worker down"): returning to a cached
+# Inbox keeps the cached list visible under a trouble line saying why refresh failed; pressing R does a hard
+# reload (clearing the list to the error page while counts and new-mail checks also fail). Up again, R clears it.
 {"do":"type","text":"worker down"}
 {"do":"key","keys":"Return"}
 {"do":"wait","role":"label","name":"No matches.","visible":true}
 {"do":"key","keys":"Escape"}
-{"do":"wait","role":"label","name":"Couldn't load mail\n\nthe stand-in worker is down\n\nPress R to retry","visible":true}
+{"do":"wait","role":"list-item","name":"Trail map for Saturday","visible":true}
+{"do":"wait","role":"label","name":"Couldn't refresh the list: the stand-in worker is down","visible":true}
 {"do":"key","keys":"R"}
+{"do":"wait","role":"label","name":"Couldn't load mail\n\nthe stand-in worker is down\n\nPress R to retry","visible":true}
 {"do":"wait","role":"label","name":"2 things the window does in the background failed: the stand-in worker is down","visible":true}
 {"do":"shot","path":"trouble.png"}
 {"do":"key","keys":"slash"}

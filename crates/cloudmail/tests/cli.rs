@@ -3232,3 +3232,54 @@ fn listing_starred_and_labelled_threads_auto_page_past_200_and_emit_more_breadcr
         "{last_req}"
     );
 }
+
+#[test]
+fn local_cache_defaults_on_and_wipes_on_disable_or_logout() {
+    let m = mock(|r| match (r.method.as_str(), r.path.as_str()) {
+        ("GET", "/api/machines") => ok(json!({ "machines": [
+            { "id": "k_other", "name": "desk", "created_at": 1_700_000_000_000i64, "current": false },
+            { "id": "k_here", "name": "laptop", "created_at": 1_700_000_100_000i64, "current": true },
+        ] })),
+        ("DELETE", _) => ok(json!({ "ok": true })),
+        _ => default_handler(r),
+    });
+    let home = temp_home("local-cache-cli");
+    let config_dir = home.join("config");
+    let cache_dir = home.join("cache");
+    let db_path = cache_dir.join("cloudmail/cache.db");
+    let run = |args: &[&str]| {
+        cloudmail_env(
+            &m,
+            args,
+            None,
+            &[
+                ("XDG_CONFIG_HOME", Some(config_dir.to_str().unwrap())),
+                ("XDG_CACHE_HOME", Some(cache_dir.to_str().unwrap())),
+            ],
+        )
+    };
+
+    // Defaults to enabled.
+    let v = json_out(&run(&["config", "show"]));
+    assert_eq!(v["data"]["local_cache"], true);
+
+    // Turning off writes config.toml and deletes any existing local cache.db.
+    std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+    std::fs::write(&db_path, b"sqlite").unwrap();
+    assert!(run(&["config", "set", "local-cache", "false"]).status.success());
+    assert!(!db_path.exists());
+    assert_eq!(json_out(&run(&["config", "show"]))["data"]["local_cache"], false);
+
+    // Re-enabling persists true.
+    assert!(run(&["config", "set", "local-cache", "true"]).status.success());
+    assert_eq!(json_out(&run(&["config", "show"]))["data"]["local_cache"], true);
+
+    // Signing out another machine leaves this machine's cache alone; signing out this machine wipes it.
+    std::fs::write(&db_path, b"sqlite").unwrap();
+    assert!(run(&["machine", "remove", "k_other", "--yes"]).status.success());
+    assert!(db_path.exists());
+    assert!(run(&["machine", "remove", "k_here", "--yes"]).status.success());
+    assert!(!db_path.exists());
+
+    let _ = std::fs::remove_dir_all(&home);
+}

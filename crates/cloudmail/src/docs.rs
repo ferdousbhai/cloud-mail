@@ -373,6 +373,7 @@ pub const EXAMPLES: &[(&str, &[&str])] = &[
         &[
             "cloudmail config set api-url https://cloudmail.you.workers.dev",
             "cloudmail config set poll-seconds 30",
+            "cloudmail config set local-cache false",
         ],
     ),
     ("config path", &["cloudmail config path"]),

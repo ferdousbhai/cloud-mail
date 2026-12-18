@@ -119,6 +119,8 @@ a { color: var(--accent); }
 
 /* ---------- reading ---------- */
 .read { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.thread-pane { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
+.thread-pane[hidden], .placeholder[hidden] { display: none; }
 .bar { display: flex; align-items: center; gap: 2px; padding: 8px 12px; border-bottom: 1px solid var(--line); min-height: 49px; flex-wrap: wrap; row-gap: 6px; }
 .bar .grow { flex: 1; }
 .tool { display: inline-flex; align-items: center; gap: 6px; background: none; border: 0; border-radius: var(--radius); padding: 7px 9px; color: var(--dim); }

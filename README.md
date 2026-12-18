@@ -184,7 +184,7 @@ cloudmail web status
 - **Cloudflare OAuth client** (create once under *Manage Account › OAuth clients*): response types *Code* + *ID Token*, grant *Authorization Code*, token auth *None (PKCE)*, redirect URL `https://mail.yourdomain.com/auth/callback` (one per host), scope *User Details Read*. `web cloudflare` pins sign-in to your Cloudflare `/user` ID.
 - **Google OAuth client**: *Web application* with redirect URI `https://mail.yourdomain.com/auth/callback`; `web google` stores the secret as Worker secret `GOOGLE_CLIENT_SECRET` via stdin.
 - **Headless token permissions**: also add **Zone: Workers Routes (Edit)**, **User: User Details (Read)**, and (to remove legacy Cloudflare Access apps) **Account: Access: Apps and Policies (Edit)**.
-- **Features**: Screener, Inbox (*New for you* / *Previously seen*), **Reply Later**, **Set Aside**, **snooze**, Gmail-style search (`from:`, `has:attachment`, `older_than:7d`, `is:starred`, `label:`), stars (`*`), colored labels (`t`), forward (`f`/`F`), 10-second server-side **Undo Send**, sanitized sandboxed HTML frames with strict CSP, WebSocket push, and installable PWA (caches app shell only, never mail). Note: `s`/`l` map to Set Aside / Reply Later in web, and star / labels in desktop.
+- **Features**: Screener, Inbox (*New for you* / *Previously seen*), **Reply Later**, **Set Aside**, **snooze**, Gmail-style search (`from:`, `has:attachment`, `older_than:7d`, `is:starred`, `label:`), stars (`*`), colored labels (`t`), forward (`f`/`F`), 10-second server-side **Undo Send**, sanitized sandboxed HTML frames with strict CSP, WebSocket push, and installable PWA with instant in-tab + bounded per-account IndexedDB stale-while-revalidate caching (wiped on sign-out via `Clear-Site-Data`, session expiry, or account switch; `/api/*` stays `private, no-store`). Note: `s`/`l` map to Set Aside / Reply Later in web, and star / labels in desktop.
 
 ## Bar widget
 
@@ -263,13 +263,14 @@ MCP tools support listing, searching, reading (with `reply_notes`), organizing (
 
 - **Credentials**: bearer tokens live only in Secret Service (refuses to fall back to plaintext files). All machine tokens, invites, web sessions, and MCP OAuth codes/tokens are stored on the Worker as SHA-256 hashes (only the first admin machine uses the `API_TOKEN` secret).
 - **Untrusted HTML**: desktop WebKitGTK disables JavaScript and remote loads and opens links externally; web sanitizes HTML on the Worker and renders inside a sandboxed iframe with strict CSP and remote images off by default.
-- **Web auth & CSRF**: Worker verifies OIDC ID tokens directly (JWKS RS256, `iss`, `aud`, `exp`, `nonce`, PKCE, `state`), issues 24h HMAC-signed `HttpOnly; Secure; SameSite=Lax` `__Host-` cookies backed by revocable D1 sessions, and requires `x-cloudmail: web` + `Sec-Fetch-Site: same-origin` on writes.
+- **Web auth & CSRF**: Worker verifies OIDC ID tokens directly (JWKS RS256, `iss`, `aud`, `exp`, `nonce`, PKCE, `state`), issues 24h HMAC-signed `HttpOnly; Secure; SameSite=Lax` `__Host-` cookies backed by revocable D1 sessions, sends `Clear-Site-Data: "cache", "storage"` on sign-out, keeps `/api/*` `Cache-Control: private, no-store`, and requires `x-cloudmail: web` + `Sec-Fetch-Site: same-origin` on writes.
+- **Local desktop cache**: the desktop app keeps a private `0600` SQLite cache (`$XDG_CACHE_HOME/cloudmail/cache.db`) of mailbox metadata and up to 200 recent threads (50 MiB cap) for instant startup, reading, and full-mailbox Recall search. Disable and wipe it anytime in **Settings** or `cloudmail config set local-cache false`; it also wipes automatically on `401` sign-out, account switch, or `machine remove`.
 - **MCP OAuth 2.1**: exact registered redirect URIs, zero-script consent page, PKCE S256, 2-minute single-use codes, 1h access tokens, 30d rotating refresh tokens (replay revokes the entire grant), non-admin scope, no mail deletion.
 - **Anti-spoofing & durability**: Screener trusts `From` only on DMARC pass or aligned DKIM/SPF when no DMARC policy exists. Unparseable/unstorable inbound mail is never bounced; raw bytes go to R2 under `failed/`.
 
 ## Optional Recall search
 
-Prefix a desktop search with `~ QUERY` to semantically rerank currently loaded thread headers/snippets via an optional local Recall service (does not query the full archive or bodies; bounded timeout; falls back to server text search if unavailable; Cloudmail never installs Recall or downloads models).
+Prefix a desktop search with `~ QUERY` to semantically rerank the full cached mailbox via an optional local Recall service (or currently loaded threads if the `0600` local cache is turned off in **Settings** / `cloudmail config set local-cache false`; bounded timeout; falls back to server text search if unavailable; Cloudmail never installs Recall or downloads models).
 
 ## Contributing
 

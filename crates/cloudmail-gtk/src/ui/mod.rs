@@ -5,6 +5,7 @@ mod html;
 mod labels;
 mod people;
 mod rows;
+mod settings;
 mod shortcuts;
 
 use gtk::{gdk, gio, glib, glib::clone, pango, prelude::*};
@@ -13,10 +14,12 @@ use omui::tr;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use webkit6::prelude::*;
 
 use crate::api::{Client, Draft as Saved, Identities, Label, PendingSender, SearchQuery, ThreadDetail, ThreadSummary};
+use crate::cache::LocalCache;
 use crate::config::{self, Config};
 use crate::util::{self, Draft};
 
@@ -259,6 +262,10 @@ struct RenderKey {
 pub struct Ui {
     pub window: gtk::ApplicationWindow,
     pub client: Option<Client>,
+    api_url: Option<String>,
+    /// Private local SQLite cache (`$XDG_CACHE_HOME/cloudmail/cache.db`, `0600`). On by default; `None` when disabled.
+    local_cache: RefCell<Option<Arc<Mutex<LocalCache>>>>,
+    backfilled: Cell<bool>,
     pub identities: RefCell<Option<Identities>>,
     nav_views: Vec<View>,
     /// The date of the oldest thread the worker has given the list on show, which the next page is asked from.
@@ -602,6 +609,11 @@ impl Ui {
         omui::i18n::bind_tooltip(&people_btn, "Who else reads their mail on your worker; invite someone");
         people_btn.set_visible(false);
         sidebar.append(&people_btn);
+        let (settings_btn, settings_label) = sidebar_button(name::SETTINGS, &mut wide_only);
+        omui::i18n::bind_label(&settings_label, "Settings");
+        omui::i18n::bind_tooltip(&settings_btn, "Settings");
+        settings_btn.set_visible(config.is_ok());
+        sidebar.append(&settings_btn);
         let hint = gtk::Label::builder().xalign(0.0).build();
         omui::i18n::bind_label(&hint, "? all shortcuts");
         hint.add_css_class("hint");
@@ -839,9 +851,19 @@ impl Ui {
             .as_ref()
             .map(|c| c.poll_seconds)
             .unwrap_or(config::DEFAULT_POLL_SECONDS);
+        let api_url = config.as_ref().ok().map(|c| c.api_url.clone());
+        let local_cache = config
+            .as_ref()
+            .ok()
+            .filter(|c| c.local_cache)
+            .and_then(|c| LocalCache::open(&c.api_url).ok())
+            .map(|c| Arc::new(Mutex::new(c)));
         let ui = Rc::new(Self {
             window,
             client: config.as_ref().ok().map(Client::new),
+            api_url,
+            local_cache: RefCell::new(local_cache),
+            backfilled: Cell::new(false),
             identities: RefCell::new(None),
             nav_views,
             oldest: Cell::new(None),
@@ -1123,6 +1145,11 @@ impl Ui {
             ui,
             move |_| people::show(&ui)
         ));
+        settings_btn.connect_clicked(clone!(
+            #[weak]
+            ui,
+            move |_| settings::show(&ui)
+        ));
         if let Some(client) = ui.client.clone() {
             util::run(
                 move || client.me().map_err(|e| e.to_string()),
@@ -1188,6 +1215,7 @@ impl Ui {
         ));
 
         if ui.client.is_some() {
+            ui.hydrate_sidebar_from_cache();
             ui.set_view(View::Inbox);
             // `set_view(View::Inbox)` already fetches the Inbox page; `check_new` only needs the Screener.
             ui.check_new(false, true);
@@ -1442,7 +1470,152 @@ impl Ui {
         self.subtitle.set_plain("");
         self.clear_reader();
         self.selected_draft.take();
-        self.load_list(false);
+        // When the local cache already has this box, render immediately and soft-refresh in the background.
+        let hydrated = self.hydrate_view_from_cache(view);
+        self.load_list(hydrated);
+    }
+
+    pub(super) fn cache_enabled(&self) -> bool {
+        self.local_cache.borrow().is_some()
+    }
+
+    fn cache_handle(&self) -> Option<Arc<Mutex<LocalCache>>> {
+        self.local_cache.borrow().clone()
+    }
+
+    fn view_cache_key(&self, view: View) -> Option<String> {
+        match view {
+            View::Inbox => Some("inbox".into()),
+            View::Archive => Some("archive".into()),
+            View::Sent => Some("sent".into()),
+            View::Starred => Some("starred".into()),
+            View::Label => self.label.borrow().as_ref().map(|l| format!("label:{}", l.id)),
+            View::Screener | View::Drafts | View::Search => None,
+        }
+    }
+
+    fn hydrate_sidebar_from_cache(self: &Rc<Self>) {
+        let Some(handle) = self.cache_handle() else { return };
+        let Ok(cache) = handle.lock() else { return };
+        if let Some(counts) = cache.load_counts() {
+            self.show_counts(&counts, false);
+        }
+        if let Some(labels) = cache.load_labels() {
+            drop(cache);
+            self.show_labels(labels);
+        }
+    }
+
+    fn hydrate_view_from_cache(self: &Rc<Self>, view: View) -> bool {
+        let Some(handle) = self.cache_handle() else {
+            return false;
+        };
+        let Ok(cache) = handle.lock() else { return false };
+        if view == View::Screener {
+            let Some(senders) = cache.load_screener() else {
+                return false;
+            };
+            drop(cache);
+            *self.screener_threads.borrow_mut() = Vec::new();
+            *self.senders.borrow_mut() = senders;
+            self.rebuild_screener_rows(true);
+            return true;
+        }
+        let Some(key) = self.view_cache_key(view) else {
+            return false;
+        };
+        let Some(mut threads) = cache.load_view(&key) else {
+            return false;
+        };
+        drop(cache);
+        let deleting = self.deleting.borrow();
+        threads.retain(|t| !deleting.iter().any(|d| d.id == t.id));
+        drop(deleting);
+        self.oldest.set(threads.last().map(|t| t.last_at));
+        self.exhausted.set(threads.len() < PAGE as usize);
+        *self.threads.borrow_mut() = threads;
+        self.sync_threads_view();
+        true
+    }
+
+    /// Drops any open handle and removes the on-disk local cache immediately (called on opt-out or 401 sign-out).
+    fn wipe_local_cache(&self) {
+        if let Some(arc) = self.local_cache.borrow_mut().take() {
+            if let Ok(mut cache) = arc.lock() {
+                cache.mark_wiped();
+            }
+            if let Ok(mutex) = Arc::try_unwrap(arc)
+                && let Ok(cache) = mutex.into_inner()
+            {
+                cache.wipe();
+            }
+        } else {
+            let _ = config::wipe_local_cache();
+        }
+    }
+
+    pub(super) fn set_cache_enabled(self: &Rc<Self>, enabled: bool) -> Result<(), String> {
+        config::set_local_cache(enabled).map_err(|e| e.to_string())?;
+        if !enabled {
+            self.wipe_local_cache();
+            self.shell.toast(&tr("Local cache deleted"));
+            return Ok(());
+        }
+        let Some(api_url) = self.api_url.as_deref() else {
+            return Err("not configured".into());
+        };
+        let mut cache = LocalCache::open(api_url)?;
+        cache.save_counts(&self.counts.borrow());
+        let labels = self.labels.borrow().clone();
+        if !labels.is_empty() {
+            cache.save_labels(&labels);
+        }
+        let view = self.view.get();
+        if view == View::Screener {
+            cache.save_screener(&self.senders.borrow());
+        } else if let Some(key) = self.view_cache_key(view) {
+            cache.save_view(&key, &self.threads.borrow(), true);
+        }
+        if let Some(open) = self.current.borrow().as_ref() {
+            cache.save_thread_detail(open);
+        }
+        let handle = Arc::new(Mutex::new(cache));
+        *self.local_cache.borrow_mut() = Some(handle.clone());
+        self.backfilled.set(true);
+        self.shell.toast(&tr("Local cache enabled"));
+        self.backfill_cache(handle, &["inbox", "archive", "sent"]);
+        Ok(())
+    }
+
+    /// Warms the local cache with recent box headers in the background so local `~` Recall search covers the mailbox.
+    fn backfill_cache(&self, handle: Arc<Mutex<LocalCache>>, folders: &'static [&'static str]) {
+        let Some(client) = self.client.clone() else { return };
+        std::thread::spawn(move || {
+            const BACKFILL_PAGE: u32 = 100;
+            const BACKFILL_PAGES: usize = 2;
+            for &folder in folders {
+                let mut before = None;
+                for page in 0..BACKFILL_PAGES {
+                    if handle.lock().is_ok_and(|c| c.is_wiped()) {
+                        return;
+                    }
+                    let Ok(batch) = client.threads(folder, None, before, BACKFILL_PAGE) else {
+                        break;
+                    };
+                    let done = batch.len() < BACKFILL_PAGE as usize;
+                    before = batch.last().map(|t| t.last_at);
+                    if let Ok(mut c) = handle.lock() {
+                        if c.is_wiped() {
+                            return;
+                        }
+                        c.save_view(folder, &batch, page == 0);
+                    }
+                    if done {
+                        break;
+                    }
+                }
+            }
+        });
     }
 
     fn start_search(self: &Rc<Self>, q: String) {
@@ -1465,7 +1638,9 @@ impl Ui {
         } else if self.semantic_base.borrow().is_empty() {
             *self.semantic_base.borrow_mut() = self.threads.borrow().clone();
         }
-        let candidates = self.semantic_base.borrow().clone();
+        let loaded = self.semantic_base.borrow().clone();
+        let cache = self.cache_handle();
+        let using_cache = cache.is_some();
         let generation = self.list_gen.get() + 1;
         self.list_gen.set(generation);
         self.view.set(View::Search);
@@ -1474,11 +1649,19 @@ impl Ui {
         self.exhausted.set(true);
         self.list_loading.set(false);
         self.set_title(None, || tr("Semantic search"));
-        self.subtitle.set(|| tr("Searching locally loaded conversations…"));
+        if using_cache {
+            self.subtitle.set(|| tr("Searching cached conversations…"));
+        } else {
+            self.subtitle.set(|| tr("Searching locally loaded conversations…"));
+        }
         let ui = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let worded = query.clone();
             let outcome = gio::spawn_blocking(move || {
+                let candidates = match cache.and_then(|c| c.lock().ok().map(|g| g.recall_candidates(&loaded, 2000))) {
+                    Some(all) if !all.is_empty() => all,
+                    _ => loaded,
+                };
                 let records: Vec<_> = candidates
                     .iter()
                     .map(|thread| {
@@ -1504,7 +1687,11 @@ impl Ui {
                         candidates.into_iter().map(|t| (t.id.clone(), t)).collect();
                     *ui.threads.borrow_mut() = ids.iter().filter_map(|id| by_id.remove(id)).collect();
                     ui.sync_threads_view();
-                    ui.subtitle.set(|| tr("Semantic matches in loaded mail · local Recall"));
+                    if using_cache {
+                        ui.subtitle.set(|| tr("Semantic matches in cached mail · local Recall"));
+                    } else {
+                        ui.subtitle.set(|| tr("Semantic matches in loaded mail · local Recall"));
+                    }
                 }
                 _ => {
                     ui.start_search(query);
@@ -1572,8 +1759,9 @@ impl Ui {
         }
         let query = self.query.borrow().clone();
         let refined = self.refined(None);
-        util::run(
-            move || -> Result<Loaded, String> {
+        let cache_key = self.view_cache_key(view);
+        util::run_api(
+            move || -> Result<Loaded, crate::api::Error> {
                 if let Some(refined) = refined {
                     return Ok((client.search_threads(&refined)?, Vec::new(), None));
                 }
@@ -1596,7 +1784,7 @@ impl Ui {
                         Err(e) if e.kind == cloudmail_api::ErrorKind::WorkerOutdated => {
                             Ok((Vec::new(), Vec::new(), Some(e.to_string())))
                         }
-                        Err(e) => Err(e.to_string()),
+                        Err(e) => Err(e),
                     },
                     _ => Ok((client.threads(view.folder(), None, None, PAGE)?, Vec::new(), None)),
                 }
@@ -1604,7 +1792,7 @@ impl Ui {
             clone!(
                 #[weak(rename_to = ui)]
                 self,
-                move |result: Result<Loaded, String>| {
+                move |result: Result<Loaded, crate::api::Error>| {
                     if ui.list_gen.get() != generation {
                         return;
                     }
@@ -1613,6 +1801,11 @@ impl Ui {
                             ui.list_loading.set(false);
                             ui.oldest.set(threads.last().map(|t| t.last_at));
                             if view == View::Screener {
+                                if let Some(handle) = ui.cache_handle()
+                                    && let Ok(mut cache) = handle.lock()
+                                {
+                                    cache.save_screener(&senders);
+                                }
                                 ui.observe_screener(&senders);
                                 let senders_changed = !soft || *ui.senders.borrow() != senders;
                                 *ui.screener_threads.borrow_mut() = threads;
@@ -1638,6 +1831,21 @@ impl Ui {
                                 {
                                     row.unread = false;
                                 }
+                                if let Some(key) = &cache_key
+                                    && let Some(handle) = ui.cache_handle()
+                                {
+                                    let need_backfill = if let Ok(mut cache) = handle.lock() {
+                                        cache.save_view(key, &threads, true);
+                                        view == View::Inbox
+                                            && !ui.backfilled.replace(true)
+                                            && (!cache.has_view("archive") || !cache.has_view("sent"))
+                                    } else {
+                                        false
+                                    };
+                                    if need_backfill {
+                                        ui.backfill_cache(handle, &["archive", "sent"]);
+                                    }
+                                }
                                 if view == View::Inbox {
                                     ui.observe_inbox(&threads);
                                 }
@@ -1647,15 +1855,19 @@ impl Ui {
                             }
                         }
                         Err(e) => {
+                            if e.kind == cloudmail_api::ErrorKind::Unauthorized {
+                                ui.wipe_local_cache();
+                            }
+                            let msg = e.to_string();
                             ui.list_loading.set(false);
                             if soft {
                                 // The rows on show stay, with a line over them saying they may be stale.
-                                ui.set_trouble(Trouble::List, Some(e));
+                                ui.set_trouble(Trouble::List, Some(msg));
                             } else {
                                 // The page that takes the list's place says it; once is enough.
                                 ui.set_trouble(Trouble::List, None);
                                 ui.empty
-                                    .set(move || omui::tr!("Couldn't load mail\n\n{}\n\nPress R to retry", e));
+                                    .set(move || omui::tr!("Couldn't load mail\n\n{}\n\nPress R to retry", msg));
                                 ui.empty.label.add_css_class("error");
                                 ui.sync_empty();
                             }
@@ -1677,6 +1889,7 @@ impl Ui {
         let generation = self.list_gen.get();
         let query = self.query.borrow().clone();
         let refined = self.refined(Some(before));
+        let cache_key = self.view_cache_key(view);
         util::run(
             move || {
                 if let Some(refined) = refined {
@@ -1705,6 +1918,12 @@ impl Ui {
                                 more.into_iter().filter(|t| !known.contains(t.id.as_str())).collect();
                             drop(known);
                             if !added.is_empty() {
+                                if let Some(key) = &cache_key
+                                    && let Some(handle) = ui.cache_handle()
+                                    && let Ok(mut cache) = handle.lock()
+                                {
+                                    cache.save_view(key, &added, false);
+                                }
                                 let objs: Vec<glib::BoxedAnyObject> =
                                     added.iter().cloned().map(glib::BoxedAnyObject::new).collect();
                                 let pos = ui.thread_store.n_items();
@@ -2001,6 +2220,11 @@ impl Ui {
 
     fn cache_remove(&self, id: &str) {
         self.thread_cache.borrow_mut().retain(|d| d.thread.id != id);
+        if let Some(handle) = self.cache_handle()
+            && let Ok(mut cache) = handle.lock()
+        {
+            cache.delete_thread_detail(id);
+        }
     }
 
     fn open_index(self: &Rc<Self>, idx: usize) {
@@ -2117,6 +2341,31 @@ impl Ui {
             self.present_thread(detail);
             return;
         }
+        // Check persistent SQLite body cache for 0 ms cold-start thread opens (stale-while-revalidate if outdated).
+        if !force
+            && let Some(handle) = self.cache_handle()
+            && let Ok(mut disk) = handle.lock()
+        {
+            let summary = if self.view.get() == View::Screener {
+                self.screener_threads.borrow().iter().find(|t| t.id == id).cloned()
+            } else {
+                self.threads.borrow().iter().find(|t| t.id == id).cloned()
+            };
+            let expected = summary.as_ref().map(|s| (s.last_at, s.message_count));
+            if let Some((mut detail, fresh)) = disk.load_thread_detail(id, expected) {
+                drop(disk);
+                if let Some(summary) = summary {
+                    detail.thread = summary;
+                }
+                self.cache_put(detail.clone());
+                self.last_open_at.set(Some(Instant::now()));
+                self.present_thread(detail);
+                if fresh {
+                    *self.opening.borrow_mut() = None;
+                    return;
+                }
+            }
+        }
         let Some(client) = self.client.clone() else { return };
         *self.opening.borrow_mut() = Some(id.to_string());
         let now = Instant::now();
@@ -2148,12 +2397,13 @@ impl Ui {
     }
 
     fn fetch_thread(self: &Rc<Self>, client: Client, id: String, generation: u64, force: bool) {
-        util::run(
-            move || client.thread(&id),
+        let fetch_id = id.clone();
+        util::run_api(
+            move || client.thread(&fetch_id),
             clone!(
                 #[weak(rename_to = ui)]
                 self,
-                move |result: Result<ThreadDetail, String>| {
+                move |result: Result<ThreadDetail, crate::api::Error>| {
                     if ui.open_gen.get() != generation {
                         return;
                     }
@@ -2163,10 +2413,23 @@ impl Ui {
                             if force {
                                 *ui.last_render.borrow_mut() = None;
                             }
+                            if let Some(handle) = ui.cache_handle()
+                                && let Ok(mut disk) = handle.lock()
+                            {
+                                disk.save_thread_detail(&detail);
+                            }
                             ui.cache_put(detail.clone());
                             ui.present_thread(detail);
                         }
-                        Err(e) => ui.shell.toast(&omui::tr!("Couldn't open conversation: {}", e)),
+                        Err(e) => {
+                            if e.kind == cloudmail_api::ErrorKind::Unauthorized {
+                                ui.wipe_local_cache();
+                            } else if e.kind == cloudmail_api::ErrorKind::NotFound {
+                                ui.cache_remove(&id);
+                            }
+                            let msg = e.to_string();
+                            ui.shell.toast(&omui::tr!("Couldn't open conversation: {}", msg));
+                        }
                     }
                 }
             ),
@@ -2606,6 +2869,11 @@ impl Ui {
             return;
         }
         self.cache_remove(&delete.id);
+        if let Some(handle) = self.cache_handle()
+            && let Ok(mut cache) = handle.lock()
+        {
+            cache.delete_thread(&delete.id);
+        }
         let Some(client) = self.client.clone() else { return };
         let id = delete.id.clone();
         util::write(
@@ -2668,9 +2936,11 @@ impl Ui {
     /// when `rebind` is true), and `thread_cache`.
     fn mutate_thread_summary(&self, id: &str, rebind: bool, change: impl Fn(&mut ThreadSummary)) {
         let mut idx = None;
+        let mut updated = None;
         for (i, t) in self.threads.borrow_mut().iter_mut().enumerate() {
             if t.id == id {
                 change(t);
+                updated = Some(t.clone());
                 idx = Some(i);
             }
         }
@@ -2684,6 +2954,12 @@ impl Ui {
             }
         }
         self.cache_update_summary(id, &change);
+        if let Some(thread) = updated
+            && let Some(handle) = self.cache_handle()
+            && let Ok(mut cache) = handle.lock()
+        {
+            cache.update_thread(&thread);
+        }
     }
 
     /// Updates a conversation's folder in place (e.g. archiving or undoing from Search/Starred/Label)
@@ -2733,6 +3009,13 @@ impl Ui {
             self.threads.borrow_mut().remove(idx);
             self.clear_reader();
             self.remove_row(idx);
+            if let Some(handle) = self.cache_handle()
+                && let Ok(mut cache) = handle.lock()
+            {
+                let mut updated = moved.taken.thread.clone();
+                updated.folder = new_folder.to_string();
+                cache.update_thread(&updated);
+            }
         } else {
             self.update_thread_folder(&id, new_folder);
         }
@@ -2871,6 +3154,11 @@ impl Ui {
         };
         let sender = self.senders.borrow_mut().remove(idx);
         let email = sender.email.clone();
+        if let Some(handle) = self.cache_handle()
+            && let Ok(mut cache) = handle.lock()
+        {
+            cache.remove_sender(&email);
+        }
         self.screener_threads.borrow_mut().retain(|t| !t.is_from(&email));
         self.clear_reader();
         self.remove_row(idx);
@@ -3038,18 +3326,28 @@ impl Ui {
             self.show_counts(&Default::default(), false);
             return;
         };
-        util::run(
+        util::run_api(
             move || client.counts(),
             clone!(
                 #[weak(rename_to = ui)]
                 self,
-                move |result: Result<crate::api::Counts, String>| match result {
+                move |result: Result<crate::api::Counts, crate::api::Error>| match result {
                     Ok(c) => {
                         ui.set_trouble(Trouble::Counts, None);
+                        if let Some(handle) = ui.cache_handle()
+                            && let Ok(mut cache) = handle.lock()
+                        {
+                            cache.save_counts(&c);
+                        }
                         ui.show_counts(&c, false);
                     }
                     // The badges keep their last numbers, which may no longer be right.
-                    Err(e) => ui.set_trouble(Trouble::Counts, Some(e)),
+                    Err(e) => {
+                        if e.kind == cloudmail_api::ErrorKind::Unauthorized {
+                            ui.wipe_local_cache();
+                        }
+                        ui.set_trouble(Trouble::Counts, Some(e.to_string()));
+                    }
                 }
             ),
         );
@@ -3162,13 +3460,15 @@ impl Ui {
         if !fetch_inbox && !fetch_screener {
             return;
         }
-        util::run(
-            move || -> Result<NewMailCheck, String> {
+        util::run_api(
+            move || -> Result<NewMailCheck, crate::api::Error> {
                 match (fetch_inbox, fetch_screener) {
                     (true, true) => std::thread::scope(|s| {
                         let screener = s.spawn(|| client.screener());
                         let inbox = client.threads("inbox", None, None, CHECK_NEW_INBOX as u32);
-                        let screener = screener.join().map_err(|_| "background task crashed".to_string())?;
+                        let screener = screener.join().map_err(|_| {
+                            crate::api::Error::new(cloudmail_api::ErrorKind::Api, "background task crashed")
+                        })?;
                         Ok((Some(inbox?), Some(screener?)))
                     }),
                     (true, false) => Ok((Some(client.threads("inbox", None, None, CHECK_NEW_INBOX as u32)?), None)),
@@ -3179,11 +3479,14 @@ impl Ui {
             clone!(
                 #[weak(rename_to = ui)]
                 self,
-                move |result: Result<NewMailCheck, String>| {
+                move |result: Result<NewMailCheck, crate::api::Error>| {
                     let (inbox, screener) = match result {
                         Ok(new) => new,
                         Err(e) => {
-                            ui.set_trouble(Trouble::NewMail, Some(e));
+                            if e.kind == cloudmail_api::ErrorKind::Unauthorized {
+                                ui.wipe_local_cache();
+                            }
+                            ui.set_trouble(Trouble::NewMail, Some(e.to_string()));
                             return;
                         }
                     };
@@ -3229,7 +3532,15 @@ impl Ui {
                 #[weak(rename_to = ui)]
                 self,
                 // A worker from before labels has none, and says so where a label is asked for.
-                move |result: Result<Vec<Label>, String>| ui.show_labels(result.unwrap_or_default())
+                move |result: Result<Vec<Label>, String>| {
+                    let labels = result.unwrap_or_default();
+                    if let Some(handle) = ui.cache_handle()
+                        && let Ok(mut cache) = handle.lock()
+                    {
+                        cache.save_labels(&labels);
+                    }
+                    ui.show_labels(labels);
+                }
             ),
         );
     }

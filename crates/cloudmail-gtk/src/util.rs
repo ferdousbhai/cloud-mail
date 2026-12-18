@@ -17,6 +17,24 @@ where
     });
 }
 
+/// Like [`run`], preserving [`cloudmail_api::Error`] so callers can inspect `ErrorKind` (e.g. `Unauthorized`).
+pub fn run_api<T, W, D>(work: W, done: D)
+where
+    T: Send + 'static,
+    W: FnOnce() -> cloudmail_api::Result<T> + Send + 'static,
+    D: FnOnce(cloudmail_api::Result<T>) + 'static,
+{
+    glib::spawn_future_local(async move {
+        let result = gio::spawn_blocking(work).await.unwrap_or_else(|_| {
+            Err(cloudmail_api::Error::new(
+                cloudmail_api::ErrorKind::Api,
+                omui::tr("the background task crashed"),
+            ))
+        });
+        done(result);
+    });
+}
+
 /// As [`run`], for work that sends or changes something (a message, a move, a file): through `omui::background`,
 /// which holds the application until `done` has run. Closing the last window ends the main loop under whatever is
 /// still running, and the hold keeps the app going, without a window, until the work is finished and its outcome

@@ -458,7 +458,14 @@ pub fn machine(ctx: &Ctx, cmd: MachineCommand) -> CliResult {
                 yes,
                 &format!("Sign machine {id} out? `cloudmail machine add` lets it back in."),
             )?;
+            let is_current = client
+                .machines()
+                .ok()
+                .is_some_and(|list| list.iter().any(|m| m.id == id && m.current));
             client.remove_machine(&id)?;
+            if is_current {
+                let _ = config::wipe_local_cache();
+            }
             Ok(Response::new(json!({ "id": id }), format!("Signed machine {id} out")))
         }
     }
@@ -569,6 +576,7 @@ pub fn connect(args: &ConnectArgs) -> CliResult {
         ..existing
     };
     config::save(&file)?;
+    let _ = config::wipe_local_cache();
     let summary = format!("Connected to {api_url} as {}", connected.user.name);
     Ok(
         Response::new(json!({ "api_url": api_url, "user": connected.user }), summary).crumbs(vec![
@@ -595,6 +603,11 @@ pub fn config_cmd(cmd: ConfigCommand) -> CliResult {
             let token = effective.as_ref().map(|c| c.api_token.clone());
             let shown_token = token.as_ref().map(|t| if show_token { t.clone() } else { redact(t) });
             let env_override = config::env_overrides();
+            let local_cache = effective
+                .as_ref()
+                .map(|c| c.local_cache)
+                .or(file.local_cache)
+                .unwrap_or(true);
             let data = json!({
                 "path": path,
                 "exists": path.exists(),
@@ -602,10 +615,11 @@ pub fn config_cmd(cmd: ConfigCommand) -> CliResult {
                 "api_token": shown_token,
                 "api_token_kept_in": "keyring",
                 "poll_seconds": effective.as_ref().map(|c| c.poll_seconds).or(file.poll_seconds),
+                "local_cache": local_cache,
                 "env_overrides": env_override,
             });
             let human = format!(
-                "path:         {}\napi_url:      {}\napi_token:    {}\npoll_seconds: {}{}",
+                "path:         {}\napi_url:      {}\napi_token:    {}\npoll_seconds: {}\nlocal_cache:  {}{}",
                 path.display(),
                 data["api_url"].as_str().unwrap_or("(not set)"),
                 data["api_token"].as_str().unwrap_or("(not set)"),
@@ -613,6 +627,7 @@ pub fn config_cmd(cmd: ConfigCommand) -> CliResult {
                     .as_u64()
                     .map(|p| p.to_string())
                     .unwrap_or_else(|| format!("(default {})", config::DEFAULT_POLL_SECONDS)),
+                local_cache,
                 if env_override.is_empty() {
                     String::new()
                 } else {
@@ -630,6 +645,7 @@ pub fn config_cmd(cmd: ConfigCommand) -> CliResult {
                         return Err(CliError::usage("api_url must start with https://"));
                     }
                     file.api_url = Some(value.trim_end_matches('/').to_string());
+                    let _ = config::wipe_local_cache();
                 }
                 ConfigKey::ApiToken => {
                     cloudmail_api::keyring::set(
@@ -637,6 +653,7 @@ pub fn config_cmd(cmd: ConfigCommand) -> CliResult {
                         "Cloudmail API token",
                         value.trim(),
                     )?;
+                    let _ = config::wipe_local_cache();
                     return Ok(
                         Response::new(json!({ "kept_in": "keyring" }), "Updated the API token in the keyring")
                             .crumbs(vec![crumb("status", "cloudmail status", "Check the connection")]),
@@ -648,6 +665,15 @@ pub fn config_cmd(cmd: ConfigCommand) -> CliResult {
                             .parse()
                             .map_err(|_| CliError::usage("poll_seconds must be a number"))?,
                     );
+                }
+                ConfigKey::LocalCache => {
+                    let enabled = value
+                        .parse::<bool>()
+                        .map_err(|_| CliError::usage("local_cache must be true or false"))?;
+                    file.local_cache = Some(enabled);
+                    if !enabled {
+                        let _ = config::wipe_local_cache();
+                    }
                 }
             }
             let written = config::save(&file)?;

@@ -402,7 +402,7 @@ export async function handleAuth(req: Request, env: Env, url: URL, ctx?: Executi
     // Only the page itself signs out: a form elsewhere can't add this header.
     if (req.headers.get("x-cloudmail") !== "web") return new Response("cross-site request refused\n", { status: 403, headers: HEADERS });
     await endSession(req, env);
-    const res = Response.json({ ok: true }, { headers: HEADERS });
+    const res = Response.json({ ok: true }, { headers: { ...HEADERS, "clear-site-data": '"cache", "storage"' } });
     res.headers.append("set-cookie", setCookie(SESSION_COOKIE, "", 0));
     return res;
   }

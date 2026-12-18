@@ -13,6 +13,17 @@ const WATCH_PATH = "/api/watch";
 const PING_MS = 30_000;
 /** How long a tab suppresses the Watchers echo of its own mutation before expiring it. */
 const ECHO_TTL_MS = 3_000;
+/** Maximum fetched threads kept in tab RAM for instant switches. */
+const THREAD_CACHE_MAX = 48;
+/** Maximum live thread panes kept mounted (hidden) so revisiting a thread reuses its iframes without re-fetching. */
+const THREAD_PANE_MAX = 16;
+/** Bounded per-account IndexedDB cache shared with sw.js (cleared on sign-out, 401, or account switch). */
+const IDB_NAME = "cloudmail-cache";
+const IDB_VER = 1;
+const IDB_STORES = ["meta", "views", "threads", "bodies"];
+const IDB_THREAD_MAX = 150;
+const IDB_THREAD_BYTES = 25 * 1024 * 1024;
+const IDB_SINGLE_MAX = 6 * 1024 * 1024;
 /** Text attachment previews render this many characters first so multi-megabyte logs stay responsive; the rest can be expanded or downloaded. */
 const PREVIEW_MAX_CHARS = 500_000;
 
@@ -446,18 +457,294 @@ function fromLocation() {
   go(loc.view, { ...loc, replace: true });
 }
 
+// ---------- local cache (IndexedDB) ----------
+
+/** @type {Promise<IDBDatabase|null>|null} */
+let idbPromise = null;
+/** Incremented on every sign-out / account-switch wipe so in-flight writes never resurrect cleared data. */
+let cacheEpoch = 0;
+let lastTouchAt = 0;
+const nextTouch = () => (lastTouchAt = Math.max(Date.now(), lastTouchAt + 1));
+
+/** @returns {Promise<IDBDatabase|null>} */
+function idbOpen() {
+  if (typeof indexedDB === "undefined") return Promise.resolve(null);
+  if (!idbPromise) {
+    idbPromise = new Promise((resolve) => {
+      try {
+        const req = indexedDB.open(IDB_NAME, IDB_VER);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains("meta")) db.createObjectStore("meta", { keyPath: "key" });
+          if (!db.objectStoreNames.contains("views")) db.createObjectStore("views", { keyPath: "key" });
+          if (!db.objectStoreNames.contains("threads")) {
+            db.createObjectStore("threads", { keyPath: "id" }).createIndex("by_access", "accessedAt");
+          }
+          if (!db.objectStoreNames.contains("bodies")) {
+            db.createObjectStore("bodies", { keyPath: "key" }).createIndex("by_access", "accessedAt");
+          }
+        };
+        req.onsuccess = () => {
+          const db = req.result;
+          db.onversionchange = () => {
+            db.close();
+            idbPromise = null;
+          };
+          resolve(db);
+        };
+        req.onerror = () => {
+          idbPromise = null;
+          resolve(null);
+        };
+      } catch {
+        idbPromise = null;
+        resolve(null);
+      }
+    });
+  }
+  return idbPromise;
+}
+
+/** @param {ViewName} view @param {string} label @returns {string|null} */
+function idbViewKey(view, label) {
+  if (view === "search") return null;
+  if (view === "label") return label ? `label:${label}` : null;
+  return view;
+}
+
+/** @param {string} store @param {string} key @returns {Promise<any>} */
+async function idbGet(store, key) {
+  const db = await idbOpen();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const req = db.transaction(store, "readonly").objectStore(store).get(key);
+      req.onsuccess = () => resolve(req.result ?? null);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+/** @param {string} store @param {any} value @param {number} [epoch] */
+async function idbPut(store, value, epoch = cacheEpoch) {
+  if (epoch !== cacheEpoch || signedOutShown) return;
+  const db = await idbOpen();
+  if (!db || epoch !== cacheEpoch || signedOutShown) return;
+  await new Promise((resolve) => {
+    try {
+      const tx = db.transaction(store, "readwrite");
+      tx.objectStore(store).put(value);
+      tx.oncomplete = () => resolve(undefined);
+      tx.onerror = () => resolve(undefined);
+      tx.onabort = () => resolve(undefined);
+    } catch {
+      resolve(undefined);
+    }
+  });
+}
+
+/** @param {string[]} stores */
+async function idbClearStores(stores) {
+  const db = await idbOpen();
+  if (!db) return;
+  await new Promise((resolve) => {
+    try {
+      const tx = db.transaction(stores, "readwrite");
+      for (const name of stores) tx.objectStore(name).clear();
+      tx.oncomplete = () => resolve(undefined);
+      tx.onerror = () => resolve(undefined);
+      tx.onabort = () => resolve(undefined);
+    } catch {
+      resolve(undefined);
+    }
+  });
+}
+
+/** @param {{view: ViewName, label: string}} loc */
+async function idbReadBoot(loc) {
+  const viewKey = idbViewKey(loc.view, loc.label);
+  const [meta, view] = await Promise.all([idbGet("meta", "boot"), viewKey ? idbGet("views", viewKey) : Promise.resolve(null)]);
+  return { meta, view };
+}
+
+/**
+ * @param {string} account
+ * @param {{name: string, email: string}[]} identities
+ * @param {Record<string, number>} counts
+ * @param {Label[]} labels
+ * @param {number} [epoch]
+ */
+function idbSaveBootSnapshot(account, identities, counts, labels, epoch = cacheEpoch) {
+  if (!account) return Promise.resolve();
+  return idbPut("meta", { key: "boot", account, identities, counts, labels, updatedAt: Date.now() }, epoch);
+}
+
+/** @param {ViewName} view @param {string} label @param {any[]} items @param {boolean} hasMore @param {number} [epoch] */
+function idbSaveView(view, label, items, hasMore, epoch = cacheEpoch) {
+  const key = idbViewKey(view, label);
+  if (!key) return Promise.resolve();
+  return idbPut("views", { key, items, hasMore, updatedAt: Date.now() }, epoch);
+}
+
+/** @param {string} id @param {ThreadData} data @param {number} [epoch] */
+async function idbSaveThread(id, data, epoch = cacheEpoch) {
+  if (epoch !== cacheEpoch || signedOutShown) return;
+  let size = 0;
+  try {
+    size = JSON.stringify(data).length;
+  } catch {
+    return;
+  }
+  if (size > IDB_SINGLE_MAX) return;
+  const db = await idbOpen();
+  if (!db || epoch !== cacheEpoch || signedOutShown) return;
+  await new Promise((resolve) => {
+    try {
+      const tx = db.transaction("threads", "readwrite");
+      const store = tx.objectStore("threads");
+      store.put({ id, data, size, accessedAt: nextTouch() });
+      const cursorReq = store.index("by_access").openCursor(null, "prev");
+      let count = 0;
+      let bytes = 0;
+      cursorReq.onsuccess = () => {
+        const cursor = cursorReq.result;
+        if (!cursor) return;
+        const entry = cursor.value;
+        const entrySize = entry.size ?? 0;
+        if (entry.id === id) {
+          count++;
+          bytes += entrySize;
+        } else if (count + 1 > IDB_THREAD_MAX || bytes + entrySize > IDB_THREAD_BYTES) {
+          cursor.delete();
+        } else {
+          count++;
+          bytes += entrySize;
+        }
+        cursor.continue();
+      };
+      tx.oncomplete = () => resolve(undefined);
+      tx.onerror = () => resolve(undefined);
+      tx.onabort = () => resolve(undefined);
+    } catch {
+      resolve(undefined);
+    }
+  });
+}
+
+/** @param {any} entry @param {number} [epoch] */
+function idbTouchThread(entry, epoch = cacheEpoch) {
+  if (!entry?.id) return Promise.resolve();
+  return idbPut("threads", { ...entry, accessedAt: nextTouch() }, epoch);
+}
+
+/** @param {string} id @param {string[]} [messageIds] */
+async function idbDeleteThreadAndBodies(id, messageIds = []) {
+  const db = await idbOpen();
+  if (!db) return;
+  await new Promise((resolve) => {
+    try {
+      const tx = db.transaction(["threads", "bodies"], "readwrite");
+      const threads = tx.objectStore("threads");
+      const bodies = tx.objectStore("bodies");
+      const deleteBodies = (/** @type {string[]} */ mids) => {
+        for (const mid of mids) {
+          bodies.delete(`${mid}:0`);
+          bodies.delete(`${mid}:1`);
+        }
+      };
+      if (messageIds.length) {
+        deleteBodies(messageIds);
+        threads.delete(id);
+      } else {
+        const req = threads.get(id);
+        req.onsuccess = () => {
+          const mids = (req.result?.data?.messages ?? []).map((/** @type {any} */ m) => m.id).filter(Boolean);
+          deleteBodies(mids);
+          threads.delete(id);
+        };
+      }
+      tx.oncomplete = () => resolve(undefined);
+      tx.onerror = () => resolve(undefined);
+      tx.onabort = () => resolve(undefined);
+    } catch {
+      resolve(undefined);
+    }
+  });
+}
+
+/** @param {string} lowEmail */
+async function idbDeleteSenderThreads(lowEmail) {
+  const db = await idbOpen();
+  if (!db) return;
+  await new Promise((resolve) => {
+    try {
+      const tx = db.transaction(["threads", "bodies"], "readwrite");
+      const threads = tx.objectStore("threads");
+      const bodies = tx.objectStore("bodies");
+      const cursorReq = threads.openCursor();
+      cursorReq.onsuccess = () => {
+        const cursor = cursorReq.result;
+        if (!cursor) return;
+        const entry = cursor.value;
+        if (entry?.data?.thread?.from?.email?.toLowerCase() === lowEmail) {
+          for (const m of entry.data.messages ?? []) {
+            if (m?.id) {
+              bodies.delete(`${m.id}:0`);
+              bodies.delete(`${m.id}:1`);
+            }
+          }
+          cursor.delete();
+        }
+        cursor.continue();
+      };
+      tx.oncomplete = () => resolve(undefined);
+      tx.onerror = () => resolve(undefined);
+      tx.onabort = () => resolve(undefined);
+    } catch {
+      resolve(undefined);
+    }
+  });
+}
+
+function persistCurrentView() {
+  if (S.view === "search") return;
+  const items = S.view === "screener" ? S.screener : S.view === "drafts" ? S.drafts : S.threads;
+  idbSaveView(S.view, S.label, items, S.hasMore);
+}
+
+/** Wipes RAM thread cache, mounted DOM panes, and every IndexedDB store immediately. */
+function clearAllCaches() {
+  cacheEpoch++;
+  clearThreadCache();
+  return idbClearStores(IDB_STORES);
+}
+
 // ---------- lists ----------
 
 /** @param {Thread} t */
 const sortKey = (t) => t.sort_at ?? t.last_at;
 
+/** @param {ViewName} view @param {any[]} items @param {boolean} hasMore */
+function applyViewItems(view, items, hasMore) {
+  if (view === "screener") S.screener = items ?? [];
+  else if (view === "drafts") S.drafts = items ?? [];
+  else {
+    S.threads = items ?? [];
+    S.hasMore = Boolean(hasMore);
+  }
+}
+
 async function loadCounts() {
+  const epoch = cacheEpoch;
   try {
     const [views, labels] = await Promise.all([api("/api/views"), api("/api/labels").catch(() => ({ labels: [] }))]);
     S.counts = views.counts;
     S.labels = labels.labels;
     renderSide();
     if (S.view === "label") renderList();
+    if (epoch === cacheEpoch && S.me) idbSaveBootSnapshot(S.me, S.identities, S.counts, S.labels, epoch);
   } catch (e) {
     if (e.status !== 401) console.warn(e);
   }
@@ -466,9 +753,23 @@ async function loadCounts() {
 /** @param {boolean} [more] */
 async function loadList(more = false) {
   const seq = ++S.listSeq;
+  const epoch = cacheEpoch;
   const view = S.view;
+  const label = S.label;
+  const viewKey = !more ? idbViewKey(view, label) : null;
   const limit = 50;
   const before = more && S.threads.length ? `&before=${sortKey(S.threads[S.threads.length - 1])}` : "";
+  let liveDone = false;
+  let hydrated = false;
+  if (viewKey) {
+    idbGet("views", viewKey).then((snap) => {
+      if (liveDone || seq !== S.listSeq || epoch !== cacheEpoch || !snap) return;
+      applyViewItems(view, snap.items, snap.hasMore);
+      S.loading = false;
+      hydrated = true;
+      renderList();
+    });
+  }
   try {
     if (view === "screener") {
       S.screener = (await api("/api/screener")).senders;
@@ -480,6 +781,7 @@ async function loadList(more = false) {
       else if (view === "search") {
         const params = parseSearch(S.query).params;
         if (![...params.keys()].length) {
+          liveDone = true;
           S.loading = false;
           S.threads = [];
           renderList();
@@ -487,20 +789,28 @@ async function loadList(more = false) {
         }
         path = `/api/threads?${params}&limit=${limit}${before}`;
       } else if (view === "starred") path = `/api/threads?starred=1&limit=${limit}${before}`;
-      else if (view === "label") path = `/api/threads?label=${encodeURIComponent(S.label)}&limit=${limit}${before}`;
+      else if (view === "label") path = `/api/threads?label=${encodeURIComponent(label)}&limit=${limit}${before}`;
       else path = `/api/threads?folder=${view}&limit=${limit}${before}`;
       const got = /** @type {Thread[]} */ ((await api(path)).threads);
+      liveDone = true;
       if (seq !== S.listSeq) return;
       S.threads = more ? [...S.threads, ...got] : got;
       S.hasMore = got.length === limit;
     }
+    liveDone = true;
     if (seq !== S.listSeq) return;
     S.loading = false;
     renderList();
+    if (viewKey && epoch === cacheEpoch) {
+      const items = view === "screener" ? S.screener : view === "drafts" ? S.drafts : S.threads;
+      idbSaveView(view, label, items, S.hasMore, epoch);
+    }
   } catch (e) {
+    liveDone = true;
     if (seq === S.listSeq) {
       S.loading = false;
-      fill(els.rows, h("div", { class: "empty" }, h("strong", null, "Couldn't load this."), e.message));
+      if (hydrated) toast(e.message, { bad: true });
+      else fill(els.rows, h("div", { class: "empty" }, h("strong", null, "Couldn't load this."), e.message));
     }
   }
 }
@@ -762,38 +1072,174 @@ function parseSearch(q) {
 const REMOTE_RE = /(?:src|background|srcset|poster)\s*=\s*["']?\s*(?:https?:)?\/\/|url\(\s*["']?\s*(?:https?:)?\/\//i;
 const PREVIEWABLE = /^(image\/(png|jpeg|gif|webp|avif|bmp)|application\/pdf|text\/plain|text\/csv)$/;
 
-/** @param {string} id */
-async function openThread(id) {
+/** @typedef {{thread: Thread, messages: any[], state?: any, reply_notes?: string}} ThreadData */
+/** Bounded LRU of fetched thread payloads, strictly in tab RAM. @type {Map<string, ThreadData>} */
+const threadCache = new Map();
+/** Bounded LRU of live mounted `.thread-pane` DOM subtrees so revisiting a thread reuses its sandboxed iframes. @type {Map<string, HTMLElement>} */
+const threadPanes = new Map();
+
+/** @param {string} id @returns {ThreadData|null} */
+function cacheGet(id) {
+  const hit = threadCache.get(id);
+  if (!hit) return null;
+  threadCache.delete(id);
+  threadCache.set(id, hit);
+  return hit;
+}
+
+/** @param {string} id @param {ThreadData} data */
+function cacheSet(id, data) {
+  threadCache.delete(id);
+  threadCache.set(id, data);
+  while (threadCache.size > THREAD_CACHE_MAX) {
+    const oldest = threadCache.keys().next().value;
+    if (!oldest || oldest === S.open?.thread.id) break;
+    evictThread(oldest);
+  }
+}
+
+/** @param {string} id @param {{persist?: boolean}} [opts] */
+function evictThread(id, { persist = false } = {}) {
+  const prev = threadCache.get(id);
+  const mids = prev ? (prev.messages ?? []).map((m) => m.id).filter(Boolean) : [];
+  threadCache.delete(id);
+  const pane = threadPanes.get(id);
+  if (pane) {
+    pane.remove();
+    threadPanes.delete(id);
+  }
+  if (persist) idbDeleteThreadAndBodies(id, mids);
+}
+
+function clearThreadCache() {
+  threadCache.clear();
+  for (const pane of threadPanes.values()) pane.remove();
+  threadPanes.clear();
+  S.images.clear();
+  S.unfolded.clear();
+}
+
+/**
+ * Checks whether a cached thread payload still matches a refreshed list summary, syncing mutable summary flags in place.
+ * @param {string} id
+ * @param {Thread} row
+ * @returns {boolean} false when structural fields (messages/timestamps/folder) changed and the cache entry must be refetched.
+ */
+function syncCachedRow(id, row) {
+  const cached = threadCache.get(id);
+  if (!cached) return false;
+  if (cached.thread.last_at !== row.last_at || cached.thread.message_count !== row.message_count || cached.thread.folder !== row.folder) {
+    return false;
+  }
+  cached.thread.unread = row.unread;
+  if (row.starred !== undefined) cached.thread.starred = row.starred;
+  if (row.labels !== undefined) cached.thread.labels = row.labels;
+  if (row.has_draft !== undefined) cached.thread.has_draft = row.has_draft;
+  if (row.reply_later !== undefined || row.set_aside !== undefined || row.snoozed_until !== undefined) {
+    cached.state = {
+      ...(cached.state ?? {}),
+      ...(row.reply_later !== undefined ? { reply_later: row.reply_later } : {}),
+      ...(row.set_aside !== undefined ? { set_aside: row.set_aside } : {}),
+      ...(row.snoozed_until !== undefined ? { snoozed_until: row.snoozed_until } : {}),
+    };
+  }
+  return true;
+}
+
+/** @param {...any} kids */
+function showPlaceholder(...kids) {
+  for (const pane of threadPanes.values()) pane.hidden = true;
+  if (!els.placeholder || !els.placeholder.isConnected) {
+    els.placeholder = h("div", { class: "placeholder" });
+    els.read.append(els.placeholder);
+  }
+  els.placeholder.hidden = false;
+  fill(els.placeholder, ...kids);
+}
+
+/** @param {string} id @param {ThreadData} data @param {{markRead: boolean}} opts */
+function finishOpenThread(id, data, { markRead }) {
+  S.open = data;
+  const url = new URL(location.href);
+  if (url.searchParams.get("t") !== id) {
+    url.searchParams.set("t", id);
+    history.replaceState(null, "", url.pathname + url.search);
+  }
+  renderThread();
+  if (markRead && data.thread.unread) {
+    const listRow = S.threads.find((t) => t.id === id);
+    if (listRow) listRow.unread = false;
+    S.open.thread.unread = false;
+    idbSaveThread(id, S.open);
+    persistCurrentView();
+    if (S.view === "inbox" && S.counts.inbox_unread > 0) {
+      S.counts.inbox_unread--;
+      renderSide();
+    }
+    renderList();
+    api(`/api/threads/${id}/read`, { method: "POST", body: { unread: false } })
+      .catch(() => {})
+      .finally(() => loadCounts());
+  }
+}
+
+/** @param {string} id @param {{force?: boolean}} [opts] */
+async function openThread(id, { force = false } = {}) {
   const seq = ++S.threadSeq;
+  const epoch = cacheEpoch;
   S.selected = id;
   markSelected();
   if (phone()) document.body.classList.add("reading");
-  if (S.open?.thread.id !== id) fill(els.read, h("div", { class: "placeholder" }, "Loading…"));
-  try {
-    const data = await api(`/api/threads/${id}?state=1`);
-    if (seq !== S.threadSeq) return;
-    S.open = data;
-    const url = new URL(location.href);
-    if (url.searchParams.get("t") !== id) {
-      url.searchParams.set("t", id);
-      history.replaceState(null, "", url.pathname + url.search);
-    }
-    renderThread();
-    if (data.thread.unread) {
-      const row = S.threads.find((t) => t.id === id);
-      if (row) row.unread = false;
-      S.open.thread.unread = false;
-      if (S.view === "inbox" && S.counts.inbox_unread > 0) {
-        S.counts.inbox_unread--;
-        renderSide();
+  const row = S.threads.find((t) => t.id === id);
+  let cached = !force ? cacheGet(id) : null;
+  if (cached && row && !syncCachedRow(id, row)) {
+    evictThread(id, { persist: true });
+    cached = null;
+  }
+  if (cached) {
+    finishOpenThread(id, cached, { markRead: true });
+    return;
+  }
+  // Cold miss in tab RAM: check per-account IndexedDB for 0 ms stale-while-revalidate rendering.
+  if (!force) {
+    const idbEntry = await idbGet("threads", id);
+    if (seq !== S.threadSeq || epoch !== cacheEpoch) return;
+    if (idbEntry?.data) {
+      const local = /** @type {ThreadData} */ (idbEntry.data);
+      cacheSet(id, local);
+      const curRow = S.threads.find((t) => t.id === id);
+      const fresh = Boolean(curRow && syncCachedRow(id, curRow));
+      idbTouchThread(idbEntry, epoch);
+      finishOpenThread(id, local, { markRead: fresh });
+      if (fresh) return;
+      try {
+        const live = /** @type {ThreadData} */ (await api(`/api/threads/${id}?state=1`));
+        if (epoch !== cacheEpoch) return;
+        cacheSet(id, live);
+        idbSaveThread(id, live, epoch);
+        if (seq !== S.threadSeq) return;
+        finishOpenThread(id, live, { markRead: true });
+      } catch (e) {
+        if (e.status === 404) {
+          evictThread(id, { persist: true });
+          if (seq === S.threadSeq) showPlaceholder("This conversation is gone.");
+        } else if (seq === S.threadSeq && e.status !== 401) {
+          toast(e.message, { bad: true });
+        }
       }
-      renderList();
-      api(`/api/threads/${id}/read`, { method: "POST", body: { unread: false } })
-        .catch(() => {})
-        .finally(() => loadCounts());
+      return;
     }
+  }
+  if (S.open?.thread.id !== id) showPlaceholder("Loading…");
+  try {
+    const data = /** @type {ThreadData} */ (await api(`/api/threads/${id}?state=1`));
+    if (epoch !== cacheEpoch) return;
+    cacheSet(id, data);
+    idbSaveThread(id, data, epoch);
+    if (seq !== S.threadSeq) return;
+    finishOpenThread(id, data, { markRead: true });
   } catch (e) {
-    if (seq === S.threadSeq) fill(els.read, h("div", { class: "placeholder" }, e.status === 404 ? "This conversation is gone." : e.message));
+    if (seq === S.threadSeq) showPlaceholder(e.status === 404 ? "This conversation is gone." : e.message);
   }
 }
 
@@ -817,13 +1263,8 @@ function markSelected() {
 
 function renderRead() {
   if (S.open) return renderThread();
-  fill(
-    els.read,
-    h(
-      "div",
-      { class: "placeholder" },
-      h("div", null, icon("logo"), h("div", null, "Nothing selected"), h("p", null, h("kbd", null, "j"), h("kbd", null, "k"), " to move, ", h("kbd", null, "?"), " for every key")),
-    ),
+  showPlaceholder(
+    h("div", null, icon("logo"), h("div", null, "Nothing selected"), h("p", null, h("kbd", null, "j"), h("kbd", null, "k"), " to move, ", h("kbd", null, "?"), " for every key")),
   );
 }
 
@@ -863,33 +1304,109 @@ function renderThread() {
           tool("forward", "Forward", () => forward(false), "f"),
         ],
   );
-  const body = h(
+  const metaLine = h(
     "div",
-    { class: "thread" },
-    h("h2", null, thread.subject),
-    h(
+    { class: "meta-line" },
+    `${messages.length} ${messages.length === 1 ? "message" : "messages"}`,
+    thread.to_address ? ` · to ${thread.to_address}` : "",
+    inScreener ? h("span", { class: "tag warn" }, "waiting in the Screener") : null,
+    t.snoozed_until && t.snoozed_until > Date.now() ? h("span", { class: "tag" }, `snoozed until ${fullFmt.format(t.snoozed_until)}`) : null,
+    t.starred ? h("span", { class: "tag star-tag" }, icon("star"), "Starred") : null,
+    (thread.labels ?? []).map(labelChip),
+  );
+
+  for (const [pid, other] of threadPanes) {
+    if (pid !== thread.id) other.hidden = true;
+  }
+  if (els.placeholder) els.placeholder.hidden = true;
+
+  let pane = threadPanes.get(thread.id);
+  let wasHidden = false;
+  if (!pane) {
+    pane = h(
       "div",
-      { class: "meta-line" },
-      `${messages.length} ${messages.length === 1 ? "message" : "messages"}`,
-      thread.to_address ? ` · to ${thread.to_address}` : "",
-      inScreener ? h("span", { class: "tag warn" }, "waiting in the Screener") : null,
-      t.snoozed_until && t.snoozed_until > Date.now() ? h("span", { class: "tag" }, `snoozed until ${fullFmt.format(t.snoozed_until)}`) : null,
-      t.starred ? h("span", { class: "tag star-tag" }, icon("star"), "Starred") : null,
-      (thread.labels ?? []).map(labelChip),
-    ),
-    remote
-      ? h(
+      { class: "thread-pane", "data-thread-id": thread.id },
+      bar,
+      h("div", { class: "thread" }, h("h2", null, thread.subject), metaLine, h("div", { class: "notice-slot" }), h("div", { class: "msgs" })),
+    );
+    els.read.append(pane);
+    threadPanes.set(thread.id, pane);
+    while (threadPanes.size > THREAD_PANE_MAX) {
+      const oldest = threadPanes.keys().next().value;
+      if (!oldest || oldest === thread.id) break;
+      threadPanes.get(oldest)?.remove();
+      threadPanes.delete(oldest);
+    }
+  } else {
+    threadPanes.delete(thread.id);
+    threadPanes.set(thread.id, pane);
+    wasHidden = Boolean(pane.hidden);
+    pane.hidden = false;
+    pane.querySelector(".bar")?.replaceWith(bar);
+    const heading = pane.querySelector(".thread > h2");
+    if (heading && heading.textContent !== thread.subject) heading.textContent = thread.subject;
+    pane.querySelector(".thread > .meta-line")?.replaceWith(metaLine);
+  }
+
+  const noticeSlot = pane.querySelector(".notice-slot");
+  if (noticeSlot) {
+    if (remote && !noticeSlot.firstChild) {
+      noticeSlot.append(
+        h(
           "div",
           { class: "notice" },
           icon("image"),
           "Remote images are blocked to stop tracking.",
           h("button", { onclick: () => loadImages() }, "Load them (L)"),
-        )
-      : null,
-    // Gmail's way: the newest message open, the earlier ones folded to a line until clicked.
-    messages.map((m, i) => messageView(m, i === messages.length - 1 || S.unfolded.has(m.id), allowed)),
-  );
-  fill(els.read, bar, body);
+        ),
+      );
+    } else if (!remote && noticeSlot.firstChild) {
+      noticeSlot.replaceChildren();
+    }
+  }
+
+  // Patch messages incrementally so star/label/unfold/revisit never destroys unchanged iframes.
+  const msgsEl = pane.querySelector(".msgs");
+  if (msgsEl) {
+    /** @type {Map<string, HTMLElement>} */
+    const existing = new Map();
+    for (const child of Array.from(msgsEl.children)) {
+      const mid = /** @type {HTMLElement} */ (child).dataset?.msgId;
+      if (mid) existing.set(mid, /** @type {HTMLElement} */ (child));
+    }
+    const keep = new Set();
+    let cursor = msgsEl.firstChild;
+    for (let i = 0; i < messages.length; i++) {
+      const m = messages[i];
+      keep.add(m.id);
+      const unfolded = i === messages.length - 1 || S.unfolded.has(m.id);
+      const wantUnfolded = unfolded ? "1" : "0";
+      const wantImages = allowed ? "1" : "0";
+      let node = existing.get(m.id);
+      if (node && node.dataset?.unfolded === wantUnfolded) {
+        if (unfolded && node.dataset?.images !== wantImages) {
+          const frame = /** @type {HTMLIFrameElement|null} */ (node.querySelector("iframe.body-frame"));
+          if (frame) frame.src = `/api/messages/${m.id}/body${allowed ? "?images=1" : ""}`;
+          node.dataset.images = wantImages;
+        }
+      } else {
+        const next = messageView(m, unfolded, allowed);
+        if (node) node.replaceWith(next);
+        else msgsEl.insertBefore(next, cursor);
+        node = next;
+      }
+      cursor = node.nextSibling;
+    }
+    for (const [mid, node] of existing) {
+      if (!keep.has(mid)) node.remove();
+    }
+  }
+
+  if (wasHidden) {
+    for (const frame of pane.querySelectorAll("iframe.body-frame")) {
+      fitFrame(/** @type {HTMLIFrameElement} */ (frame));
+    }
+  }
 }
 
 /** @param {any} m @param {boolean} unfolded @param {boolean} images */
@@ -899,7 +1416,7 @@ function messageView(m, unfolded, images) {
   if (!unfolded) {
     return h(
       "article",
-      { class: "msg folded" },
+      { class: "msg folded", "data-msg-id": m.id, "data-unfolded": "0", "data-images": "0" },
       h(
         "div",
         {
@@ -941,7 +1458,7 @@ function messageView(m, unfolded, images) {
   const files = m.attachments.filter((/** @type {any} */ a) => !a.inline);
   return h(
     "article",
-    { class: "msg" },
+    { class: "msg", "data-msg-id": m.id, "data-unfolded": "1", "data-images": images ? "1" : "0" },
     h(
       "div",
       { class: "msg-head" },
@@ -1055,6 +1572,7 @@ function dropFromList(id) {
   const i = S.threads.findIndex((t) => t.id === id);
   if (i < 0) return;
   S.threads.splice(i, 1);
+  persistCurrentView();
   const next = S.threads[Math.min(i, S.threads.length - 1)];
   renderList();
   if (S.open?.thread.id === id) {
@@ -1087,11 +1605,13 @@ async function act(kind) {
       const folder = kind === "archive" ? "archive" : "inbox";
       await api(`/api/threads/${id}/move`, { method: "POST", body: { folder } });
       open.thread.folder = folder;
+      idbSaveThread(id, open);
       if (kind === "archive" && ["inbox", "reply_later", "set_aside"].includes(S.view)) dropFromList(id);
       else renderThread();
       if (kind === "archive") {
         undoable("Marked done.", async () => {
           await api(`/api/threads/${id}/move`, { method: "POST", body: { folder: "inbox" } });
+          evictThread(id, { persist: true });
           refresh();
         });
       } else toast("Back in the Inbox.");
@@ -1100,20 +1620,26 @@ async function act(kind) {
       const on = !t[field];
       await api(`/api/threads/${id}/${kind}`, { method: "POST", body: { on } });
       open.state = { ...(open.state ?? {}), [field]: on };
+      idbSaveThread(id, open);
       const row = S.threads.find((x) => x.id === id);
       if (row) row[field] = on;
       const leaves = (on && S.view === "inbox") || (!on && S.view === field);
       if (leaves) dropFromList(id);
-      else renderThread();
+      else {
+        persistCurrentView();
+        renderThread();
+      }
       toast(on ? (kind === "later" ? "Moved to Reply Later." : "Set aside.") : kind === "later" ? "Removed from Reply Later." : "No longer set aside.");
     } else if (kind === "star") {
       const starred = !t.starred;
       await api(`/api/threads/${id}/star`, { method: "POST", body: { starred } });
       open.thread.starred = starred;
+      idbSaveThread(id, open);
       const row = S.threads.find((x) => x.id === id);
       if (row) row.starred = starred;
       if (!starred && S.view === "starred") dropFromList(id);
       else {
+        persistCurrentView();
         renderList();
         renderThread();
       }
@@ -1124,11 +1650,14 @@ async function act(kind) {
       const row = S.threads.find((x) => x.id === id);
       if (row) row.unread = unread;
       open.thread.unread = unread;
+      idbSaveThread(id, open);
+      persistCurrentView();
       if (unread) closeThread();
       renderList();
     } else if (kind === "delete") {
       if (!confirm(`Delete “${open.thread.subject}” for good? This can't be undone.`)) return;
       await api(`/api/threads/${id}`, { method: "DELETE" });
+      evictThread(id, { persist: true });
       dropFromList(id);
       if (S.open?.thread.id === id) closeThread();
       toast("Deleted.");
@@ -1146,15 +1675,21 @@ async function act(kind) {
 async function decide(email, status) {
   try {
     await api(`/api/senders/${encodeURIComponent(email)}`, { method: "POST", body: { status } });
+    const low = email.toLowerCase();
+    for (const [cid, cached] of [...threadCache.entries()]) {
+      if (cached.thread.from.email.toLowerCase() === low) evictThread(cid, { persist: true });
+    }
+    idbDeleteSenderThreads(low);
     const i = S.screener.findIndex((s) => s.email === email);
     if (i >= 0) S.screener.splice(i, 1);
+    if (S.view === "screener") persistCurrentView();
     toast(status === "blocked" ? `Blocked ${email}.` : `${email} is in.`);
     if (S.view === "screener") {
       const next = S.screener[Math.min(Math.max(i, 0), S.screener.length - 1)];
       renderList();
       if (next && !phone()) selectSender(next.email);
       else closeThread();
-    } else if (S.open?.thread.from.email === email) openThread(S.open.thread.id);
+    } else if (S.open?.thread.from.email === email) openThread(S.open.thread.id, { force: true });
     loadCounts();
   } catch (e) {
     toast(e.message, { bad: true });
@@ -1206,9 +1741,15 @@ function snoozeMenu(anchor) {
   const snooze = async (until) => {
     try {
       await api(`/api/threads/${id}/snooze`, { method: "POST", body: { until } });
+      if (S.open?.thread.id === id) {
+        S.open.state = { ...(S.open.state ?? {}), snoozed_until: until };
+        idbSaveThread(id, S.open);
+      }
       if (S.view !== "snoozed") dropFromList(id);
+      else renderThread();
       undoable(`Snoozed until ${fullFmt.format(until)}.`, async () => {
         await api(`/api/threads/${id}/snooze`, { method: "POST", body: { until: null } });
+        evictThread(id, { persist: true });
         refresh();
       });
       loadCounts();
@@ -1239,8 +1780,9 @@ function snoozeMenu(anchor) {
             hint: "",
             run: async () => {
               await api(`/api/threads/${id}/snooze`, { method: "POST", body: { until: null } }).catch((e) => toast(e.message, { bad: true }));
+              evictThread(id, { persist: true });
               refresh();
-              if (S.open) openThread(S.open.thread.id);
+              if (S.open) openThread(S.open.thread.id, { force: true });
             },
           }
         : null,
@@ -1259,11 +1801,15 @@ function labelMenu(anchor) {
   const set = async (change) => {
     try {
       const r = await api(`/api/threads/${id}/labels`, { method: "POST", body: { add: change.add ?? [], remove: change.remove ?? [] } });
-      if (S.open?.thread.id === id) S.open.thread.labels = r.labels;
+      if (S.open?.thread.id === id) {
+        S.open.thread.labels = r.labels;
+        idbSaveThread(id, S.open);
+      }
       const row = S.threads.find((x) => x.id === id);
       if (row) row.labels = r.labels;
       if (S.view === "label" && !r.labels.some((/** @type {Label} */ l) => l.id === S.label)) dropFromList(id);
       else {
+        persistCurrentView();
         renderList();
         renderThread();
       }
@@ -1338,6 +1884,8 @@ function labelDialog(label) {
     try {
       if (label) await api(`/api/labels/${encodeURIComponent(label.id)}`, { method: "PATCH", body: { name: n, color } });
       else await api("/api/labels", { method: "POST", body: { name: n, color } });
+      clearThreadCache();
+      await idbClearStores(["threads", "views"]);
       close();
       await loadCounts();
       refresh();
@@ -1349,6 +1897,8 @@ function labelDialog(label) {
     if (!label || !confirm(`Delete the label “${label.name}”? Its threads stay where they are.`)) return;
     try {
       await api(`/api/labels/${encodeURIComponent(label.id)}`, { method: "DELETE" });
+      clearThreadCache();
+      await idbClearStores(["threads", "views"]);
       close();
       if (S.view === "label" && S.label === label.id) go("inbox");
       await loadCounts();
@@ -1510,12 +2060,16 @@ async function signOut() {
     toast("Cloudmail can't be reached. Are you online?", { bad: true });
     return;
   }
+  await clearAllCaches();
+  closeThread(false);
   location.assign("/");
 }
 
 function signedOut() {
   if (signedOutShown) return;
   signedOutShown = true;
+  clearAllCaches();
+  closeThread();
   document.body.append(h("div", { class: "banner" }, "Your sign-in has expired. ", h("button", { onclick: () => location.reload() }, "Sign in again")));
 }
 
@@ -1988,15 +2542,36 @@ function onKey(e) {
 
 // ---------- staying current ----------
 
+function reconcileCachedThreads() {
+  const openId = S.open?.thread.id ?? null;
+  const rowsById = new Map(S.threads.map((t) => [t.id, t]));
+  let reopenOpen = false;
+  let repatchOpen = false;
+  for (const [cid, cached] of [...threadCache.entries()]) {
+    const row = rowsById.get(cid);
+    if (row) {
+      if (!syncCachedRow(cid, row)) {
+        evictThread(cid, { persist: true });
+        if (cid === openId) reopenOpen = true;
+      } else {
+        idbSaveThread(cid, cached);
+        if (cid === openId) repatchOpen = true;
+      }
+    } else if (cid !== openId) {
+      evictThread(cid);
+    }
+  }
+  if (openId && reopenOpen) openThread(openId, { force: true });
+  else if (openId && repatchOpen) renderThread();
+}
+
 let refreshing = false;
 async function refresh() {
   if (refreshing) return;
   refreshing = true;
   try {
-    const before = S.threads.find((t) => t.id === S.open?.thread.id)?.message_count;
     await Promise.all([loadCounts(), loadList()]);
-    const after = S.threads.find((t) => t.id === S.open?.thread.id)?.message_count;
-    if (S.open && after !== undefined && after !== before) openThread(S.open.thread.id);
+    reconcileCachedThreads();
   } finally {
     refreshing = false;
   }
@@ -2054,8 +2629,10 @@ async function start() {
   const bootParams = new URLSearchParams({ view: loc.view });
   if (loc.view === "label" && loc.label) bootParams.set("label", loc.label);
   const bootSeq = ++S.listSeq;
-  // Fire the single bootstrap fetch immediately before constructing the DOM.
+  const startEpoch = cacheEpoch;
+  // Fire live bootstrap and local IndexedDB read in parallel before constructing the DOM.
   const bootPromise = api(`/api/web/boot?${bootParams}`);
+  const cacheReadPromise = idbReadBoot(loc);
 
   layout();
   if (loc.view === "search") els.search.value = loc.q;
@@ -2064,6 +2641,29 @@ async function start() {
   renderRead();
   document.addEventListener("keydown", onKey);
   addEventListener("popstate", fromLocation);
+
+  let bootDone = false;
+  let cachedAccount = "";
+  let hydratedBoot = false;
+  const cacheHydrate = cacheReadPromise
+    .then((snap) => {
+      cachedAccount = snap?.meta?.account ?? "";
+      if (bootDone || startEpoch !== cacheEpoch || !cachedAccount) return snap;
+      S.me = cachedAccount;
+      S.identities = snap.meta.identities ?? [];
+      S.counts = snap.meta.counts ?? {};
+      S.labels = snap.meta.labels ?? [];
+      renderSide();
+      if (bootSeq === S.listSeq && loc.view !== "search" && snap.view) {
+        applyViewItems(loc.view, snap.view.items, snap.view.hasMore);
+        S.loading = false;
+        hydratedBoot = true;
+        renderList();
+      }
+      return snap;
+    })
+    .catch(() => null);
+
   if (loc.thread) openThread(loc.thread);
   if (loc.view === "search") loadList();
   listen();
@@ -2071,25 +2671,43 @@ async function start() {
 
   try {
     const boot = await bootPromise;
+    bootDone = true;
+    const snap = await cacheHydrate;
+    const prevAccount = snap?.meta?.account || cachedAccount;
+    if (prevAccount && prevAccount !== boot.user.name) {
+      await clearAllCaches();
+      closeThread(false);
+      renderRead();
+    }
+    const epoch = cacheEpoch;
     S.me = boot.user.name;
     S.identities = boot.identities;
     S.counts = boot.counts;
     S.labels = boot.labels;
     renderSide();
+    idbSaveBootSnapshot(S.me, S.identities, S.counts, S.labels, epoch);
     if (bootSeq === S.listSeq && loc.view !== "search") {
-      if (loc.view === "screener") S.screener = boot.senders ?? [];
-      else if (loc.view === "drafts") S.drafts = boot.drafts ?? [];
-      else {
+      if (loc.view === "screener") {
+        S.screener = boot.senders ?? [];
+        idbSaveView(loc.view, loc.label, S.screener, false, epoch);
+      } else if (loc.view === "drafts") {
+        S.drafts = boot.drafts ?? [];
+        idbSaveView(loc.view, loc.label, S.drafts, false, epoch);
+      } else {
         S.threads = boot.threads ?? [];
         S.hasMore = S.threads.length === 50;
+        idbSaveView(loc.view, loc.label, S.threads, S.hasMore, epoch);
+        reconcileCachedThreads();
       }
       S.loading = false;
       renderList();
     }
   } catch (e) {
+    bootDone = true;
+    await cacheHydrate;
     if (bootSeq === S.listSeq) S.loading = false;
     toast(e.message, { bad: true });
-    if (bootSeq === S.listSeq && loc.view !== "search") renderList();
+    if (bootSeq === S.listSeq && loc.view !== "search" && !hydratedBoot) renderList();
   }
 }
 

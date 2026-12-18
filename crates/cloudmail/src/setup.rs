@@ -508,6 +508,7 @@ fn token_refused(url: &str, token: &str) -> bool {
         api_url: url.into(),
         api_token: token.into(),
         poll_seconds: config::DEFAULT_POLL_SECONDS,
+        local_cache: false,
     });
     client
         .counts()
@@ -1479,6 +1480,7 @@ fn run_with_config(args: &SetupArgs, interactive: bool, existing_cfg: Option<con
             api_url: Some(url.clone()),
             api_token: None,
             poll_seconds: Some(config::DEFAULT_POLL_SECONDS),
+            local_cache: existing_cfg.as_ref().and_then(|c| c.local_cache),
         };
         w.perform(
             "keep the API token in the keyring",
@@ -1501,6 +1503,7 @@ fn run_with_config(args: &SetupArgs, interactive: bool, existing_cfg: Option<con
         api_url: url.clone(),
         api_token: token,
         poll_seconds: config::DEFAULT_POLL_SECONDS,
+        local_cache: false,
     });
     w.perform("wait for the worker", None, Some(url.clone()), |_| {
         wait_until_live(&client)

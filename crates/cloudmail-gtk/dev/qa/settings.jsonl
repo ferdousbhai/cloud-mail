@@ -1,0 +1,14 @@
+# Settings window: local SQLite cache defaults on, deletes the database when turned off, and re-enables cleanly.
+{"do":"wait","role":"list-item","name":"Trail map for Saturday","visible":true}
+{"do":"click","role":"button","name":"Settings"}
+{"do":"wait","role":"window","name":"Settings","visible":true}
+{"do":"wait","role":"switch","name":"Local cache","checked":true}
+{"do":"click","role":"switch","name":"Local cache"}
+{"do":"wait","role":"switch","name":"Local cache","checked":false}
+{"do":"wait","toasts":["Local cache deleted"]}
+{"do":"click","role":"switch","name":"Local cache"}
+{"do":"wait","role":"switch","name":"Local cache","checked":true}
+{"do":"wait","toasts":["Local cache enabled"]}
+{"do":"click","role":"button","name":"Close","in":{"role":"window","name":"Settings"}}
+{"do":"wait","role":"window","name":"Settings","visible":false}
+{"do":"quit"}

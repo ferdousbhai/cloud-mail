@@ -1,3 +1,4 @@
+mod cache;
 mod drafts;
 mod files;
 mod format;

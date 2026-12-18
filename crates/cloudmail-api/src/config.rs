@@ -10,6 +10,8 @@ pub struct Config {
     pub api_url: String,
     pub api_token: String,
     pub poll_seconds: u32,
+    /// Desktop SQLite local cache (`$XDG_CACHE_HOME/cloudmail/cache.db`, `0600`). On by default; disabling deletes it.
+    pub local_cache: bool,
 }
 
 /// The on-disk config file, all keys optional.
@@ -20,6 +22,7 @@ pub struct FileConfig {
     /// move an older version's into the keyring.
     pub api_token: Option<String>,
     pub poll_seconds: Option<u32>,
+    pub local_cache: Option<bool>,
 }
 
 impl FileConfig {
@@ -56,6 +59,13 @@ impl FileConfig {
                             .map_err(|e| format!("line {}: invalid poll_seconds: {e}", idx + 1))?,
                     );
                 }
+                "local_cache" => {
+                    let raw = val.split('#').next().unwrap_or("").trim();
+                    cfg.local_cache = Some(
+                        raw.parse::<bool>()
+                            .map_err(|e| format!("line {}: invalid local_cache: {e}", idx + 1))?,
+                    );
+                }
                 _ => {}
             }
         }
@@ -71,6 +81,9 @@ impl FileConfig {
         }
         if let Some(secs) = self.poll_seconds {
             out.push_str(&format!("poll_seconds = {secs}\n"));
+        }
+        if let Some(cache) = self.local_cache {
+            out.push_str(&format!("local_cache = {cache}\n"));
         }
         out
     }
@@ -150,6 +163,47 @@ fn config_dir() -> PathBuf {
 /// `~/.config/cloudmail/config.toml`
 pub fn path() -> PathBuf {
     config_dir().join("cloudmail").join("config.toml")
+}
+
+/// `$XDG_CACHE_HOME/cloudmail` (or `~/.cache/cloudmail`).
+pub fn cache_dir() -> PathBuf {
+    dirs::cache_dir()
+        .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".cache"))
+        .join("cloudmail")
+}
+
+/// `$XDG_CACHE_HOME/cloudmail/cache.db` (private local SQLite cache for the desktop app).
+pub fn local_cache_path() -> PathBuf {
+    cache_dir().join("cache.db")
+}
+
+/// Removes `cache.db` (and any SQLite sidecar files) from `dir`. Missing files are ignored.
+pub fn wipe_local_cache_in(dir: &Path) -> std::io::Result<()> {
+    for name in ["cache.db", "cache.db-wal", "cache.db-shm", "cache.db-journal"] {
+        match std::fs::remove_file(dir.join(name)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Removes the local SQLite cache from `$XDG_CACHE_HOME/cloudmail`.
+pub fn wipe_local_cache() -> std::io::Result<()> {
+    wipe_local_cache_in(&cache_dir())
+}
+
+/// Persists `local_cache` in `config.toml` (preserving existing keys) and deletes the cache when turned off.
+pub fn set_local_cache(enabled: bool) -> Result<()> {
+    let mut file = read_file(&path())?.unwrap_or_default();
+    migrate_secrets(&mut file)?;
+    file.local_cache = Some(enabled);
+    save(&file)?;
+    if !enabled {
+        let _ = wipe_local_cache();
+    }
+    Ok(())
 }
 
 pub fn read_file(path: &Path) -> Result<Option<FileConfig>> {
@@ -304,6 +358,7 @@ pub fn load() -> Result<Config> {
         api_url,
         api_token,
         poll_seconds: file.poll_seconds.unwrap_or(DEFAULT_POLL_SECONDS).max(10),
+        local_cache: file.local_cache.unwrap_or(true),
     })
 }
 
@@ -352,6 +407,31 @@ mod tests {
             std::fs::read_to_string(&cfg).unwrap(),
             "api_url = \"https://example.org\"\n"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_cache_defaults_on_round_trips_and_wipes_sidecars() {
+        let parsed = FileConfig::parse("api_url = \"https://x\"\n").unwrap();
+        assert_eq!(parsed.local_cache, None);
+
+        let disabled = FileConfig::parse("api_url = \"https://x\"\nlocal_cache = false # opt-out\n").unwrap();
+        assert_eq!(disabled.local_cache, Some(false));
+        let text = disabled.to_toml();
+        assert!(text.contains("local_cache = false\n"), "{text}");
+        assert_eq!(FileConfig::parse(&text).unwrap().local_cache, Some(false));
+        assert!(FileConfig::parse("local_cache = maybe\n").is_err());
+
+        let dir = std::env::temp_dir().join(format!("cloudmail-cache-wipe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["cache.db", "cache.db-wal", "cache.db-shm", "cache.db-journal"] {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        wipe_local_cache_in(&dir).unwrap();
+        for f in ["cache.db", "cache.db-wal", "cache.db-shm", "cache.db-journal"] {
+            assert!(!dir.join(f).exists(), "{f} should be removed");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
