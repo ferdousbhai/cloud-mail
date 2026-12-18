@@ -46,6 +46,16 @@ export interface NewMessage {
    * findThreadsBySubject): incoming mail from a person, never a list's or a machine's.
    */
   joinBySubject?: boolean;
+  /** Mark an existing thread read inside the same batch (e.g. after sending a reply). */
+  markRead?: boolean;
+}
+
+export interface StoredAttachment {
+  id: string;
+  filename: string;
+  mime_type: string;
+  size: number;
+  inline: boolean;
 }
 
 /** A subject without the Re:, Fwd:, Fw:, AW: and SV: in front of it, however many, and without the space around it. */
@@ -109,7 +119,7 @@ async function findThreadsBySubject(env: Env, msg: NewMessage): Promise<ThreadRe
   return rows.results;
 }
 
-export async function storeMessage(env: Env, msg: NewMessage): Promise<{ id: string; threadId: string }> {
+export async function storeMessage(env: Env, msg: NewMessage): Promise<{ id: string; threadId: string; attachments: StoredAttachment[] }> {
   const id = newId("m");
   const now = Date.now();
 
@@ -180,7 +190,7 @@ export async function storeMessage(env: Env, msg: NewMessage): Promise<{ id: str
     stmts.push(
       env.DB.prepare(
         `UPDATE threads SET folder = ?, snippet = ?, message_count = message_count + 1, last_at = ?,
-           unread = CASE WHEN ? THEN unread ELSE 1 END,
+           unread = CASE WHEN ? THEN 0 WHEN ? THEN unread ELSE 1 END,
            has_attachments = has_attachments OR ?,
            last_sent_at = CASE WHEN ? THEN ? ELSE last_sent_at END,
            from_name = CASE WHEN ? THEN from_name ELSE ? END,
@@ -188,6 +198,7 @@ export async function storeMessage(env: Env, msg: NewMessage): Promise<{ id: str
          WHERE id = ?`,
       ).bind(
         folder, snippet, now,
+        msg.markRead ? 1 : 0,
         msg.outgoing ? 1 : 0,
         hasVisibleAttachments ? 1 : 0,
         msg.outgoing ? 1 : 0, now,
@@ -256,7 +267,17 @@ export async function storeMessage(env: Env, msg: NewMessage): Promise<{ id: str
     await removeWritten();
     throw err;
   }
-  return { id, threadId };
+  return {
+    id,
+    threadId,
+    attachments: attachmentRows.map((r) => ({
+      id: r.id,
+      filename: r.a.filename,
+      mime_type: r.a.mimeType,
+      size: r.size,
+      inline: r.a.inline,
+    })),
+  };
 }
 
 /** Records one user's screening decision and moves that sender's screener threads accordingly. */

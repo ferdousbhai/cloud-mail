@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { beforeEach, expect, test } from "bun:test";
+import { handleApi } from "../src/api";
 import { handleEmail } from "../src/ingest";
 import { NOTICE } from "../src/watchers";
 import type { FakeSocket } from "./runtime";
@@ -113,4 +114,42 @@ test("signing a machine or a user out closes the sockets their tokens opened", a
 
   expect((await api(OWNER_TOKEN, "DELETE", "/api/users/sara")).status).toBe(200);
   expect(first.closed).toBe(4001);
+});
+
+test("mutations hand watcher notifications to ctx.waitUntil instead of blocking the response", async () => {
+  await deliver(ME, "friend@example.net", "Hello");
+  const list = await api<{ threads: { id: string }[] }>(OWNER_TOKEN, "GET", "/api/threads?folder=all");
+  const id = list.body.threads[0].id;
+
+  const pending: Promise<unknown>[] = [];
+  const ctx = { waitUntil: (p: Promise<unknown>) => void pending.push(p) } as unknown as ExecutionContext;
+  let releaseNotify!: () => void;
+  let notifyStarted = false;
+  const blockedWatchers = {
+    getByName: () => ({
+      notify: async () => {
+        notifyStarted = true;
+        await new Promise<void>((r) => {
+          releaseNotify = r;
+        });
+      },
+    }),
+  };
+  const slowEnv = { ...env, WATCHERS: blockedWatchers } as unknown as Env;
+
+  // Response resolves immediately even while Watchers.notify() is still pending.
+  const res = await handleApi(
+    new Request(`https://cloudmail.test.workers.dev/api/threads/${id}/read`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${OWNER_TOKEN}`, "content-type": "application/json" },
+      body: JSON.stringify({ unread: false }),
+    }),
+    slowEnv,
+    ctx,
+  );
+  expect(res.status).toBe(200);
+  expect(notifyStarted).toBe(true);
+  expect(pending).toHaveLength(1);
+  releaseNotify();
+  await Promise.all(pending);
 });

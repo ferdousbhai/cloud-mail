@@ -6,7 +6,7 @@
 import { readJson } from "./api";
 import type { Caller } from "./users";
 import { error, json, newId } from "./util";
-import { notifyWatchers } from "./watchers";
+import { scheduleNotifyWatchers } from "./watchers";
 
 export interface Label {
   id: string;
@@ -95,7 +95,7 @@ export function threadLabelsStmt(env: Env, userId: string, threadId: string) {
 }
 
 /** The endpoints of stars and labels, or null for a path that isn't one of them. */
-export async function labels(env: Env, u: Caller, req: Request, url: URL): Promise<Response | null> {
+export async function labels(env: Env, u: Caller, req: Request, url: URL, ctx?: ExecutionContext): Promise<Response | null> {
   const path = url.pathname;
   const method = req.method;
   let m: RegExpMatchArray | null;
@@ -105,7 +105,7 @@ export async function labels(env: Env, u: Caller, req: Request, url: URL): Promi
     if (typeof body?.starred !== "boolean") return error("starred must be true or false");
     const res = await env.DB.prepare("UPDATE threads SET starred = ? WHERE id = ? AND user_id = ?").bind(body.starred ? 1 : 0, m[1], u.id).run();
     if (!res.meta.changes) return error("not found", 404);
-    await notifyWatchers(env, u.id);
+    await scheduleNotifyWatchers(env, u.id, ctx);
     return json({ ok: true, starred: body.starred });
   }
 
@@ -141,7 +141,7 @@ export async function labels(env: Env, u: Caller, req: Request, url: URL): Promi
       ...lists.remove.map((l) => env.DB.prepare("DELETE FROM thread_labels WHERE thread_id = ? AND label_id = ?").bind(threadId, l.id)),
     ];
     const results = await env.DB.batch([...stmts, threadLabelsStmt(env, u.id, threadId)]);
-    if (stmts.length) await notifyWatchers(env, u.id);
+    if (stmts.length) await scheduleNotifyWatchers(env, u.id, ctx);
     return json({ ok: true, labels: results[results.length - 1].results as Label[] });
   }
 
@@ -161,7 +161,7 @@ export async function labels(env: Env, u: Caller, req: Request, url: URL): Promi
     const count = stats?.n ?? 0;
     const label: Label = { id: newId("l"), name, color: cleanColor(body?.color) ?? LABEL_COLORS[count % LABEL_COLORS.length] };
     await env.DB.prepare("INSERT INTO labels (id, user_id, name, color, created_at) VALUES (?, ?, ?, ?, ?)").bind(label.id, u.id, label.name, label.color, Date.now()).run();
-    await notifyWatchers(env, u.id);
+    await scheduleNotifyWatchers(env, u.id, ctx);
     return json({ ok: true, label });
   }
 
@@ -181,7 +181,7 @@ export async function labels(env: Env, u: Caller, req: Request, url: URL): Promi
         env.DB.prepare("DELETE FROM thread_labels WHERE label_id = ?").bind(label.id),
         env.DB.prepare("DELETE FROM labels WHERE id = ? AND user_id = ?").bind(label.id, u.id),
       ]);
-      await notifyWatchers(env, u.id);
+      await scheduleNotifyWatchers(env, u.id, ctx);
       return json({ ok: true });
     }
     if (method !== "PATCH") return error("method not allowed", 405);
@@ -200,7 +200,7 @@ export async function labels(env: Env, u: Caller, req: Request, url: URL): Promi
       next.color = color;
     }
     await env.DB.prepare("UPDATE labels SET name = ?, color = ? WHERE id = ? AND user_id = ?").bind(next.name, next.color, label.id, u.id).run();
-    await notifyWatchers(env, u.id);
+    await scheduleNotifyWatchers(env, u.id, ctx);
     return json({ ok: true, label: next });
   }
   return null;

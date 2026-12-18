@@ -4,7 +4,7 @@
  */
 import { memberIds } from "./mailboxes";
 import { type NewMessage, storeMessage } from "./store";
-import { notifyWatchers } from "./watchers";
+import { scheduleNotifyWatchers } from "./watchers";
 
 /**
  * A message `senderId` sent from a shared mailbox, kept by each other member too: in their own copy of the
@@ -13,7 +13,7 @@ import { notifyWatchers } from "./watchers";
  * Screener is theirs to decide, and one member's mail must not let anyone past another's. The mail has gone out, so
  * this never fails the send.
  */
-export async function shareSent(env: Env, senderId: string, sent: NewMessage): Promise<void> {
+export async function shareSent(env: Env, senderId: string, sent: NewMessage, ctx?: ExecutionContext): Promise<void> {
   let others: string[];
   try {
     others = (await memberIds(env, sent.from.email)).filter((id) => id !== senderId);
@@ -23,8 +23,8 @@ export async function shareSent(env: Env, senderId: string, sent: NewMessage): P
   }
   for (const userId of others) {
     try {
-      await storeMessage(env, { ...sent, userId, threadId: undefined, newThreadFolder: "archive" });
-      await notifyWatchers(env, userId);
+      await storeMessage(env, { ...sent, userId, threadId: undefined, newThreadFolder: "archive", markRead: false });
+      await scheduleNotifyWatchers(env, userId, ctx);
     } catch (err) {
       console.error("sent from a shared mailbox, but not kept for a member", err);
     }

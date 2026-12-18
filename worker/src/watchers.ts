@@ -88,6 +88,16 @@ export async function notifyWatchers(env: Env, userId: string): Promise<void> {
   }
 }
 
+/** Schedules watcher notification via `ctx.waitUntil` so HTTP responses never block on cross-DC Durable Object RPC. */
+export function scheduleNotifyWatchers(env: Env, userId: string, ctx?: ExecutionContext): Promise<void> | void {
+  const p = notifyWatchers(env, userId);
+  if (ctx) {
+    ctx.waitUntil(p);
+    return;
+  }
+  return p;
+}
+
 /** Closes the user's watchers opened with one machine's token, or all of theirs. */
 export async function disconnectWatchers(env: Env, userId: string, machine?: string): Promise<void> {
   try {

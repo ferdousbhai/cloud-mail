@@ -165,10 +165,14 @@ const NOT_TAKEN = "(send_at IS NULL OR send_at > 0)";
 const DELETABLE = "(send_at IS NOT -1 OR send_error IS NOT NULL)";
 
 /**
- * Stores new files in R2: their keys, and the rows to insert for them, which insert nothing once a send has taken the
- * draft. Removes what landed if one fails.
+ * Stores new files in R2: their keys, rows, and the statements to insert them, which insert nothing once a send has
+ * taken the draft. Removes what landed if one fails.
  */
-async function storeFiles(env: Env, draftId: string, files: OutgoingAttachment[]): Promise<{ keys: string[]; inserts: D1PreparedStatement[] }> {
+async function storeFiles(
+  env: Env,
+  draftId: string,
+  files: OutgoingAttachment[],
+): Promise<{ keys: string[]; files: FileRow[]; inserts: D1PreparedStatement[] }> {
   const rows = files.map((f) => ({ id: newId("da"), f }));
   const settled = await Promise.allSettled(rows.map((r) => env.BUCKET.put(`draft/${r.id}`, r.f.bytes, { httpMetadata: { contentType: r.f.mimeType } })));
   const failed = settled.find((s) => s.status === "rejected");
@@ -178,6 +182,14 @@ async function storeFiles(env: Env, draftId: string, files: OutgoingAttachment[]
   }
   return {
     keys: rows.map((r) => `draft/${r.id}`),
+    files: rows.map((r) => ({
+      id: r.id,
+      draft_id: draftId,
+      filename: r.f.filename,
+      mime_type: r.f.mimeType,
+      size: r.f.bytes.length,
+      r2_key: `draft/${r.id}`,
+    })),
     inserts: rows.map((r) =>
       env.DB.prepare(
         `INSERT INTO draft_attachments (id, draft_id, filename, mime_type, size, r2_key)
@@ -206,7 +218,7 @@ const KEPT_AFTER_SENDING = "it was sent, but its draft couldn't be removed: dele
  * and the draft could not be removed, it stays taken with the reason as its `send_error`, so no retry sends it again;
  * its writer deletes it.
  */
-export async function sendTaken(env: Env, u: Caller, id: string): Promise<Response> {
+export async function sendTaken(env: Env, u: Caller, id: string, ctx?: ExecutionContext): Promise<Response> {
   const release = () => env.DB.prepare("UPDATE drafts SET send_at = NULL WHERE id = ? AND user_id = ? AND send_at = -1").bind(id, u.id).run();
   const keep = (why: string) => env.DB.prepare("UPDATE drafts SET send_error = ? WHERE id = ? AND user_id = ?").bind(why, id, u.id).run();
   let draft: Awaited<ReturnType<typeof find>>;
@@ -232,16 +244,21 @@ export async function sendTaken(env: Env, u: Caller, id: string): Promise<Respon
     }));
     const d = view(draft.row, draft.files);
     // deliver() throws only before the message goes.
-    res = await deliver(env, u, {
-      from: d.from || undefined,
-      to: d.to,
-      cc: d.cc,
-      bcc: d.bcc,
-      subject: d.subject,
-      text: d.text,
-      replyToMessageId: d.reply_to_message_id,
-      attachments,
-    });
+    res = await deliver(
+      env,
+      u,
+      {
+        from: d.from || undefined,
+        to: d.to,
+        cc: d.cc,
+        bcc: d.bcc,
+        subject: d.subject,
+        text: d.text,
+        replyToMessageId: d.reply_to_message_id,
+        attachments,
+      },
+      ctx,
+    );
   } catch (err) {
     await release().catch(() => {});
     throw err;
@@ -272,7 +289,7 @@ export async function sendTaken(env: Env, u: Caller, id: string): Promise<Respon
  * 404 "not found", which the client reads as "update your worker": nothing here may say that. A draft that is not
  * there, whatever its ID looks like, is "draft not found".
  */
-export async function drafts(env: Env, u: Caller, req: Request, path: string, url?: URL): Promise<Response> {
+export async function drafts(env: Env, u: Caller, req: Request, path: string, url?: URL, ctx?: ExecutionContext): Promise<Response> {
   const method = req.method;
   const missing = () => error("draft not found", 404);
   const notAllowed = () => error("method not allowed", 405);
@@ -333,32 +350,51 @@ export async function drafts(env: Env, u: Caller, req: Request, path: string, ur
     const large = tooLarge(text, textToHtml(text), attachments.map((a) => a.bytes.length));
     if (large) return error(large, 413);
     let replyTo: string | null = null;
+    let threadId: string | null = null;
     if (body.reply_to_message_id !== undefined && body.reply_to_message_id !== null) {
       if (typeof body.reply_to_message_id !== "string") return error("reply_to_message_id must be a string");
-      const original = await env.DB.prepare("SELECT id FROM messages WHERE id = ? AND user_id = ?").bind(body.reply_to_message_id, u.id).first();
+      const original = await env.DB.prepare("SELECT id, thread_id FROM messages WHERE id = ? AND user_id = ?")
+        .bind(body.reply_to_message_id, u.id)
+        .first<{ id: string; thread_id: string }>();
       if (!original) return error("reply_to_message_id not found", 404);
       replyTo = body.reply_to_message_id;
+      threadId = original.thread_id;
     }
     const id = newId("d");
     const now = Date.now();
-    const { keys, inserts } = await storeFiles(env, id, attachments);
+    const fromAddress = given.from ?? "";
+    const toJson = JSON.stringify(given.to ?? []);
+    const ccJson = JSON.stringify(given.cc ?? []);
+    const bccJson = JSON.stringify(given.bcc ?? []);
+    const subject = given.subject ?? "";
+    const { keys, files: storedFiles, inserts } = await storeFiles(env, id, attachments);
     try {
       await env.DB.batch([
         env.DB.prepare(
           `INSERT INTO drafts (id, user_id, from_address, to_json, cc_json, bcc_json, subject, text_body, reply_to_message_id, created_at, updated_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        ).bind(id, u.id, given.from ?? "", JSON.stringify(given.to ?? []), JSON.stringify(given.cc ?? []), JSON.stringify(given.bcc ?? []), given.subject ?? "", text, replyTo, now, now),
+        ).bind(id, u.id, fromAddress, toJson, ccJson, bccJson, subject, text, replyTo, now, now),
         ...inserts,
       ]);
     } catch (err) {
       if (keys.length) await env.BUCKET.delete(keys).catch(() => {});
       throw err;
     }
-    const made = await find(env, u.id, id);
-    if (!made) return missing();
+    const made: DraftRow = {
+      id,
+      from_address: fromAddress,
+      to_json: toJson,
+      cc_json: ccJson,
+      bcc_json: bccJson,
+      subject,
+      text_body: text,
+      reply_to_message_id: replyTo,
+      thread_id: threadId,
+      updated_at: now,
+    };
     // Saying what was forwarded is how a client tells this worker from one that ignored the request.
     const extra = forwarded ? { forwarded: { messages: forwarded.messages, attachments: forwarded.files.length } } : {};
-    return json({ ok: true, draft: view(made.row, made.files), ...extra });
+    return json({ ok: true, draft: view(made, storedFiles), ...extra });
   }
 
   const m = path.match(/^\/api\/drafts\/([\w-]+)(\/send)?$/);
@@ -375,7 +411,7 @@ export async function drafts(env: Env, u: Caller, req: Request, path: string, ur
       const row = await env.DB.prepare("SELECT send_error FROM drafts WHERE id = ? AND user_id = ?").bind(id, u.id).first<{ send_error: string | null }>();
       return row ? error(row.send_error ?? "it is already being sent", 409) : missing();
     }
-    return sendTaken(env, u, id);
+    return sendTaken(env, u, id, ctx);
   }
 
   const draft = await find(env, u.id, id);
@@ -415,18 +451,22 @@ export async function drafts(env: Env, u: Caller, req: Request, path: string, ur
   if (large) return error(large, 413);
 
   const dropped = draft.files.filter((x) => !kept.includes(x));
-  const { keys, inserts } = await storeFiles(env, id, added);
+  const { keys, files: addedFiles, inserts } = await storeFiles(env, id, added);
+  const updatedAt = Date.now();
   const sets: string[] = ["updated_at = ?"];
-  const binds: unknown[] = [Date.now()];
+  const binds: unknown[] = [updatedAt];
   const set = (column: string, value: unknown) => {
     if (value === undefined) return;
     sets.push(`${column} = ?`);
     binds.push(value);
   };
+  const toJson = given.to && JSON.stringify(given.to);
+  const ccJson = given.cc && JSON.stringify(given.cc);
+  const bccJson = given.bcc && JSON.stringify(given.bcc);
   set("from_address", given.from);
-  set("to_json", given.to && JSON.stringify(given.to));
-  set("cc_json", given.cc && JSON.stringify(given.cc));
-  set("bcc_json", given.bcc && JSON.stringify(given.bcc));
+  set("to_json", toJson);
+  set("cc_json", ccJson);
+  set("bcc_json", bccJson);
   set("subject", given.subject);
   set("text_body", given.text);
   // Every statement holds only while no send has taken the draft, so a send that took it meanwhile sends it as it was.
@@ -448,6 +488,15 @@ export async function drafts(env: Env, u: Caller, req: Request, path: string, ur
     return busy(env, u.id, id);
   }
   if (dropped.length) await env.BUCKET.delete(dropped.map((x) => x.r2_key)).catch(() => {});
-  const now = await find(env, u.id, id);
-  return now ? json({ ok: true, draft: view(now.row, now.files) }) : missing();
+  const updated: DraftRow = {
+    ...draft.row,
+    from_address: given.from ?? draft.row.from_address,
+    to_json: toJson ?? draft.row.to_json,
+    cc_json: ccJson ?? draft.row.cc_json,
+    bcc_json: bccJson ?? draft.row.bcc_json,
+    subject: given.subject ?? draft.row.subject,
+    text_body: text,
+    updated_at: updatedAt,
+  };
+  return json({ ok: true, draft: view(updated, [...kept, ...addedFiles]) });
 }

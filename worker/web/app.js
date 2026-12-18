@@ -11,6 +11,8 @@ const POLL_MS = 60_000;
 const WATCH_PATH = "/api/watch";
 /** A word on a quiet socket now and then, so nothing between here and Cloudflare closes it for idling. */
 const PING_MS = 30_000;
+/** How long a tab suppresses the Watchers echo of its own mutation before expiring it. */
+const ECHO_TTL_MS = 3_000;
 /** Text attachment previews render this many characters first so multi-megabyte logs stay responsive; the rest can be expanded or downloaded. */
 const PREVIEW_MAX_CHARS = 500_000;
 
@@ -146,12 +148,55 @@ class ApiError extends Error {
   }
 }
 
+/** Expiring tokens for Watchers broadcasts triggered by this tab's own mutations. @type {{expiresAt: number}[]} */
+const pendingEchoes = [];
+
+/**
+ * Whether a successful request to `path` with `method` broadcasts to the user's Watchers socket.
+ * @param {string} method
+ * @param {string} path
+ * @param {any} body
+ */
+function notifiesWatchers(method, path, body) {
+  if (method === "GET" || method === "HEAD") return false;
+  const clean = path.split("?")[0];
+  if (method === "DELETE") return /^\/api\/(threads|labels)\/[^/]+$/.test(clean);
+  if (method === "PATCH") return /^\/api\/labels\/[^/]+$/.test(clean);
+  if (method !== "POST") return false;
+  if (clean === "/api/send" || clean === "/api/labels") return true;
+  if (/^\/api\/senders\/[^/]+$/.test(clean)) return true;
+  if (/^\/api\/drafts\/[\w-]+\/send$/.test(clean)) return true;
+  if (/^\/api\/threads\/[\w-]+\/(move|read|star)$/.test(clean)) return true;
+  if (/^\/api\/threads\/[\w-]+\/labels$/.test(clean)) return Boolean(body?.add?.length || body?.remove?.length);
+  return false;
+}
+
+/**
+ * Consumes one non-expired self-echo token if present.
+ * @returns {boolean}
+ */
+function consumeSelfEcho() {
+  const now = Date.now();
+  while (pendingEchoes.length && pendingEchoes[0].expiresAt <= now) pendingEchoes.shift();
+  if (!pendingEchoes.length) return false;
+  pendingEchoes.shift();
+  return true;
+}
+
 /**
  * @param {string} path
  * @param {{method?: string, body?: any}} [opts]
  * @returns {Promise<any>}
  */
 async function api(path, { method = "GET", body } = {}) {
+  // Register before fetch: waitUntil(notifyWatchers) can deliver the WS echo before the HTTP response resolves.
+  const echo = S.live && notifiesWatchers(method, path, body) ? { expiresAt: Date.now() + ECHO_TTL_MS } : null;
+  if (echo) pendingEchoes.push(echo);
+  const cancelEcho = () => {
+    if (!echo) return;
+    const i = pendingEchoes.indexOf(echo);
+    if (i !== -1) pendingEchoes.splice(i, 1);
+  };
   /** @type {Response} */
   let res;
   try {
@@ -168,14 +213,19 @@ async function api(path, { method = "GET", body } = {}) {
       body: body === undefined ? undefined : JSON.stringify(body),
     });
   } catch {
+    cancelEcho();
     throw new ApiError("Cloudmail can't be reached. Are you online?", 0);
   }
   if (res.type === "opaqueredirect" || res.status === 401) {
+    cancelEcho();
     signedOut();
     throw new ApiError("Your sign-in has expired.", 401);
   }
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new ApiError(data.error || `${res.status} ${res.statusText}`, res.status);
+  if (!res.ok) {
+    cancelEcho();
+    throw new ApiError(data.error || `${res.status} ${res.statusText}`, res.status);
+  }
   return data;
 }
 
@@ -1975,11 +2025,12 @@ function listen() {
       everOpened = true;
     };
     socket.onmessage = (/** @type {MessageEvent} */ m) => {
-      if (m.data !== "pong") refresh();
+      if (m.data !== "pong" && !consumeSelfEcho()) refresh();
     };
     socket.onclose = () => {
       clearInterval(ping);
       S.live = false;
+      pendingEchoes.length = 0;
       // A Worker without the channel refuses at once: ask again much later.
       delay = opened ? 5000 : Math.min(delay * 4, 30 * 60_000);
       setTimeout(connect, delay);
@@ -1987,8 +2038,8 @@ function listen() {
   };
   connect();
   setInterval(() => !S.live && !document.hidden && refresh(), POLL_MS);
-  addEventListener("focus", () => refresh());
-  document.addEventListener("visibilitychange", () => !document.hidden && refresh());
+  addEventListener("focus", () => !S.live && refresh());
+  document.addEventListener("visibilitychange", () => !document.hidden && !S.live && refresh());
 }
 
 // ---------- start ----------

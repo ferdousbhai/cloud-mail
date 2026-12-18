@@ -5,7 +5,17 @@
  * Every query is scoped by the caller's user_id.
  */
 import { buildDraftViews, listDraftsStmts, sendTaken } from "./drafts";
-import { loadMessages, MAX_PAGE_LIMIT, mayHaveSent, readJson, screenerStmt, THREAD_COLUMNS, type ThreadRow, threadSummary } from "./api";
+import {
+  loadMessages,
+  MAX_PAGE_LIMIT,
+  mayHaveSent,
+  readJson,
+  screenerStmt,
+  THREAD_BASE_COLUMNS,
+  type ThreadRow,
+  threadSummary,
+  withHasDraft,
+} from "./api";
 import { type Label, LABELLED, listLabelsStmt, withLabels } from "./labels";
 import { CLIENT_ID_RE, signInConfig } from "./signin";
 import { findUser, type Caller, OWNER } from "./users";
@@ -55,14 +65,15 @@ function viewWhere(view: View): string {
 }
 
 // A function, not a constant: api.ts imports this module, so its constants are not there yet when this one loads.
-const pileSelect = () => `SELECT ${THREAD_COLUMNS}, t.reply_later, t.set_aside, t.snoozed_until,
+// `has_draft` is hoisted outside the `LIMIT ?4` subquery so it runs only on the returned page instead of every matching thread.
+const pileSelect = () => `SELECT ${THREAD_BASE_COLUMNS}, t.reply_later, t.set_aside, t.snoozed_until,
   MAX(t.last_at, CASE WHEN t.snoozed_until IS NOT NULL AND t.snoozed_until <= ?1 THEN t.snoozed_until ELSE 0 END) AS sort_at
   FROM threads t`;
 
 function pileListStmt(env: Env, userId: string, view: View, now: number, before: number, limit: number) {
   const order = view === "snoozed" ? "snoozed_until ASC" : "sort_at DESC";
   return env.DB.prepare(
-    `SELECT * FROM (${pileSelect()} WHERE t.user_id = ?2 AND ${viewWhere(view)}) WHERE sort_at < ?3 ORDER BY ${order} LIMIT ?4`,
+    withHasDraft(`SELECT * FROM (${pileSelect()} WHERE t.user_id = ?2 AND ${viewWhere(view)}) WHERE sort_at < ?3 ORDER BY ${order} LIMIT ?4`),
   ).bind(now, userId, before, limit);
 }
 
@@ -76,14 +87,13 @@ async function listView(env: Env, u: Caller, view: View, url: URL): Promise<Resp
 function viewCountsStmt(env: Env, userId: string, now: number) {
   return env.DB.prepare(
     `SELECT
-       COALESCE(SUM(CASE WHEN t.folder = 'inbox' AND t.reply_later = 0 AND t.set_aside = 0 AND NOT ${SNOOZED} AND t.unread = 1 THEN 1 ELSE 0 END), 0) AS inbox_unread,
-       COALESCE(SUM(CASE WHEN t.folder != 'blocked' AND t.reply_later = 1 THEN 1 ELSE 0 END), 0) AS reply_later,
-       COALESCE(SUM(CASE WHEN t.folder != 'blocked' AND t.set_aside = 1 THEN 1 ELSE 0 END), 0) AS set_aside,
-       COALESCE(SUM(CASE WHEN t.folder != 'blocked' AND ${SNOOZED} THEN 1 ELSE 0 END), 0) AS snoozed,
+       (SELECT COUNT(*) FROM threads t WHERE t.user_id = ?2 AND t.folder = 'inbox' AND t.unread = 1 AND t.reply_later = 0 AND t.set_aside = 0 AND NOT ${SNOOZED}) AS inbox_unread,
+       (SELECT COUNT(*) FROM threads t WHERE t.user_id = ?2 AND t.folder != 'blocked' AND t.reply_later = 1) AS reply_later,
+       (SELECT COUNT(*) FROM threads t WHERE t.user_id = ?2 AND t.folder != 'blocked' AND t.set_aside = 1) AS set_aside,
+       (SELECT COUNT(*) FROM threads t WHERE t.user_id = ?2 AND t.folder != 'blocked' AND ${SNOOZED}) AS snoozed,
        (SELECT COUNT(*) FROM senders s WHERE s.user_id = ?2 AND s.status != 'blocked'
           AND EXISTS (SELECT 1 FROM threads t2 WHERE t2.user_id = ?2 AND t2.sender_email = s.email AND t2.folder = 'screener')) AS screener,
-       (SELECT COUNT(*) FROM drafts WHERE user_id = ?2) AS drafts
-     FROM threads t WHERE t.user_id = ?2`,
+       (SELECT COUNT(*) FROM drafts WHERE user_id = ?2) AS drafts`,
   ).bind(now, userId);
 }
 
@@ -120,23 +130,31 @@ export async function webBoot(env: Env, u: Caller, url: URL): Promise<Response> 
   } else if (view === "sent") {
     stmts.push(
       env.DB.prepare(
-        `SELECT ${THREAD_COLUMNS} FROM threads t WHERE user_id = ? AND last_sent_at IS NOT NULL ORDER BY last_sent_at DESC, rowid DESC LIMIT ?`,
+        withHasDraft(
+          `SELECT ${THREAD_BASE_COLUMNS} FROM threads t WHERE user_id = ? AND last_sent_at IS NOT NULL ORDER BY last_sent_at DESC, rowid DESC LIMIT ?`,
+        ),
       ).bind(u.id, limit),
     );
   } else if (view === "archive") {
     stmts.push(
-      env.DB.prepare(`SELECT ${THREAD_COLUMNS} FROM threads t WHERE user_id = ? AND folder = 'archive' ORDER BY last_at DESC, rowid DESC LIMIT ?`).bind(u.id, limit),
+      env.DB.prepare(
+        withHasDraft(`SELECT ${THREAD_BASE_COLUMNS} FROM threads t WHERE user_id = ? AND folder = 'archive' ORDER BY last_at DESC, rowid DESC LIMIT ?`),
+      ).bind(u.id, limit),
     );
   } else if (view === "starred") {
     stmts.push(
       env.DB.prepare(
-        `SELECT ${THREAD_COLUMNS} FROM threads t WHERE user_id = ? AND folder != 'blocked' AND starred = 1 ORDER BY last_at DESC, rowid DESC LIMIT ?`,
+        withHasDraft(
+          `SELECT ${THREAD_BASE_COLUMNS} FROM threads t WHERE user_id = ? AND folder != 'blocked' AND starred = 1 ORDER BY last_at DESC, rowid DESC LIMIT ?`,
+        ),
       ).bind(u.id, limit),
     );
   } else if (view === "label" && label) {
     stmts.push(
       env.DB.prepare(
-        `SELECT ${THREAD_COLUMNS} FROM threads t WHERE user_id = ? AND folder != 'blocked' AND ${LABELLED} ORDER BY last_at DESC, rowid DESC LIMIT ?`,
+        withHasDraft(
+          `SELECT ${THREAD_BASE_COLUMNS} FROM threads t WHERE user_id = ? AND folder != 'blocked' AND ${LABELLED} ORDER BY last_at DESC, rowid DESC LIMIT ?`,
+        ),
       ).bind(u.id, label, label, limit),
     );
   }

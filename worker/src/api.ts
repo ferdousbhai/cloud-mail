@@ -45,7 +45,7 @@ import {
   parseAddressList,
   textToHtml,
 } from "./util";
-import { disconnectWatchers, notifyWatchers, openWatcher } from "./watchers";
+import { disconnectWatchers, openWatcher, scheduleNotifyWatchers } from "./watchers";
 
 export interface ThreadRow {
   id: string;
@@ -96,14 +96,25 @@ interface AttachmentRow {
   r2_key: string;
 }
 
+/** Base thread columns without the correlated `has_draft` subquery (so callers can hoist `has_draft` after `LIMIT`). */
+export const THREAD_BASE_COLUMNS = `t.id, t.user_id, t.subject, t.folder, t.snippet, t.from_name, t.from_email, t.to_address, t.message_count,
+  t.unread, t.has_attachments, t.last_at, t.last_sent_at, t.starred`;
+
 /**
  * A thread's columns, for a query on `threads t`. `has_draft`: a draft answers one of its messages and waits (one
  * whose undo window is running, or that is going out, is no longer waiting).
  */
-export const THREAD_COLUMNS = `t.id, t.subject, t.folder, t.snippet, t.from_name, t.from_email, t.to_address, t.message_count,
-  t.unread, t.has_attachments, t.last_at, t.last_sent_at, t.starred,
-  EXISTS (SELECT 1 FROM drafts d JOIN messages dm ON dm.id = d.reply_to_message_id
-    WHERE d.user_id = t.user_id AND dm.thread_id = t.id AND d.send_at IS NULL) AS has_draft`;
+export const THREAD_COLUMNS = `${THREAD_BASE_COLUMNS},
+  EXISTS (SELECT 1 FROM messages dm CROSS JOIN drafts d ON d.reply_to_message_id = dm.id
+    WHERE dm.thread_id = t.id AND d.user_id = t.user_id AND d.send_at IS NULL) AS has_draft`;
+
+/** Wraps a `LIMIT`-bounded thread query on `THREAD_BASE_COLUMNS` so `has_draft` runs only on the returned page. */
+export function withHasDraft(innerSql: string): string {
+  return `SELECT page.*,
+    EXISTS (SELECT 1 FROM messages dm CROSS JOIN drafts d ON d.reply_to_message_id = dm.id
+      WHERE dm.thread_id = page.id AND d.user_id = page.user_id AND d.send_at IS NULL) AS has_draft
+    FROM (${innerSql}) page`;
+}
 
 export function threadSummary(t: ThreadRow) {
   return {
@@ -392,7 +403,9 @@ async function listThreads(env: Env, u: Caller, url: URL): Promise<Response> {
       : "";
     const messageBinds = refined.where.length ? [u.id, ...refined.binds] : [];
     const found = await env.DB.prepare(
-      `SELECT ${THREAD_COLUMNS} FROM threads t WHERE user_id = ? AND ${[refined.folder, ...refined.thread].join(" AND ")} AND last_at < ? AND last_at > ? ${unread}${messageFilter} ORDER BY last_at DESC, rowid DESC LIMIT ?`,
+      withHasDraft(
+        `SELECT ${THREAD_BASE_COLUMNS} FROM threads t WHERE user_id = ? AND ${[refined.folder, ...refined.thread].join(" AND ")} AND last_at < ? AND last_at > ? ${unread}${messageFilter} ORDER BY last_at DESC, rowid DESC LIMIT ?`,
+      ),
     )
       .bind(u.id, ...refined.threadBinds, before, since, ...messageBinds, limit)
       .all<ThreadRow>();
@@ -405,16 +418,20 @@ async function listThreads(env: Env, u: Caller, url: URL): Promise<Response> {
     const match = ftsQuery(q);
     if (!match) return json({ threads: [] });
     rows = await env.DB.prepare(
-      `SELECT ${THREAD_COLUMNS} FROM threads t WHERE user_id = ? AND folder != 'blocked' AND last_at < ? AND last_at > ? ${unread} AND id IN (
-         SELECT m.thread_id FROM messages_fts f JOIN messages m ON m.rowid = f.rowid WHERE messages_fts MATCH ? AND m.user_id = ?
-       ) ORDER BY last_at DESC, rowid DESC LIMIT ?`,
+      withHasDraft(
+        `SELECT ${THREAD_BASE_COLUMNS} FROM threads t WHERE user_id = ? AND folder != 'blocked' AND last_at < ? AND last_at > ? ${unread} AND id IN (
+           SELECT m.thread_id FROM messages_fts f JOIN messages m ON m.rowid = f.rowid WHERE messages_fts MATCH ? AND m.user_id = ?
+         ) ORDER BY last_at DESC, rowid DESC LIMIT ?`,
+      ),
     )
       .bind(u.id, before, since, match, u.id, limit)
       .all<ThreadRow>();
   } else if (folder === "sent") {
     rows = await env.DB.prepare(
-      `SELECT ${THREAD_COLUMNS} FROM threads t WHERE user_id = ? AND last_sent_at IS NOT NULL AND last_sent_at < ? AND last_sent_at > ?
-       ${unread} ORDER BY last_sent_at DESC, rowid DESC LIMIT ?`,
+      withHasDraft(
+        `SELECT ${THREAD_BASE_COLUMNS} FROM threads t WHERE user_id = ? AND last_sent_at IS NOT NULL AND last_sent_at < ? AND last_sent_at > ?
+         ${unread} ORDER BY last_sent_at DESC, rowid DESC LIMIT ?`,
+      ),
     )
       .bind(u.id, before, since, limit)
       .all<ThreadRow>();
@@ -422,8 +439,10 @@ async function listThreads(env: Env, u: Caller, url: URL): Promise<Response> {
   } else if (folder === "all" || ["inbox", "archive", "screener", "blocked"].includes(folder)) {
     const [where, binds] = folder === "all" ? ["folder != 'blocked'", []] : ["folder = ?", [folder]];
     rows = await env.DB.prepare(
-      `SELECT ${THREAD_COLUMNS} FROM threads t WHERE user_id = ? AND ${where} AND last_at < ? AND last_at > ?
-       ${unread} ORDER BY last_at DESC, rowid DESC LIMIT ?`,
+      withHasDraft(
+        `SELECT ${THREAD_BASE_COLUMNS} FROM threads t WHERE user_id = ? AND ${where} AND last_at < ? AND last_at > ?
+         ${unread} ORDER BY last_at DESC, rowid DESC LIMIT ?`,
+      ),
     )
       .bind(u.id, ...binds, before, since, limit)
       .all<ThreadRow>();
@@ -540,7 +559,7 @@ export function oversized(req: Request): Response | null {
   return error(`the request is too large; a message can be at most ${megabytes(MAX_MESSAGE_BYTES)} with its attachments`, 413);
 }
 
-async function send(env: Env, u: Caller, req: Request): Promise<Response> {
+async function send(env: Env, u: Caller, req: Request, ctx?: ExecutionContext): Promise<Response> {
   const big = oversized(req);
   if (big) return big;
   const body = await readJson<SendBody>(req);
@@ -553,17 +572,22 @@ async function send(env: Env, u: Caller, req: Request): Promise<Response> {
     parseAddressList(body.cc),
     parseAddressList(body.bcc),
   ]);
-  return deliver(env, u, {
-    from: body.from,
-    to,
-    cc,
-    bcc,
-    subject: body.subject,
-    text: body.text,
-    html: body.html,
-    replyToMessageId: body.reply_to_message_id,
-    attachments,
-  });
+  return deliver(
+    env,
+    u,
+    {
+      from: body.from,
+      to,
+      cc,
+      bcc,
+      subject: body.subject,
+      text: body.text,
+      html: body.html,
+      replyToMessageId: body.reply_to_message_id,
+      attachments,
+    },
+    ctx,
+  );
 }
 
 /**
@@ -604,7 +628,7 @@ export function mayHaveSent(res: Response): boolean {
 }
 
 /** Sends a message and keeps it in Sent. */
-export async function deliver(env: Env, u: Caller, msg: Outgoing): Promise<Response> {
+export async function deliver(env: Env, u: Caller, msg: Outgoing, ctx?: ExecutionContext): Promise<Response> {
   const { to, cc, bcc, attachments } = msg;
   if (to.length + cc.length + bcc.length === 0) return error("no recipients");
   const [sender, original] = await Promise.all([
@@ -681,9 +705,9 @@ export async function deliver(env: Env, u: Caller, msg: Outgoing): Promise<Respo
       threadId: original?.thread_id,
       // A new conversation you start isn't something to act on; replies bring it to the inbox.
       newThreadFolder: "archive",
+      markRead: true,
     };
-    const { id, threadId } = await storeMessage(env, kept);
-    await env.DB.prepare("UPDATE threads SET unread = 0 WHERE id = ?").bind(threadId).run();
+    const { id, threadId, attachments: storedAttachments } = await storeMessage(env, kept);
 
     // Anyone you write to is screened in.
     const ownEmails = new Set(ids.map((i) => i.email));
@@ -703,19 +727,47 @@ export async function deliver(env: Env, u: Caller, msg: Outgoing): Promise<Respo
             .all<{ email: string }>()
         ).results.map((r) => r.email),
       );
-      await Promise.all(
-        emails.filter((e) => !approved.has(e)).map((e) => setSenderStatus(env, u.id, e, uniqueRecipients.get(e)!.name || null, "approved")),
+      const toApprove = emails.filter((e) => !approved.has(e));
+      if (!toApprove.length) return;
+      const now = Date.now();
+      await env.DB.batch(
+        toApprove.flatMap((e) => [
+          env.DB.prepare(
+            `INSERT INTO senders (user_id, email, name, status, decided_at, created_at) VALUES (?, ?, ?, 'approved', ?, ?)
+             ON CONFLICT (user_id, email) DO UPDATE SET status = excluded.status, decided_at = excluded.decided_at,
+               name = COALESCE(senders.name, excluded.name)`,
+          ).bind(u.id, e, uniqueRecipients.get(e)!.name || null, now, now),
+          env.DB.prepare(
+            `UPDATE threads SET unread = CASE WHEN folder = 'blocked' THEN 1 ELSE unread END, folder = 'inbox'
+             WHERE user_id = ? AND sender_email = ? AND folder IN ('screener', 'blocked')`,
+          ).bind(u.id, e),
+        ]),
       );
     };
 
-    const [, , , [message]] = await Promise.all([
+    await Promise.all([
       // Your own reply moves the thread's activity too, as a watcher reading `since` would see.
-      notifyWatchers(env, u.id),
+      scheduleNotifyWatchers(env, u.id, ctx),
       approveRecipients(),
       // From a shared mailbox, its other members keep it too.
-      shareSent(env, u.id, kept),
-      loadMessages(env, "id = ?", [id]),
+      shareSent(env, u.id, kept, ctx),
     ]);
+    const message = {
+      id,
+      thread_id: threadId,
+      outgoing: true,
+      from: { name: kept.from.name ?? "", email: kept.from.email },
+      to: kept.to,
+      cc: kept.cc,
+      reply_to: kept.replyTo,
+      subject: kept.subject,
+      date: kept.date,
+      text: kept.text,
+      html: kept.html,
+      message_id: kept.messageId ?? "",
+      auth: null,
+      attachments: storedAttachments,
+    };
     return json({ ok: true, thread_id: threadId, message });
   } catch (err) {
     console.error("sent but not stored", err);
@@ -763,7 +815,7 @@ export async function handleApi(req: Request, env: Env, ctx?: ExecutionContext, 
   if (!u) return error("unauthorized", 401);
   const more =
     (await extras(env, u, req, url, ctx)) ??
-    (await labels(env, u, req, url)) ??
+    (await labels(env, u, req, url, ctx)) ??
     (path === "/api/mcp/clients" || path.startsWith("/api/mcp/clients/") ? await (await import("./oauth")).connections(env, u, req, url) : null);
   if (more) return more;
 
@@ -792,9 +844,8 @@ export async function handleApi(req: Request, env: Env, ctx?: ExecutionContext, 
       `SELECT
          (SELECT COUNT(*) FROM senders s WHERE s.user_id = ?1 AND s.status != 'blocked'
             AND EXISTS (SELECT 1 FROM threads t WHERE t.user_id = ?1 AND t.sender_email = s.email AND t.folder = 'screener')) AS screener,
-         COUNT(*) AS inbox,
-         COALESCE(SUM(unread), 0) AS inbox_unread
-       FROM threads WHERE user_id = ?1 AND folder = 'inbox'`,
+         (SELECT COUNT(*) FROM threads WHERE user_id = ?1 AND folder = 'inbox') AS inbox,
+         (SELECT COUNT(*) FROM threads WHERE user_id = ?1 AND folder = 'inbox' AND unread = 1) AS inbox_unread`,
     )
       .bind(u.id)
       .first<{ screener: number; inbox: number; inbox_unread: number }>();
@@ -834,7 +885,7 @@ export async function handleApi(req: Request, env: Env, ctx?: ExecutionContext, 
     }
     if (method === "DELETE") {
       if (!(await deleteThread(env, u.id, id))) return error("not found", 404);
-      await notifyWatchers(env, u.id);
+      await scheduleNotifyWatchers(env, u.id, ctx);
       return json({ ok: true });
     }
   }
@@ -847,7 +898,7 @@ export async function handleApi(req: Request, env: Env, ctx?: ExecutionContext, 
       .bind(body.folder, m[1], u.id)
       .run();
     if (res.meta.changes) {
-      await notifyWatchers(env, u.id);
+      await scheduleNotifyWatchers(env, u.id, ctx);
       return json({ ok: true });
     }
     const t = await env.DB.prepare("SELECT folder FROM threads WHERE id = ? AND user_id = ?").bind(m[1], u.id).first<{ folder: string }>();
@@ -859,7 +910,7 @@ export async function handleApi(req: Request, env: Env, ctx?: ExecutionContext, 
     const body = await readJson<{ unread?: boolean }>(req);
     const res = await env.DB.prepare("UPDATE threads SET unread = ? WHERE id = ? AND user_id = ?").bind(body?.unread ? 1 : 0, m[1], u.id).run();
     if (!res.meta.changes) return error("not found", 404);
-    await notifyWatchers(env, u.id);
+    await scheduleNotifyWatchers(env, u.id, ctx);
     return json({ ok: true });
   }
 
@@ -884,13 +935,13 @@ export async function handleApi(req: Request, env: Env, ctx?: ExecutionContext, 
     const body = await readJson<{ status?: string }>(req);
     if (body?.status !== "approved" && body?.status !== "blocked") return error("status must be approved or blocked");
     const moved = await setSenderStatus(env, u.id, email, null, body.status);
-    await notifyWatchers(env, u.id);
+    await scheduleNotifyWatchers(env, u.id, ctx);
     return json({ ok: true, moved });
   }
 
-  if (method === "POST" && path === "/api/send") return send(env, u, req);
+  if (method === "POST" && path === "/api/send") return send(env, u, req, ctx);
 
-  if (path === "/api/drafts" || path.startsWith("/api/drafts/")) return drafts(env, u, req, path, url);
+  if (path === "/api/drafts" || path.startsWith("/api/drafts/")) return drafts(env, u, req, path, url, ctx);
 
   if (method === "GET" && (m = path.match(/^\/api\/attachments\/([\w-]+)$/))) {
     // A sent or received message's file, or a draft's.

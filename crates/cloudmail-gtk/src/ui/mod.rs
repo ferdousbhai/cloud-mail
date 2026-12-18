@@ -189,8 +189,11 @@ impl View {
     }
 }
 
-/// A list's threads, and for the Screener its waiting senders.
-type Part = (Vec<ThreadSummary>, Vec<PendingSender>);
+/// Optional Inbox and Screener snapshots fetched by `check_new`.
+type NewMailCheck = (Option<Vec<ThreadSummary>>, Option<Vec<PendingSender>>);
+
+/// How many top Inbox threads `check_new` and `load_list` compare for new-mail notifications.
+const CHECK_NEW_INBOX: usize = 25;
 
 /// Visible virtualized list slots keyed by `GtkListItem` pointer, so in-place summary updates rebind live rows.
 type RowPool = Rc<RefCell<HashMap<usize, (glib::WeakRef<gtk::ListItem>, rows::ThreadRowWidgets)>>>;
@@ -200,9 +203,43 @@ fn is_movable(folder: &str) -> bool {
     matches!(folder, "inbox" | "archive")
 }
 
+#[derive(Default)]
 struct Seen {
-    inbox: HashMap<String, i64>,
-    screener: HashSet<String>,
+    inbox: Option<HashMap<String, i64>>,
+    screener: Option<HashSet<String>>,
+}
+
+impl Seen {
+    /// Updates the seen Inbox window (top `CHECK_NEW_INBOX` threads) and returns any newly unread threads to notify.
+    /// The first call seeds the baseline and returns empty.
+    fn observe_inbox<'a>(&mut self, inbox: &'a [ThreadSummary]) -> Vec<&'a ThreadSummary> {
+        let top = &inbox[..inbox.len().min(CHECK_NEW_INBOX)];
+        let fresh: HashMap<String, i64> = top.iter().map(|t| (t.id.clone(), t.last_at)).collect();
+        let new_mail = match self.inbox.as_ref() {
+            Some(old) => top
+                .iter()
+                .filter(|t| t.unread && old.get(&t.id).is_none_or(|prev| t.last_at > *prev))
+                .collect(),
+            None => Vec::new(),
+        };
+        self.inbox = Some(fresh);
+        new_mail
+    }
+
+    /// Updates the seen Screener senders and returns any newly arrived senders to notify.
+    /// The first call seeds the baseline and returns empty.
+    fn observe_screener<'a>(&mut self, screener: &'a [PendingSender]) -> Vec<&'a PendingSender> {
+        let fresh: HashSet<String> = screener.iter().map(|s| s.email.to_ascii_lowercase()).collect();
+        let new_senders = match self.screener.as_ref() {
+            Some(old) => screener
+                .iter()
+                .filter(|s| !old.contains(&s.email.to_ascii_lowercase()))
+                .collect(),
+            None => Vec::new(),
+        };
+        self.screener = Some(fresh);
+        new_senders
+    }
 }
 
 /// Everything `html::thread` depends on for the conversation on show; if none of it changed,
@@ -279,7 +316,7 @@ pub struct Ui {
     loading_more: Cell<bool>,
     exhausted: Cell<bool>,
     suppress: Cell<bool>,
-    seen: RefCell<Option<Seen>>,
+    seen: RefCell<Seen>,
     nav: gtk::ListBox,
     badges: Vec<gtk::Label>,
     /// The worker's counts as last heard, for the badges and the window's title to be written again from.
@@ -842,7 +879,7 @@ impl Ui {
             loading_more: Cell::new(false),
             exhausted: Cell::new(false),
             suppress: Cell::new(false),
-            seen: RefCell::new(None),
+            seen: RefCell::new(Seen::default()),
             nav,
             badges,
             counts: RefCell::new(Default::default()),
@@ -1152,7 +1189,8 @@ impl Ui {
 
         if ui.client.is_some() {
             ui.set_view(View::Inbox);
-            ui.check_new();
+            // `set_view(View::Inbox)` already fetches the Inbox page; `check_new` only needs the Screener.
+            ui.check_new(false, true);
             ui.load_identities();
             ui.last_poll.set(Some(Instant::now()));
             // Mail is only checked for while the window is the active one: the timer stops when it is not (behind
@@ -1217,7 +1255,8 @@ impl Ui {
             ui.thread_cache.borrow_mut().clear();
             ui.load_list(false);
             ui.last_poll.set(Some(Instant::now()));
-            ui.check_new();
+            let view = ui.view.get();
+            ui.check_new(view != View::Inbox, view != View::Screener);
             ui.shell.toast(&tr("Refreshed"));
         });
         on("<Shift>l", |ui| ui.load_images());
@@ -1574,6 +1613,7 @@ impl Ui {
                             ui.list_loading.set(false);
                             ui.oldest.set(threads.last().map(|t| t.last_at));
                             if view == View::Screener {
+                                ui.observe_screener(&senders);
                                 let senders_changed = !soft || *ui.senders.borrow() != senders;
                                 *ui.screener_threads.borrow_mut() = threads;
                                 *ui.senders.borrow_mut() = senders;
@@ -1597,6 +1637,9 @@ impl Ui {
                                     })
                                 {
                                     row.unread = false;
+                                }
+                                if view == View::Inbox {
+                                    ui.observe_inbox(&threads);
                                 }
                                 *ui.threads.borrow_mut() = threads;
                                 ui.set_trouble(Trouble::List, outdated);
@@ -2847,8 +2890,8 @@ impl Ui {
                         ui.load_list(true);
                     }
                     ui.refresh_counts();
-                    if let Some(seen) = ui.seen.borrow_mut().as_mut() {
-                        seen.screener.remove(&sender.email.to_ascii_lowercase());
+                    if let Some(screener) = ui.seen.borrow_mut().screener.as_mut() {
+                        screener.remove(&sender.email.to_ascii_lowercase());
                     }
                 }
             ),
@@ -3070,30 +3113,73 @@ impl Ui {
 
     fn poll(self: &Rc<Self>) {
         self.last_poll.set(Some(Instant::now()));
-        let paginated = self.view.get() != View::Screener && self.threads.borrow().len() > PAGE as usize;
-        if self.view.get() != View::Search && !paginated {
+        let view = self.view.get();
+        let paginated = view != View::Screener && self.threads.borrow().len() > PAGE as usize;
+        let reloads_list = view != View::Search && !paginated;
+        if reloads_list {
             self.load_list(true);
         }
-        self.check_new();
+        // Skip duplicating whichever list `load_list` is already fetching.
+        self.check_new(
+            !(reloads_list && view == View::Inbox),
+            !(reloads_list && view == View::Screener),
+        );
     }
 
-    fn check_new(self: &Rc<Self>) {
+    fn observe_inbox(&self, inbox: &[ThreadSummary]) {
+        let new_mail = self.seen.borrow_mut().observe_inbox(inbox);
+        if new_mail.len() > 3 {
+            util::notify(&omui::trn!("{n} new emails", new_mail.len()), "");
+        } else {
+            for t in new_mail {
+                let who = t.sender().unwrap_or_default();
+                util::notify(&who, &t.subject);
+            }
+        }
+    }
+
+    fn observe_screener(&self, screener: &[PendingSender]) {
+        let new_senders = self.seen.borrow_mut().observe_screener(screener);
+        if new_senders.len() > 3 {
+            util::notify(
+                &tr("The Screener"),
+                &omui::trn!("{n} new senders waiting", new_senders.len()),
+            );
+        } else {
+            for s in new_senders {
+                util::notify(
+                    &omui::tr!("Screener: {}", s.display()),
+                    s.last_subject.as_deref().unwrap_or(""),
+                );
+            }
+        }
+    }
+
+    fn check_new(self: &Rc<Self>, fetch_inbox: bool, fetch_screener: bool) {
         let Some(client) = self.client.clone() else { return };
         self.refresh_counts();
         self.load_labels();
+        if !fetch_inbox && !fetch_screener {
+            return;
+        }
         util::run(
-            move || -> Result<Part, String> {
-                std::thread::scope(|s| {
-                    let screener = s.spawn(|| client.screener());
-                    let inbox = client.threads("inbox", None, None, 25);
-                    let screener = screener.join().map_err(|_| "background task crashed".to_string())?;
-                    Ok((inbox?, screener?))
-                })
+            move || -> Result<NewMailCheck, String> {
+                match (fetch_inbox, fetch_screener) {
+                    (true, true) => std::thread::scope(|s| {
+                        let screener = s.spawn(|| client.screener());
+                        let inbox = client.threads("inbox", None, None, CHECK_NEW_INBOX as u32);
+                        let screener = screener.join().map_err(|_| "background task crashed".to_string())?;
+                        Ok((Some(inbox?), Some(screener?)))
+                    }),
+                    (true, false) => Ok((Some(client.threads("inbox", None, None, CHECK_NEW_INBOX as u32)?), None)),
+                    (false, true) => Ok((None, Some(client.screener()?))),
+                    (false, false) => Ok((None, None)),
+                }
             },
             clone!(
                 #[weak(rename_to = ui)]
                 self,
-                move |result: Result<Part, String>| {
+                move |result: Result<NewMailCheck, String>| {
                     let (inbox, screener) = match result {
                         Ok(new) => new,
                         Err(e) => {
@@ -3102,43 +3188,12 @@ impl Ui {
                         }
                     };
                     ui.set_trouble(Trouble::NewMail, None);
-                    let fresh = Seen {
-                        inbox: inbox.iter().map(|t| (t.id.clone(), t.last_at)).collect(),
-                        screener: screener.iter().map(|s| s.email.to_ascii_lowercase()).collect(),
-                    };
-                    let mut seen = ui.seen.borrow_mut();
-                    if let Some(old) = seen.as_ref() {
-                        let new_mail: Vec<_> = inbox
-                            .iter()
-                            .filter(|t| t.unread && old.inbox.get(&t.id).is_none_or(|prev| t.last_at > *prev))
-                            .collect();
-                        let new_senders: Vec<_> = screener
-                            .iter()
-                            .filter(|s| !old.screener.contains(&s.email.to_ascii_lowercase()))
-                            .collect();
-                        if new_mail.len() > 3 {
-                            util::notify(&omui::trn!("{n} new emails", new_mail.len()), "");
-                        } else {
-                            for t in new_mail {
-                                let who = t.sender().unwrap_or_default();
-                                util::notify(&who, &t.subject);
-                            }
-                        }
-                        if new_senders.len() > 3 {
-                            util::notify(
-                                &tr("The Screener"),
-                                &omui::trn!("{n} new senders waiting", new_senders.len()),
-                            );
-                        } else {
-                            for s in new_senders {
-                                util::notify(
-                                    &omui::tr!("Screener: {}", s.display()),
-                                    s.last_subject.as_deref().unwrap_or(""),
-                                );
-                            }
-                        }
+                    if let Some(inbox) = inbox {
+                        ui.observe_inbox(&inbox);
                     }
-                    *seen = Some(fresh);
+                    if let Some(screener) = screener {
+                        ui.observe_screener(&screener);
+                    }
                 }
             ),
         );
@@ -3740,5 +3795,46 @@ mod tests {
         // Empty list clears cleanly.
         sync_store(&store, &[], |i| updates.push(i));
         assert_eq!(store.n_items(), 0);
+    }
+
+    #[test]
+    fn seen_observes_inbox_and_screener_independently_within_top_25() {
+        let make = |id: &str, last_at: i64, unread: bool| ThreadSummary {
+            id: id.into(),
+            last_at,
+            unread,
+            ..Default::default()
+        };
+        let mut seen = Seen::default();
+        // First Inbox load (50 items) seeds top 25 without notifying.
+        let mut page: Vec<_> = (0..50).map(|i| make(&format!("t{i}"), 1000 - i, i >= 25)).collect();
+        assert!(seen.observe_inbox(&page).is_empty());
+
+        // Switching back to Inbox after checking 25 does not spuriously notify items 25..50.
+        assert!(seen.observe_inbox(&page[..25]).is_empty());
+        assert!(seen.observe_inbox(&page).is_empty());
+
+        // A new unread reply in t0 notifies once.
+        page[0].unread = true;
+        page[0].last_at = 2000;
+        let fresh = seen.observe_inbox(&page);
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].id, "t0");
+        assert!(seen.observe_inbox(&page).is_empty());
+
+        // Screener seeds independently on its first observation, then detects arrivals.
+        let sender = |email: &str| PendingSender {
+            email: email.into(),
+            name: None,
+            thread_count: 1,
+            last_at: 1000,
+            last_subject: Some("Hi".into()),
+            last_thread_id: Some("t1".into()),
+        };
+        assert!(seen.observe_screener(&[sender("a@example.com")]).is_empty());
+        let second = [sender("a@example.com"), sender("B@example.com")];
+        let arrived = seen.observe_screener(&second);
+        assert_eq!(arrived.len(), 1);
+        assert_eq!(arrived[0].email, "B@example.com");
     }
 }
