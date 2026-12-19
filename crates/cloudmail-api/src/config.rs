@@ -157,7 +157,7 @@ fn parse_unicode_escape(chars: &mut std::str::Chars<'_>, len: usize) -> std::res
 }
 
 fn config_dir() -> PathBuf {
-    dirs::config_dir().unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".config"))
+    crate::xdg::config_dir().unwrap_or_else(|| crate::xdg::home_dir().unwrap_or_default().join(".config"))
 }
 
 /// `~/.config/cloudmail/config.toml`
@@ -167,8 +167,8 @@ pub fn path() -> PathBuf {
 
 /// `$XDG_CACHE_HOME/cloudmail` (or `~/.cache/cloudmail`).
 pub fn cache_dir() -> PathBuf {
-    dirs::cache_dir()
-        .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".cache"))
+    crate::xdg::cache_dir()
+        .unwrap_or_else(|| crate::xdg::home_dir().unwrap_or_default().join(".cache"))
         .join("cloudmail")
 }
 

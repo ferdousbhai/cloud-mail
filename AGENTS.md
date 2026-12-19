@@ -5,8 +5,8 @@ Docs: `README.md`, `docs/API.md`, `docs/deploy.md`, `docs/screening.md`, `CONTRI
 
 ## Codebase index
 
-- `crates/cloudmail-api/src/`: shared library for CLI and desktop app.
-  - `client.rs` (pooled `ureq::Agent` HTTP client), `types.rs`, `error.rs`, `config.rs`, `keyring.rs` (Secret Service via `zbus`), `search.rs`, `open.rs` (`Target` parser), `push.rs` (`tungstenite` WebSocket to `/api/watch`), `attach.rs`, `text.rs`, `desktop.rs` (pre-0.8 `mimeapps.list` migration).
+- `crates/cloudmail-api/src/`: shared library for CLI and desktop app (zero GTK/GLib).
+  - `client.rs` (pooled HTTP/1.1 client over `http.rs` + system `libcurl.so.4` TLS in `curl.rs`), `types.rs`, `error.rs`, `config.rs`, `keyring.rs` (Secret Service via self-contained Unix-socket D-Bus 1.0 in `dbus.rs`), `search.rs`, `open.rs` (`Target` parser), `push.rs` (RFC 6455 WebSocket in `ws.rs` to `/api/watch`), `attach.rs`, `text.rs`, `clock.rs`, `xdg.rs`, `base64.rs`, `hash.rs`, `desktop.rs` (pre-0.8 `mimeapps.list` migration).
 - `crates/cloudmail/src/`: CLI binary.
   - `cli.rs` (clap), `init.rs`, `mail.rs` (folders, threads, `watch` push + top-page reconciliation), `drafts.rs`, `labels.rs` (stars, labels, forward), `setup.rs` (Cloudflare provisioning via `cf`), `web.rs`, `admin.rs` (mailboxes, settings, `user`, `machine`, `mcp`, `connect`), `app.rs` (`cloudmail open` launcher; CLI links no GTK), `output.rs` (JSON envelope, exit 0/1, stderr error kinds), `render.rs`, `sources.rs` (`GHOST_SOURCES` JSONL), `docs.rs` (`EXAMPLES`, `GROUPS`, `TOPICS`, `agent-guide`, embedded `SKILL.md`), `agent_skill.rs` (shared verbatim installer).
   - Tests: `crates/cloudmail/tests/cli.rs` against an in-process mock worker and private `dbus-daemon` (`crates/cloudmail/tests/support`).

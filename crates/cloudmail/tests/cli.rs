@@ -29,7 +29,7 @@ fn mock(handler: impl Fn(&Req) -> (u16, Vec<u8>, &'static str) + Send + Sync + '
 }
 
 /// What a stand-in worker with push does with a watcher's WebSocket: given it, and which connection it is (0 first).
-type PushHandler = Arc<dyn Fn(tungstenite::WebSocket<std::net::TcpStream>, usize) + Send + Sync>;
+type PushHandler = Arc<dyn Fn(cloudmail_api::ws::WebSocket<std::net::TcpStream>, usize) + Send + Sync>;
 
 /// A stand-in worker that also takes `GET /api/watch` upgrades (with the test token), handing each socket to `push`.
 fn mock_push(
@@ -87,16 +87,13 @@ fn mock_push(
                     if let Some(push) = push.as_ref().filter(|_| upgrade && req.path == "/api/watch")
                         && req.auth == "Bearer test-token"
                     {
-                        let accept = tungstenite::handshake::derive_accept_key(key.as_bytes());
+                        let accept = cloudmail_api::ws::derive_accept_key(&key);
                         let head = format!(
                             "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: {accept}\r\n\r\n"
                         );
                         stream.write_all(head.as_bytes()).unwrap();
                         let n = connections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        push(
-                            tungstenite::WebSocket::from_raw_socket(stream, tungstenite::protocol::Role::Server, None),
-                            n,
-                        );
+                        push(cloudmail_api::ws::WebSocket::from_server_stream(stream), n);
                         return;
                     }
                     // Redeeming an invite is the one call without a token.
@@ -1126,7 +1123,7 @@ fn printed_ids(o: &Output) -> Vec<String> {
 const NOTICE: &str = r#"{"event":"changed"}"#;
 
 /// Keeps a pushed socket open, answering what the watcher sends, until the watcher goes.
-fn hold(mut ws: tungstenite::WebSocket<std::net::TcpStream>) {
+fn hold(mut ws: cloudmail_api::ws::WebSocket<std::net::TcpStream>) {
     while ws.read().is_ok() {}
 }
 
@@ -1137,7 +1134,7 @@ fn watch_prints_new_mail_the_moment_the_worker_says_so() {
     let push: PushHandler = Arc::new(move |mut ws, _| {
         std::thread::sleep(std::time::Duration::from_millis(300));
         store.lock().unwrap().push(thread_summary("t_new", "screener", 2000));
-        ws.send(tungstenite::Message::text(NOTICE)).unwrap();
+        ws.send_text(NOTICE).unwrap();
         hold(ws);
     });
     let m = mock_push(mailbox(threads), Some(push));
@@ -1165,14 +1162,14 @@ fn watch_reconnects_and_catches_up_on_what_came_while_it_was_away() {
         if n == 0 {
             // Mail comes, and the connection drops before anyone is told.
             store.lock().unwrap().push(thread_summary("t_away", "inbox", 2000));
-            let _ = ws.close(None);
+            let _ = ws.close(None, "");
             let _ = ws.flush();
             std::thread::sleep(std::time::Duration::from_millis(100));
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(300));
         store.lock().unwrap().push(thread_summary("t_back", "inbox", 3000));
-        ws.send(tungstenite::Message::text(NOTICE)).unwrap();
+        ws.send_text(NOTICE).unwrap();
         hold(ws);
     });
     let m = mock_push(mailbox(threads), Some(push));
@@ -1248,7 +1245,7 @@ fn watch_emits_deleted_and_updated_events() {
             list[0]["folder"] = json!("archive");
             list[0]["unread"] = json!(false);
         }
-        ws.send(tungstenite::Message::text(NOTICE)).unwrap();
+        ws.send_text(NOTICE).unwrap();
         hold(ws);
     });
     let m = mock_push(mailbox(threads), Some(push));

@@ -61,7 +61,7 @@ echo "Include = /etc/pacman.d/$repo.conf" | sudo tee -a /etc/pacman.conf
 sudo pacman -Syu cloudmail npm                # Omarchy: omarchy pkg add cloudmail npm
 ```
 
-**Other Linux (CLI only):** download a static musl release archive (`x86_64` / `aarch64`, with `SHA256SUMS`); keep the unpacked `worker/` directory for `cloudmail setup` (or pass `--worker-dir`). Or build via Cargo from a clone:
+**Other Linux (CLI only):** download a standalone Linux CLI release archive (`x86_64` / `aarch64`, linking only glibc and `libcurl.so.4`, with `SHA256SUMS`); keep the unpacked `worker/` directory for `cloudmail setup` (or pass `--worker-dir`). Or build via Cargo from a clone:
 
 ```sh
 cargo install --locked --git https://github.com/ferdousbhai/cloudmail cloudmail
@@ -69,7 +69,7 @@ cargo install --locked --git https://github.com/ferdousbhai/cloudmail cloudmail
 
 ### From source
 
-Needs Rust **1.89+** (CLI) / **1.95+** (desktop app), Node.js, GTK 4.16+, and WebKitGTK 6.0 (Debian 13: `apt install libgtk-4-dev libwebkitgtk-6.0-dev`):
+Needs Rust **1.89+** (CLI) / **1.95+** (desktop app), `libcurl`, Node.js, GTK 4.16+, and WebKitGTK 6.0 (Debian 13: `apt install libcurl4-openssl-dev libgtk-4-dev libwebkitgtk-6.0-dev`):
 
 ```sh
 git clone https://github.com/ferdousbhai/cloudmail && cd cloudmail

@@ -26,7 +26,9 @@ pub struct Store {
 impl Store {
     /// The user's own (`$XDG_STATE_HOME/cloudmail/drafts`), or none when there is no state directory to keep it in.
     pub fn open() -> Option<Self> {
-        Some(Self::at(dirs::state_dir()?.join("cloudmail").join("drafts")))
+        Some(Self::at(
+            cloudmail_api::xdg::state_dir()?.join("cloudmail").join("drafts"),
+        ))
     }
 
     pub fn at(dir: PathBuf) -> Self {

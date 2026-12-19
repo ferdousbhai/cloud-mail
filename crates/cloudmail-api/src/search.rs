@@ -1,6 +1,6 @@
 //! What a search asks for: words, and refinements, which are the worker's `/api/threads` parameters.
 
-use chrono::{Local, TimeZone};
+use crate::clock;
 
 /// A kind of attached file, by the names the worker takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,18 +124,13 @@ pub fn date_range(value: &str, now_ms: i64) -> Option<(Option<i64>, Option<i64>)
         .parse()
         .ok()
         .filter(|y| (1970..=9999).contains(y) && value.len() == 4)?;
-    let start = |y: i32| {
-        Local
-            .with_ymd_and_hms(y, 1, 1, 0, 0, 0)
-            .earliest()
-            .map(|t| t.timestamp_millis())
-    };
+    let start = |y: i32| clock::local_year_start_ms(y);
     // Both bounds are exclusive, as the listing commands' are.
     Some((Some(start(year)? - 1), Some(start(year + 1)?)))
 }
 
 pub fn now_ms() -> i64 {
-    Local::now().timestamp_millis()
+    clock::now_ms()
 }
 
 /// This computer's time zone by its IANA name (`Europe/Copenhagen`), for dates the worker writes: `TZ`, else where
@@ -163,10 +158,9 @@ fn zone_of_path(path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Datelike;
 
     fn year_of(ms: i64) -> Option<i32> {
-        Local.timestamp_millis_opt(ms).single().map(|t| t.year())
+        clock::local_from_ms(ms).map(|t| t.year)
     }
 
     #[test]

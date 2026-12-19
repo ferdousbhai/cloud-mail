@@ -60,11 +60,11 @@ fn say_to<'a>(file: &Path, how: How, threads: impl IntoIterator<Item = &'a Threa
 /// else may read or write, for the lines are the owner's own words (subjects, senders, first lines). A link there is
 /// not followed, and a pipe neither opened (with no reader it would wait) nor written. As iCloud for Omarchy's.
 fn private_append(path: &Path) -> std::io::Result<std::fs::File> {
-    use rustix::fs::{Mode, OFlags};
-    use std::os::unix::fs::MetadataExt;
-    let private = |meta: &std::fs::Metadata| {
-        meta.file_type().is_file() && meta.uid() == rustix::process::geteuid().as_raw() && meta.mode() & 0o077 == 0
-    };
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    // SAFETY: `geteuid` has no preconditions or failure modes.
+    let euid = unsafe { libc::geteuid() };
+    let private =
+        |meta: &std::fs::Metadata| meta.file_type().is_file() && meta.uid() == euid && meta.mode() & 0o077 == 0;
     let refused = || std::io::Error::other(format!("{} is not a file of this user's alone", path.display()));
     // Before it is opened: a device is never opened at all.
     match std::fs::symlink_metadata(path) {
@@ -73,9 +73,12 @@ fn private_append(path: &Path) -> std::io::Result<std::fs::File> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    let flags =
-        OFlags::WRONLY | OFlags::APPEND | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let file = std::fs::File::from(rustix::fs::open(path, flags, Mode::RUSR | Mode::WUSR)?);
+    let file = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
     // And what was opened, which may have been put there since.
     if !private(&file.metadata()?) {
         return Err(refused());

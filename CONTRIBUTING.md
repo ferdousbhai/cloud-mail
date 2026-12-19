@@ -42,6 +42,6 @@ Pushing a version tag triggers `.githooks/pre-push` -> `bin/release-on-tag` in t
 - Waits for the tag's full `Check` run and native `packages.yml` build (`x86_64` + `aarch64`; ARM uses Arch Linux ARM's rootfs verified against `packaging/archlinuxarm.asc` via `bin/arch-arm-image`; workflow Actions are commit-pinned).
 - Verifies commit, package metadata, and GitHub build provenance (`gh attestation verify`) for both architectures before signing packages and repo DBs (`[cloudmail]`, `[cloudmail-aarch64]`) with the local offline GPG key.
 - Publishes the release, updates the `omarchy-pkgs` PR if open, and sends a desktop notification.
-- After publication, `verify-release.yml` tests the live release on native x86_64 and ARM runners, and `release-binaries.yml` builds and attaches static musl CLI archives + `SHA256SUMS` (also runnable manually to backfill a tag).
+- After publication, `verify-release.yml` tests the live release on native x86_64 and ARM runners, and `release-binaries.yml` builds and attaches Linux CLI archives + `SHA256SUMS` (also runnable manually to backfill a tag).
 
 Manual tools: `bin/release <version> [CI-run-id]`, `bin/build-package <arch>`, `bin/verify-release <version> <arch>` (ARM needs `ARM_BUILD_IMAGE` from `bin/arch-arm-image <name>`).

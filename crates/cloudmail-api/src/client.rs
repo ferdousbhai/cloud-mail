@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use crate::config::Config;
 use crate::error::{Error, ErrorKind, Result};
+use crate::http::{HttpClient, HttpResponse};
 use crate::search::SearchQuery;
 use crate::types::*;
 
@@ -30,7 +31,7 @@ pub struct ThreadQuery {
 struct ClientInner {
     base: String,
     auth_header: String,
-    agent: ureq::Agent,
+    http: HttpClient,
     boot_unsupported: AtomicBool,
 }
 
@@ -38,8 +39,6 @@ struct ClientInner {
 pub struct Client {
     inner: Arc<ClientInner>,
 }
-
-type HttpResult = std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error>;
 
 #[derive(serde::Deserialize)]
 struct SettingsEnvelope {
@@ -52,14 +51,8 @@ struct Raw {
     disposition: Option<String>,
 }
 
-fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .timeout_global(Some(Duration::from_secs(60)))
-        .max_idle_connections(16)
-        .max_idle_connections_per_host(8)
-        .build()
-        .into()
+fn http_client() -> HttpClient {
+    HttpClient::new(Duration::from_secs(60))
 }
 
 impl Client {
@@ -68,7 +61,7 @@ impl Client {
             inner: Arc::new(ClientInner {
                 base: config.api_url.trim_end_matches('/').to_string(),
                 auth_header: format!("Bearer {}", config.api_token),
-                agent: agent(),
+                http: http_client(),
                 boot_unsupported: AtomicBool::new(false),
             }),
         }
@@ -78,8 +71,19 @@ impl Client {
     /// token); the user's other machines keep theirs.
     pub fn connect(api_url: &str, code: &str) -> Result<Connected> {
         let url = format!("{}/api/connect", api_url.trim_end_matches('/'));
-        let body = serde_json::json!({ "code": code, "machine": crate::config::machine_name() });
-        Self::decode(Self::finish(agent().post(url).send_json(body))?)
+        let body = serde_json::to_vec(&serde_json::json!({
+            "code": code,
+            "machine": crate::config::machine_name()
+        }))
+        .map_err(|e| Error::new(ErrorKind::Decode, format!("encode request: {e}")))?;
+        let resp = http_client().request(
+            "POST",
+            &url,
+            &[("content-type", "application/json")],
+            Some(&body),
+            MAX_BODY,
+        );
+        Self::decode(Self::finish(resp)?)
     }
 
     pub fn base_url(&self) -> &str {
@@ -97,24 +101,14 @@ impl Client {
         &self.inner.auth_header
     }
 
-    fn finish(resp: HttpResult) -> Result<Raw> {
-        let mut resp = resp.map_err(|e| Error::new(ErrorKind::Network, e.to_string()))?;
-        let status = resp.status();
-        let header = |name: &str| {
-            resp.headers()
-                .get(name)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string)
-        };
-        let content_type = header("content-type");
-        let disposition = header("content-disposition");
-        let bytes = resp
-            .body_mut()
-            .with_config()
-            .limit(MAX_BODY)
-            .read_to_vec()
-            .map_err(|e| Error::new(ErrorKind::Network, e.to_string()))?;
-        if status.is_success() {
+    fn finish(resp: std::io::Result<HttpResponse>) -> Result<Raw> {
+        let resp = resp.map_err(|e| Error::new(ErrorKind::Network, e.to_string()))?;
+        let status = resp.status;
+        let content_type = resp.header("content-type").map(str::to_string);
+        let disposition = resp.header("content-disposition").map(str::to_string);
+        let ok = resp.is_success();
+        let bytes = resp.body;
+        if ok {
             return Ok(Raw {
                 bytes,
                 content_type,
@@ -127,8 +121,8 @@ impl Client {
         }
         let message = serde_json::from_slice::<ApiError>(&bytes)
             .map(|e| e.error)
-            .unwrap_or_else(|_| format!("HTTP {}", status.as_u16()));
-        let kind = match status.as_u16() {
+            .unwrap_or_else(|_| format!("HTTP {status}"));
+        let kind = match status {
             401 | 403 => ErrorKind::Unauthorized,
             404 => ErrorKind::NotFound,
             400 | 409 | 413 | 422 => ErrorKind::BadRequest,
@@ -147,44 +141,51 @@ impl Client {
     }
 
     fn get_raw(&self, path: &str) -> Result<Raw> {
-        Self::finish(
-            self.inner
-                .agent
-                .get(self.url(path))
-                .header("Authorization", self.auth())
-                .call(),
-        )
+        Self::finish(self.inner.http.request(
+            "GET",
+            &self.url(path),
+            &[("authorization", self.auth())],
+            None,
+            MAX_BODY,
+        ))
     }
 
-    fn send_json<T: DeserializeOwned>(
-        &self,
-        req: ureq::RequestBuilder<ureq::typestate::WithBody>,
-        body: &impl Serialize,
-    ) -> Result<T> {
-        Self::decode(Self::finish(req.header("Authorization", self.auth()).send_json(body))?)
+    fn send_json<T: DeserializeOwned>(&self, method: &str, path: &str, body: &impl Serialize) -> Result<T> {
+        let encoded =
+            serde_json::to_vec(body).map_err(|e| Error::new(ErrorKind::Decode, format!("encode request: {e}")))?;
+        Self::decode(Self::finish(self.inner.http.request(
+            method,
+            &self.url(path),
+            &[("authorization", self.auth()), ("content-type", "application/json")],
+            Some(&encoded),
+            MAX_BODY,
+        ))?)
     }
 
     fn post<T: DeserializeOwned>(&self, path: &str, body: &impl Serialize) -> Result<T> {
-        self.send_json(self.inner.agent.post(self.url(path)), body)
+        self.send_json("POST", path, body)
     }
 
     fn put<T: DeserializeOwned>(&self, path: &str, body: &impl Serialize) -> Result<T> {
-        self.send_json(self.inner.agent.put(self.url(path)), body)
+        self.send_json("PUT", path, body)
     }
 
     fn patch<T: DeserializeOwned>(&self, path: &str, body: &impl Serialize) -> Result<T> {
-        self.send_json(self.inner.agent.patch(self.url(path)), body)
+        self.send_json("PATCH", path, body)
+    }
+
+    fn delete_raw(&self, path: &str) -> Result<Raw> {
+        Self::finish(self.inner.http.request(
+            "DELETE",
+            &self.url(path),
+            &[("authorization", self.auth())],
+            None,
+            MAX_BODY,
+        ))
     }
 
     fn delete(&self, path: &str) -> Result<()> {
-        Self::finish(
-            self.inner
-                .agent
-                .delete(self.url(path))
-                .header("Authorization", self.auth())
-                .call(),
-        )
-        .map(drop)
+        self.delete_raw(path).map(drop)
     }
 
     fn enc(s: &str) -> String {
@@ -607,15 +608,9 @@ impl Client {
     /// Takes `user` off a mailbox (admin); never its last member. The mailbox, with the members left.
     pub fn unshare_mailbox(&self, email: &str, user: &str) -> Result<Mailbox> {
         let path = format!("/api/mailboxes/{}/members/{}", Self::enc(email), Self::enc(user));
-        Self::decode::<MailboxEnvelope>(Self::finish(
-            self.inner
-                .agent
-                .delete(self.url(&path))
-                .header("Authorization", self.auth())
-                .call(),
-        )?)
-        .map(|p| p.mailbox)
-        .map_err(|e| plain_not_found(e, "share mailboxes"))
+        Self::decode::<MailboxEnvelope>(self.delete_raw(&path)?)
+            .map(|p| p.mailbox)
+            .map_err(|e| plain_not_found(e, "share mailboxes"))
     }
 
     fn settings_path(user: Option<&str>) -> String {

@@ -5,26 +5,16 @@ members = ["crates/cloudmail-api", "crates/cloudmail", "crates/cloudmail-gtk"]
 [workspace.package]
 version = "0.14.0"
 edition = "2024"
-# The CLI and API crates need let chains (1.88) and uuid (via zbus) needs 1.89; cloudmail-gtk overrides this with 1.95 (if-let guards).
+# The CLI and API crates need let chains (1.88); cloudmail-gtk overrides this with 1.95 (if-let guards).
 rust-version = "1.89"
 license = "MIT"
 repository = "https://github.com/ferdousbhai/cloudmail"
 
 [workspace.dependencies]
 cloudmail-api = { path = "crates/cloudmail-api" }
-chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
-dirs = "7.0.0"
+libc = "0.2"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
-ureq = { version = "3.6", features = ["json"] }
-base64 = "0.23.1"
-# `cloudmail watch`'s WebSocket to the worker: the protocol alone, over the rustls (aws-lc-rs) and webpki-roots ureq
-# already builds.
-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
-rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
-webpki-roots = "1"
-# The Secret Service (keyring.rs), and the tests' stand-in for it (service). Tracing and ObjectManager are unused.
-zbus = { version = "6", default-features = false, features = ["default-rt", "proxy", "service"] }
 
 # Keep line tables on workspace crates for readable backtraces/gdb while stripping dependency DWARF,
 # which shrinks dev target/ and CI cache by >60% and speeds up incremental linking.

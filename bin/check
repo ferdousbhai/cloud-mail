@@ -52,6 +52,52 @@ fi
 step "shared support"
 python3 bin/check-shared-support
 
+step "dependency budget (Cargo.lock)"
+python3 - <<'PY'
+import sys, tomllib
+
+MAX_EXTERNAL = 150
+FORBIDDEN = {
+    "ureq", "rustls", "aws-lc-rs", "aws-lc-sys", "webpki-roots",
+    "tungstenite", "zbus", "chrono", "dirs", "base64", "rustix",
+}
+CLI_FORBIDDEN = {"gtk4", "glib", "gio", "webkit6", "omui"}
+
+with open("Cargo.lock", "rb") as f:
+    lock = tomllib.load(f)
+
+pkgs = lock.get("package", [])
+external = [p for p in pkgs if "source" in p]
+ext_names = {p["name"] for p in external}
+
+if len(external) > MAX_EXTERNAL:
+    sys.exit(f"Cargo.lock has {len(external)} external crates, above budget {MAX_EXTERNAL}")
+
+bad = sorted(ext_names & FORBIDDEN)
+if bad:
+    sys.exit(f"Cargo.lock reintroduced replaced crate(s): {', '.join(bad)}")
+
+by_name = {}
+for p in pkgs:
+    by_name.setdefault(p["name"], []).append(p)
+
+seen, stack = set(), ["cloudmail", "cloudmail-api"]
+while stack:
+    name = stack.pop()
+    if name in seen:
+        continue
+    seen.add(name)
+    for p in by_name.get(name, []):
+        for dep in p.get("dependencies", []):
+            stack.append(dep.split()[0])
+
+cli_bad = sorted(seen & CLI_FORBIDDEN)
+if cli_bad:
+    sys.exit(f"cloudmail CLI / API transitively depends on GUI crate(s): {', '.join(cli_bad)}")
+
+print(f"ok - Cargo.lock external crates: {len(external)}/{MAX_EXTERNAL} (CLI/API GTK-free)")
+PY
+
 # The desktop app needs GTK 4 and WebKitGTK 6.0 to build. Without them the check fails rather than pass having never
 # built the app: a green run must mean every crate was checked. Leaving the app out is a choice made out loud, with
 # CLOUDMAIL_CHECK_NO_GTK=1, and the run says it did.

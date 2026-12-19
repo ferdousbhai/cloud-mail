@@ -407,21 +407,22 @@ pub fn parse_destinations(output: &str) -> Vec<(String, bool)> {
 
 /// A domain's public MX hosts (DNS over HTTPS); None when the lookup failed three times.
 fn mx_hosts(domain: &str) -> Option<Vec<String>> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(std::time::Duration::from_secs(5)))
-        .build()
-        .into();
+    let url = format!(
+        "https://cloudflare-dns.com/dns-query?name={}&type=MX",
+        cloudmail_api::text::percent_encode(domain)
+    );
     let lookup = || -> Option<Value> {
-        agent
-            .get("https://cloudflare-dns.com/dns-query")
-            .query("name", domain)
-            .query("type", "MX")
-            .header("accept", "application/dns-json")
-            .call()
-            .ok()?
-            .body_mut()
-            .read_json()
-            .ok()
+        let resp = cloudmail_api::http::get(
+            &url,
+            &[("accept", "application/dns-json")],
+            std::time::Duration::from_secs(5),
+            1024 * 1024,
+        )
+        .ok()?;
+        if !resp.is_success() {
+            return None;
+        }
+        serde_json::from_slice(&resp.body).ok()
     };
     // One setup looks up every domain, and a single slow answer shouldn't read as mail elsewhere.
     (0..3).find_map(|_| lookup()).map(|body| parse_mx_answer(&body))
@@ -481,8 +482,7 @@ fn random_token() -> CliResult<String> {
 }
 
 fn sha256_hex(s: &str) -> String {
-    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, s.as_bytes());
-    digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+    cloudmail_api::hash::sha256_hex(s.as_bytes())
 }
 
 fn now_ms() -> u128 {
@@ -751,7 +751,8 @@ fn is_worker_dir(dir: &Path) -> bool {
 /// `--worker-dir`, else `./worker` in a clone, else a writable copy of the packaged worker in
 /// `~/.local/share/cloudmail/worker` (refreshed on each run, keeping the generated install.json and node_modules).
 pub fn resolve_worker_dir(flag: Option<&Path>) -> CliResult<PathBuf> {
-    let data = dirs::data_dir().unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".local/share"));
+    let data = cloudmail_api::xdg::data_dir()
+        .unwrap_or_else(|| cloudmail_api::xdg::home_dir().unwrap_or_default().join(".local/share"));
     let packaged: Vec<&Path> = PACKAGED_WORKER_DIRS.iter().map(Path::new).collect();
     resolve_worker_dir_in(flag, Path::new("worker"), &packaged, &data)
 }

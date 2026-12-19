@@ -16,8 +16,8 @@ pub const DESKTOP_FILE: &str = "cloudmail.desktop";
 /// the data directory that some tools still write.
 fn mimeapps_files() -> Vec<PathBuf> {
     [
-        dirs::config_dir().map(|dir| dir.join("mimeapps.list")),
-        dirs::data_dir().map(|dir| dir.join("applications").join("mimeapps.list")),
+        crate::xdg::config_dir().map(|dir| dir.join("mimeapps.list")),
+        crate::xdg::data_dir().map(|dir| dir.join("applications").join("mimeapps.list")),
     ]
     .into_iter()
     .flatten()

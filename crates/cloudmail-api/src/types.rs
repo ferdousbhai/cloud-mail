@@ -410,18 +410,14 @@ pub struct OutgoingAttachment {
 }
 
 mod base64_content {
-    use base64::Engine;
-    use base64::engine::general_purpose::STANDARD;
     use serde::{Deserialize, Deserializer, Serializer};
 
     pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&STANDARD.encode(bytes))
+        s.serialize_str(&crate::base64::encode(bytes))
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
-        STANDARD
-            .decode(String::deserialize(d)?.trim())
-            .map_err(serde::de::Error::custom)
+        crate::base64::decode(String::deserialize(d)?.trim().as_bytes()).map_err(serde::de::Error::custom)
     }
 }
 

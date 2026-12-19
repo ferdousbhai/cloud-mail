@@ -3137,7 +3137,7 @@ impl Ui {
         util::write(
             move || {
                 let bytes = client.download_attachment(&id)?.bytes;
-                let dir = dirs::download_dir().unwrap_or_else(std::env::temp_dir);
+                let dir = cloudmail_api::xdg::download_dir().unwrap_or_else(std::env::temp_dir);
                 std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
                 // Whole or not at all, and never over a file that is already there.
                 crate::files::save_new(&dir, &attachment_file_name(&filename), &bytes).map_err(|e| e.to_string())

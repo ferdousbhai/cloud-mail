@@ -1,47 +1,62 @@
-use chrono::{DateTime, Datelike, Local, TimeZone};
 use std::path::PathBuf;
 
 use crate::Address;
+use crate::clock::{self, LocalTime};
 
 /// Snapshot of local time so formatting a list of timestamps only asks the system clock once.
 #[derive(Clone, Copy)]
-pub struct Clock(DateTime<Local>);
+pub struct Clock {
+    now_ms: i64,
+    now_local: Option<LocalTime>,
+}
 
 impl Clock {
     pub fn now() -> Self {
-        Self(Local::now())
+        let now_ms = clock::now_ms();
+        Self {
+            now_ms,
+            now_local: clock::local_from_ms(now_ms),
+        }
     }
 
     pub fn short_time(self, ms: i64) -> String {
-        short_time_at(ms, self.0)
+        short_time_at(ms, self.now_ms, self.now_local)
     }
 }
 
 pub fn short_time(ms: i64) -> String {
-    short_time_at(ms, Local::now())
+    Clock::now().short_time(ms)
 }
 
-fn short_time_at(ms: i64, now: DateTime<Local>) -> String {
-    let Some(t) = Local.timestamp_millis_opt(ms).single() else {
+fn short_time_at(ms: i64, now_ms: i64, now_local: Option<LocalTime>) -> String {
+    let (Some(t), Some(now)) = (clock::local_from_ms(ms), now_local) else {
         return String::new();
     };
-    let age = now.signed_duration_since(t);
-    if t.date_naive() == now.date_naive() {
-        t.format("%H:%M").to_string()
-    } else if age.num_days() < 6 && age.num_seconds() >= 0 {
-        t.format("%a").to_string()
-    } else if t.year() == now.year() {
-        t.format("%b %-d").to_string()
+    let age_secs = now_ms.saturating_sub(ms) / 1_000;
+    if (t.year, t.month, t.day) == (now.year, now.month, now.day) {
+        format!("{:02}:{:02}", t.hour, t.minute)
+    } else if (0..6 * 86_400).contains(&age_secs) {
+        t.weekday_abbr().to_string()
+    } else if t.year == now.year {
+        format!("{} {}", t.month_abbr(), t.day)
     } else {
-        t.format("%Y-%m-%d").to_string()
+        format!("{:04}-{:02}-{:02}", t.year, t.month, t.day)
     }
 }
 
 pub fn long_time(ms: i64) -> String {
-    Local
-        .timestamp_millis_opt(ms)
-        .single()
-        .map(|t| t.format("%a, %b %-d %Y at %H:%M").to_string())
+    clock::local_from_ms(ms)
+        .map(|t| {
+            format!(
+                "{}, {} {} {:04} at {:02}:{:02}",
+                t.weekday_abbr(),
+                t.month_abbr(),
+                t.day,
+                t.year,
+                t.hour,
+                t.minute
+            )
+        })
         .unwrap_or_default()
 }
 

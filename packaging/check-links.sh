@@ -11,11 +11,12 @@
 set -euo pipefail
 
 # A library may be linked only if it is named here, which is a decision: its
-# name must be the same on every ring. glibc, GTK with what it is made of, and
-# WebKitGTK with the two libraries that come with it (its package's
+# name must be the same on every ring. glibc, libcurl (libcurl.so.4, stable
+# SONAME whichever OpenSSL it was itself built with), GTK with what it is made
+# of, and WebKitGTK with the two libraries that come with it (its package's
 # JavaScriptCore and the libsoup it links itself; only an unoptimized build of
-# the app names them). TLS is rustls, compiled in: never libssl or libcrypto.
-allowed='libc.so.6 libm.so.6 libgcc_s.so.1
+# the app names them). Never libssl or libcrypto directly.
+allowed='libc.so.6 libm.so.6 libgcc_s.so.1 libcurl.so.4
 libglib-2.0.so.0 libgobject-2.0.so.0 libgio-2.0.so.0
 libgtk-4.so.1 libpango-1.0.so.0 libpangocairo-1.0.so.0
 libcairo.so.2 libcairo-gobject.so.2 libgdk_pixbuf-2.0.so.0 libgraphene-1.0.so.0
