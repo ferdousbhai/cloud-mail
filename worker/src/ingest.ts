@@ -4,7 +4,7 @@ import { deleteThread, type Folder, type NewAttachment, type NewMessage, senderS
 import { DEFAULT_SETTINGS, findMailbox, getSettings, type Mailbox, mailboxes, memberIds } from "./mailboxes";
 import { OWNER } from "./users";
 import { notifyWatchers } from "./watchers";
-import { flattenAddresses, messageIdList, normalizeEmail, normalizeMessageId, toArrayBuffer } from "./util";
+import { type Address, flattenAddresses, messageIdList, normalizeEmail, normalizeMessageId, toArrayBuffer } from "./util";
 
 export async function handleEmail(message: ForwardableEmailMessage, env: Env): Promise<void> {
   const envelopeTo = normalizeEmail(message.to);
@@ -141,6 +141,68 @@ export function isVerified(auth: AuthVerdict, fromEmail: string, envelopeFrom: s
   return dkimAligned || spfAligned;
 }
 
+/**
+ * Threads holding an outgoing message this user sent whose Message-ID is referenced by `replyIds`
+ * and whose approved non-own To/Cc recipients share `fromEmail`'s organizational domain (e.g. you
+ * emailed `contact@company.com` and `alice@company.com` replied or sent an OOO auto-reply).
+ * Requiring an approved recipient also keeps shared-mailbox Screeners isolated: another member's
+ * send is stored as `outgoing = 1` in your copy, but did not approve its recipients for you.
+ */
+async function sentReplyThreads(
+  env: Env,
+  userId: string,
+  fromEmail: string,
+  replyIds: string[],
+  boxes: Mailbox[],
+): Promise<Set<string>> {
+  const fromOrg = orgDomain(fromEmail);
+  if (!fromOrg || replyIds.length === 0) return new Set();
+  const unique = [...new Set(replyIds)].slice(-50);
+  const placeholders = unique.map(() => "?").join(",");
+  const rows = (
+    await env.DB.prepare(
+      `SELECT m.thread_id, m.to_json, m.cc_json FROM messages m JOIN threads t ON t.id = m.thread_id
+       WHERE m.user_id = ? AND m.outgoing = 1 AND m.message_id IN (${placeholders})
+         AND t.folder IN ('inbox', 'archive')`,
+    )
+      .bind(userId, ...unique)
+      .all<{ thread_id: string; to_json: string; cc_json: string }>()
+  ).results;
+  if (rows.length === 0) return new Set();
+
+  const byThread = new Map<string, string[]>();
+  const candidates = new Set<string>();
+  for (const row of rows) {
+    const recips = [...(JSON.parse(row.to_json) as Address[]), ...(JSON.parse(row.cc_json) as Address[])];
+    for (const r of recips) {
+      if (findMailbox(boxes, r.email) || orgDomain(r.email) !== fromOrg) continue;
+      candidates.add(r.email);
+      let list = byThread.get(row.thread_id);
+      if (!list) {
+        list = [];
+        byThread.set(row.thread_id, list);
+      }
+      list.push(r.email);
+    }
+  }
+  if (candidates.size === 0) return new Set();
+
+  const approved = new Set(
+    (
+      await env.DB.prepare(
+        "SELECT email FROM senders WHERE user_id = ? AND status = 'approved' AND email IN (SELECT value FROM json_each(?))",
+      )
+        .bind(userId, JSON.stringify([...candidates]))
+        .all<{ email: string }>()
+    ).results.map((r) => r.email),
+  );
+  const threads = new Set<string>();
+  for (const [threadId, emails] of byThread) {
+    if (emails.some((e) => approved.has(e))) threads.add(threadId);
+  }
+  return threads;
+}
+
 /** Stores one incoming message for `userId`, whose mailboxes are `boxes`. */
 async function ingest(
   raw: ArrayBuffer,
@@ -152,6 +214,8 @@ async function ingest(
   env: Env,
 ): Promise<void> {
   const messageId = normalizeMessageId(parsed.messageId);
+  const inReplyTo = normalizeMessageId(parsed.inReplyTo);
+  const refs = messageIdList(parsed.references);
 
   // One message can arrive several times: once per recipient mailbox (often concurrently), or
   // directly and through a list. A unique index keeps one stored copy per user; see absorbDuplicate.
@@ -181,7 +245,17 @@ async function ingest(
   // Mail claiming to be from one of your own addresses that isn't verified is forged: quarantine it
   // (the Screener lists senders to decide on, and you are not one to decide on).
   if (ownAddress && spoofable) status = "blocked";
-  if (!status && screened) {
+
+  // A verified, non-blocked reply referencing an outgoing message you sent, from the same org
+  // domain as an approved recipient of that message (e.g. emailing `contact@co` and getting a
+  // colleague's reply or OOO), joins that thread in Inbox without needing a separate Screener pass.
+  const replyIds = [...refs, ...(inReplyTo ? [inReplyTo] : [])];
+  const sameOrgSentThreads =
+    screened && !ownAddress && status !== "approved" && status !== "blocked" && !spoofable && replyIds.length > 0
+      ? await sentReplyThreads(env, userId, from.email, replyIds, boxes)
+      : new Set<string>();
+
+  if (!status && screened && sameOrgSentThreads.size === 0) {
     await setSenderStatus(env, userId, from.email, from.name || null, "pending");
     status = "pending";
   }
@@ -221,10 +295,12 @@ async function ingest(
   };
   if (earlier && !(await absorbDuplicate(earlier))) return;
 
-  // Only a sender you'd let in anyway may join an existing conversation. Otherwise quoting a known
-  // Message-ID would carry a blocked, unscreened or forged sender past the Screener.
+  // Only a sender you'd let in anyway may join an existing conversation (or a verified same-org
+  // reply to an outgoing message you sent). Otherwise quoting a known Message-ID would carry a
+  // blocked, unscreened or forged sender past the Screener.
   const mayJoinThread = (thread: ThreadRef): boolean => {
     if (status === "blocked" || spoofable) return false;
+    if (sameOrgSentThreads.has(thread.id) && (thread.folder === "inbox" || thread.folder === "archive")) return true;
     const own = thread.sender_email === from.email;
     // A sender still waiting in the Screener only adds to their own Screener thread; joining
     // anything already in the Inbox or Archive would skip the Screener.
@@ -256,8 +332,8 @@ async function ingest(
     userId,
     outgoing: false,
     messageId,
-    inReplyTo: normalizeMessageId(parsed.inReplyTo),
-    refs: messageIdList(parsed.references),
+    inReplyTo,
+    refs,
     from,
     to: flattenAddresses(parsed.to),
     cc: flattenAddresses(parsed.cc),
@@ -284,6 +360,12 @@ async function ingest(
     if (!winner) throw err;
     if (!(await absorbDuplicate(winner))) return;
     stored = await storeMessage(env, message);
+  }
+
+  // If a same-org reply couldn't join its sent thread (e.g. deleted concurrently), it fell back to
+  // a new Screener thread, so make sure the sender has a pending row to surface it.
+  if (!status && screened && !sameOrgSentThreads.has(stored.threadId)) {
+    await setSenderStatus(env, userId, from.email, from.name || null, "pending");
   }
 
   // A decision made while this message was being stored applies to it too: setSenderStatus moved

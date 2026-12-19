@@ -10,6 +10,7 @@ Inspect waiting senders with `cloudmail screener` and decided senders with `clou
 ## Who bypasses the Screener
 
 - Anyone you email (To, Cc, or Bcc) is auto-approved. On a shared mailbox, auto-approval applies only to the member who sent the message.
+- Verified replies (`In-Reply-To`/`References`) to a message you sent, from a non-blocked address on the same organizational domain as an approved To/Cc recipient (e.g., a colleague or out-of-office reply after emailing `contact@`), join that thread in Inbox without auto-approving the address for unrelated mail.
 - Direct mailboxes configured with `:direct` (`screen: false`, e.g., `support@a.com:direct`) deliver unknown senders straight to Inbox.
 - Mail from your own addresses goes to Inbox only when authenticated (below).
 
@@ -24,4 +25,4 @@ Unverified mail:
 - Cannot join an existing thread (by `In-Reply-To`/`References` or 7-day subject fallback) and cannot lift a thread out of the Screener.
 - Claiming one of your own addresses goes straight to Blocked.
 
-Pending senders also cannot slip into existing Inbox/Archive threads; until approved, their mail only appends to their own Screener thread. Domains without working SPF or DKIM intentionally wait in the Screener every time.
+Pending senders otherwise cannot slip into existing Inbox/Archive threads; until approved, their mail only appends to their own Screener thread. Domains without working SPF or DKIM intentionally wait in the Screener every time.

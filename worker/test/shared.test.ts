@@ -237,6 +237,36 @@ test("any member sends from a shared mailbox, and the others keep the answer in 
   expect((await threads(sara, "folder=sent")).map((t) => t.subject)).not.toContain("Private");
 });
 
+test("same-org reply to a shared mailbox send bypasses only the sender's Screener", async () => {
+  const sara = await invite("sara", SARA);
+  await share(SUPPORT, "sara");
+  // SUPPORT is screened by default; owner emails contact@acme.co, Sara has not approved contact@acme.co.
+  const sent = (
+    await api<{ thread_id: string; message: { message_id: string } }>(OWNER_TOKEN, "POST", "/api/send", {
+      from: SUPPORT,
+      to: "contact@acme.co",
+      subject: "Partnership",
+      text: "Hello",
+    })
+  ).body;
+  await deliver(SUPPORT, {
+    From: "Alex <alex@acme.co>",
+    To: SUPPORT,
+    Subject: "Automatic reply: Partnership",
+    "Message-ID": "<ooo@acme.co>",
+    "In-Reply-To": sent.message.message_id,
+    "Authentication-Results": "mx.cloudflare.net; dkim=pass header.d=acme.co; dmarc=none",
+  });
+  // Owner gets Alex's reply in the sent thread in Inbox; Sara's Screener still holds it.
+  expect((await threads(OWNER_TOKEN, "folder=inbox")).find((t) => t.id === sent.thread_id)).toMatchObject({
+    message_count: 2,
+    folder: "inbox",
+  });
+  expect((await threads(OWNER_TOKEN, "folder=screener")).map((t) => t.subject)).toEqual([]);
+  expect((await threads(sara, "folder=screener")).map((t) => t.subject)).toEqual(["Automatic reply: Partnership"]);
+  expect((await threads(sara, "folder=inbox")).map((t) => t.subject)).toEqual([]);
+});
+
 test("a reply that lost its headers joins each member's own thread by its subject", async () => {
   const sara = await invite("sara", SARA);
   await share(SUPPORT, "sara");

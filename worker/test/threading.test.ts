@@ -31,7 +31,7 @@ beforeEach(() => {
 
 /** Delivers a message with no In-Reply-To or References unless given; returns the thread it landed in. */
 async function deliver(from: string, subject: string, headers: Record<string, string> = {}, to = ME): Promise<string> {
-  const id = `<${crypto.randomUUID()}@x>`;
+  const id = headers["Message-ID"] ?? `<${crypto.randomUUID()}@x>`;
   const all = { From: from, To: to, Subject: subject, "Message-ID": id, ...headers };
   const raw = `${Object.entries(all).map(([k, v]) => `${k}: ${v}`).join("\r\n")}\r\n\r\nhello\r\n`;
   const envelope = from.match(/<(.+)>/)?.[1] ?? from;
@@ -123,4 +123,159 @@ test("the Screener still decides: a newcomer joins only their own Screener threa
   await request(env, TOKEN, "POST", "/api/senders/ann%40example.net", { status: "blocked" });
   expect(await deliver("Ann <ann@example.net>", "Re: Quote for the roof")).not.toBe(waiting);
   expect(count(inbox)).toBe(1);
+});
+
+test("verified same-org replies to a sent Message-ID join that thread in Inbox", async () => {
+  const sendRes = await request(env, TOKEN, "POST", "/api/send", {
+    to: ["contact@acme.co"],
+    cc: ["team@partner.co.uk"],
+    subject: "Partnership proposal",
+    text: "Interested?",
+  });
+  const sent = (await sendRes.json()) as { thread_id: string; message: { message_id: string } };
+  const threadRow = (id: string) =>
+    db.query("SELECT folder, unread, message_count FROM threads WHERE id = ?").get(id) as {
+      folder: string;
+      unread: number;
+      message_count: number;
+    };
+  expect(threadRow(sent.thread_id)).toEqual({ folder: "archive", unread: 0, message_count: 1 });
+
+  // Colleague OOO auto-reply from a different address on the same org domain, DKIM-verified.
+  const oooId = "<ooo@acme.co>";
+  const oooThread = await deliver("Alex Chen <alex.chen@acme.co>", "Automatic reply: Partnership proposal", {
+    "Message-ID": oooId,
+    "In-Reply-To": sent.message.message_id,
+    References: sent.message.message_id,
+    "Auto-Submitted": "auto-generated",
+    "Authentication-Results": "mx.cloudflare.net; dkim=pass header.d=acme.co; dmarc=none",
+  });
+  expect(oooThread).toBe(sent.thread_id);
+  expect(threadRow(sent.thread_id)).toEqual({ folder: "inbox", unread: 1, message_count: 2 });
+
+  // Follow-up from a subdomain or another colleague referencing the sent Message-ID joins too, even after archiving.
+  await request(env, TOKEN, "POST", `/api/threads/${sent.thread_id}/move`, { folder: "archive" });
+  expect(
+    await deliver("Morgan <morgan@mail.acme.co>", "Re: Partnership proposal", {
+      "In-Reply-To": oooId,
+      References: `${sent.message.message_id} ${oooId}`,
+      "Authentication-Results": "mx.cloudflare.net; dkim=pass header.d=mail.acme.co; dmarc=none",
+    }),
+  ).toBe(sent.thread_id);
+  expect(threadRow(sent.thread_id)).toEqual({ folder: "inbox", unread: 1, message_count: 3 });
+
+  // Same-org reply matching a Cc recipient works too.
+  expect(
+    await deliver("Sam <sam@partner.co.uk>", "Re: Partnership proposal", {
+      "In-Reply-To": sent.message.message_id,
+      "Authentication-Results": "mx.cloudflare.net; dmarc=pass header.from=partner.co.uk",
+    }),
+  ).toBe(sent.thread_id);
+  expect(count(sent.thread_id)).toBe(4);
+
+  // None of those replying addresses were auto-approved or left pending, so unrelated new mail still hits the Screener.
+  const senderRow = (email: string) => db.query("SELECT status FROM senders WHERE user_id = 'owner' AND email = ?").get(email);
+  expect(senderRow("alex.chen@acme.co")).toBeNull();
+  const unrelated = await deliver("Alex Chen <alex.chen@acme.co>", "Completely new pitch", {
+    "Authentication-Results": "mx.cloudflare.net; dkim=pass header.d=acme.co; dmarc=none",
+  });
+  expect(unrelated).not.toBe(sent.thread_id);
+  expect(threadRow(unrelated).folder).toBe("screener");
+
+  // Even when a sender already has an unrelated pending Screener thread, a verified reply to a sent message still joins Inbox.
+  expect(
+    await deliver("Alex Chen <alex.chen@acme.co>", "Re: Partnership proposal", {
+      "In-Reply-To": sent.message.message_id,
+      "Authentication-Results": "mx.cloudflare.net; dkim=pass header.d=acme.co; dmarc=none",
+    }),
+  ).toBe(sent.thread_id);
+  expect(threadRow(unrelated).folder).toBe("screener");
+});
+
+test("same-org reply bypass stays closed to unverified, blocked, other-org, unreferenced, or incoming-only mail", async () => {
+  const sendRes = await request(env, TOKEN, "POST", "/api/send", {
+    to: ["contact@acme.co", "team@target.github.io"],
+    cc: [ME],
+    subject: "Partnership proposal",
+    text: "Interested?",
+  });
+  const sent = (await sendRes.json()) as { thread_id: string; message: { message_id: string } };
+  const folderOf = (id: string) => (db.query("SELECT folder FROM threads WHERE id = ?").get(id) as { folder: string }).folder;
+
+  // Unverified (DMARC fail or no aligned DKIM/SPF) stays in Screener.
+  const dmarcFail = await deliver("alex@acme.co", "Re: Partnership proposal", {
+    "In-Reply-To": sent.message.message_id,
+    "Authentication-Results": "mx.cloudflare.net; dmarc=fail header.from=acme.co",
+  });
+  expect(dmarcFail).not.toBe(sent.thread_id);
+  expect(folderOf(dmarcFail)).toBe("screener");
+
+  const unaligned = await deliver("alex@acme.co", "Re: Partnership proposal", {
+    "In-Reply-To": sent.message.message_id,
+    "Authentication-Results": "mx.cloudflare.net; dkim=pass header.d=attacker.com; dmarc=none",
+  });
+  expect(unaligned).not.toBe(sent.thread_id);
+  expect(folderOf(unaligned)).toBe("screener");
+
+  // Explicitly blocked same-org sender stays Blocked.
+  await request(env, TOKEN, "POST", "/api/senders/blocked%40acme.co", { status: "blocked" });
+  const blocked = await deliver("blocked@acme.co", "Re: Partnership proposal", {
+    "In-Reply-To": sent.message.message_id,
+    "Authentication-Results": "mx.cloudflare.net; dmarc=pass header.from=acme.co",
+  });
+  expect(blocked).not.toBe(sent.thread_id);
+  expect(folderOf(blocked)).toBe("blocked");
+
+  // Different org domain or separate site on a shared private-suffix host stays in Screener.
+  const otherOrg = await deliver("stranger@other.co", "Re: Partnership proposal", {
+    "In-Reply-To": sent.message.message_id,
+    "Authentication-Results": "mx.cloudflare.net; dmarc=pass header.from=other.co",
+  });
+  expect(otherOrg).not.toBe(sent.thread_id);
+  expect(folderOf(otherOrg)).toBe("screener");
+
+  const otherSite = await deliver("evil@attacker.github.io", "Re: Partnership proposal", {
+    "In-Reply-To": sent.message.message_id,
+    "Authentication-Results": "mx.cloudflare.net; dmarc=pass header.from=attacker.github.io",
+  });
+  expect(otherSite).not.toBe(sent.thread_id);
+  expect(folderOf(otherSite)).toBe("screener");
+
+  // Own mailbox CC'd on the sent message does not let unknown senders on your own domain bypass the Screener.
+  const ownDomainStranger = await deliver("stranger@example.org", "Re: Partnership proposal", {
+    "In-Reply-To": sent.message.message_id,
+    "Authentication-Results": "mx.cloudflare.net; dmarc=pass header.from=example.org",
+  });
+  expect(ownDomainStranger).not.toBe(sent.thread_id);
+  expect(folderOf(ownDomainStranger)).toBe("screener");
+
+  // Same-org reply without In-Reply-To/References (subject-only) stays in Screener.
+  const noHeaders = await deliver("colleague@acme.co", "Re: Partnership proposal", {
+    "Authentication-Results": "mx.cloudflare.net; dmarc=pass header.from=acme.co",
+  });
+  expect(noHeaders).not.toBe(sent.thread_id);
+  expect(folderOf(noHeaders)).toBe("screener");
+
+  // Blocking the original recipient revokes same-org reply bypass on that sent message.
+  await request(env, TOKEN, "POST", "/api/senders/contact%40acme.co", { status: "blocked" });
+  const afterBlock = await deliver("morgan@acme.co", "Re: Partnership proposal", {
+    "In-Reply-To": sent.message.message_id,
+    "Authentication-Results": "mx.cloudflare.net; dmarc=pass header.from=acme.co",
+  });
+  expect(afterBlock).not.toBe(sent.thread_id);
+  expect(folderOf(afterBlock)).toBe("screener");
+
+  // Quoting an incoming message's Message-ID (not one you sent) stays in Screener even for same-org verified mail.
+  await approve("alice@widgets.co");
+  const incomingId = "<in-1@widgets.co>";
+  const incomingThread = await deliver("alice@widgets.co", "Quarterly update", {
+    "Message-ID": incomingId,
+    "Authentication-Results": "mx.cloudflare.net; dmarc=pass header.from=widgets.co",
+  });
+  const colleagueOnIncoming = await deliver("bob@widgets.co", "Re: Quarterly update", {
+    "In-Reply-To": incomingId,
+    "Authentication-Results": "mx.cloudflare.net; dmarc=pass header.from=widgets.co",
+  });
+  expect(colleagueOnIncoming).not.toBe(incomingThread);
+  expect(folderOf(colleagueOnIncoming)).toBe("screener");
 });
