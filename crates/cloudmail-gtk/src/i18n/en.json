@@ -266,6 +266,10 @@
     "one": "{n}+ conversations · {} unread",
     "other": "{n}+ conversations · {} unread"
   },
+  "{n}+ drafts": {
+    "one": "{n}+ drafts",
+    "other": "{n}+ drafts"
+  },
   "{}\n\nIt is kept as a draft and opens when Cloudmail next starts.": "{}\n\nIt is kept as a draft and opens when Cloudmail next starts.",
   "{} at {}": "{} at {}",
   "{} is {}'s now.": "{} is {}'s now.",

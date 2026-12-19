@@ -413,13 +413,55 @@ impl Client {
         self.post("/api/send", req)
     }
 
-    /// Drafts kept in the worker, newest first.
-    pub fn drafts(&self) -> Result<Vec<Draft>> {
+    /// Drafts kept in the worker, newest first, from `cursor` (an earlier page's `next_cursor`) on: `limit` of them, or
+    /// all, asked of the worker a page at a time.
+    pub fn drafts(&self, cursor: Option<&str>, limit: Option<u32>) -> Result<DraftPage> {
         #[derive(serde::Deserialize)]
-        struct Drafts {
-            drafts: Vec<Draft>,
+        struct Page {
+            drafts: Vec<Listed>,
+            next_cursor: Option<String>,
+            next_before: Option<i64>,
         }
-        drafts_answer(self.get::<Drafts>("/api/drafts")).map(|d| d.drafts)
+        /// A worker from before summaries lists each draft whole.
+        #[derive(serde::Deserialize)]
+        struct Listed {
+            #[serde(flatten)]
+            draft: DraftSummary,
+            text: Option<String>,
+            #[serde(default)]
+            attachments: Vec<IgnoredAny>,
+        }
+        let wanted = limit.map_or(usize::MAX, |n| n.max(1) as usize);
+        let mut all = DraftPage {
+            drafts: Vec::new(),
+            next_cursor: cursor.map(str::to_string),
+        };
+        loop {
+            let ask = (wanted - all.drafts.len()).min(WORKER_MAX_PAGE as usize);
+            let mut path = format!("/api/drafts?limit={ask}");
+            if let Some(next) = &all.next_cursor {
+                // A time alone is where a worker from before cursors begins its next page.
+                let name = if next.parse::<i64>().is_ok() {
+                    "before"
+                } else {
+                    "cursor"
+                };
+                let _ = write!(path, "&{name}={}", Self::enc(next));
+            }
+            let page = drafts_answer(self.get::<Page>(&path))?;
+            all.drafts.extend(page.drafts.into_iter().map(|l| match l.text {
+                Some(text) => DraftSummary {
+                    snippet: crate::text::snippet(&text, 200),
+                    attachment_count: l.attachments.len(),
+                    ..l.draft
+                },
+                None => l.draft,
+            }));
+            all.next_cursor = page.next_cursor.or(page.next_before.map(|ms| ms.to_string()));
+            if all.next_cursor.is_none() || all.drafts.len() >= wanted {
+                return Ok(all);
+            }
+        }
     }
 
     pub fn draft(&self, id: &str) -> Result<Draft> {
@@ -440,7 +482,7 @@ impl Client {
     /// Sends a draft as it stands; the worker then removes it.
     pub fn send_draft(&self, id: &str) -> Result<SendResponse> {
         let draft = self.draft(id)?;
-        if draft.recipients().next().is_none() {
+        if draft.to.is_empty() && draft.cc.is_empty() && draft.bcc.is_empty() {
             return Err(Error::new(
                 ErrorKind::BadRequest,
                 format!("draft {id} has no recipient yet"),
@@ -958,6 +1000,15 @@ mod tests {
         (url, paths)
     }
 
+    fn client(url: String) -> Client {
+        Client::new(&Config {
+            api_url: url,
+            api_token: "tok".into(),
+            poll_seconds: 60,
+            local_cache: true,
+        })
+    }
+
     #[test]
     fn boot_uses_single_request_on_current_worker() {
         let (url, paths) = spawn_http_mock(|path| {
@@ -976,12 +1027,7 @@ mod tests {
                 .to_string(),
             )
         });
-        let client = Client::new(&Config {
-            api_url: url,
-            api_token: "tok".into(),
-            poll_seconds: 60,
-            local_cache: true,
-        });
+        let client = client(url);
         let boot = client.boot("inbox", 50, false).unwrap();
         assert_eq!(boot.user.as_ref().map(|u| u.is_admin()), Some(true));
         assert_eq!(boot.counts.inbox_unread, 1);
@@ -1016,12 +1062,7 @@ mod tests {
             _ => (404, r#"{"error":"not found"}"#.into()),
         }
         });
-        let client = Client::new(&Config {
-            api_url: url,
-            api_token: "tok".into(),
-            poll_seconds: 60,
-            local_cache: true,
-        });
+        let client = client(url);
         let boot = client.boot("inbox", 50, true).unwrap();
         assert_eq!(boot.user.as_ref().map(|u| u.name.as_str()), Some("owner"));
         assert_eq!(boot.identities.len(), 1);
@@ -1037,6 +1078,94 @@ mod tests {
         assert!(
             !paths.lock().unwrap().iter().any(|p| p.starts_with("/api/boot")),
             "should cache boot_unsupported after 404"
+        );
+    }
+
+    fn param(path: &str, name: &str) -> Option<String> {
+        let (_, query) = path.split_once('?')?;
+        query
+            .split('&')
+            .find_map(|p| p.strip_prefix(name)?.strip_prefix('='))
+            .map(str::to_string)
+    }
+
+    /// `total` drafts saved in one millisecond, listed as the worker lists them: at most `most` a page.
+    fn drafts_worker(total: usize, most: usize) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        spawn_http_mock(move |path| {
+            // The cursor names the last draft of the page before.
+            let from = param(path, "cursor").map_or(0, |c| {
+                total - c.strip_prefix("1000.d_").unwrap().parse::<usize>().unwrap() + 1
+            });
+            let to = (from + param(path, "limit").unwrap().parse::<usize>().unwrap().min(most)).min(total);
+            let drafts: Vec<_> = (from..to)
+                .map(|i| serde_json::json!({ "id": format!("d_{}", total - i), "to": [{ "name": "", "email": "ann@x.com" }], "snippet": "First words", "attachment_count": 2, "updated_at": 1000 }))
+                .collect();
+            let mut page = serde_json::json!({ "drafts": drafts });
+            if to < total {
+                page["next_cursor"] = format!("1000.d_{}", total - to + 1).into();
+                page["next_before"] = 1000.into();
+            }
+            (200, page.to_string())
+        })
+    }
+
+    #[test]
+    fn drafts_are_paged_through_by_cursor_to_the_limit_or_the_end() {
+        let ids = |page: &DraftPage| -> Vec<String> { page.drafts.iter().map(|d| d.id.clone()).collect() };
+        let expected =
+            |from: usize, to: usize| -> Vec<String> { (to..=from).rev().map(|i| format!("d_{i}")).collect() };
+
+        let (url, paths) = drafts_worker(450, 200);
+        let client = client(url);
+        let all = client.drafts(None, None).unwrap();
+        assert_eq!(ids(&all), expected(450, 1));
+        assert_eq!(all.next_cursor, None);
+        assert_eq!(
+            *paths.lock().unwrap(),
+            [
+                "/api/drafts?limit=200",
+                "/api/drafts?limit=200&cursor=1000.d_251",
+                "/api/drafts?limit=200&cursor=1000.d_51",
+            ]
+        );
+        assert_eq!(
+            (all.drafts[0].snippet.as_str(), all.drafts[0].attachment_count),
+            ("First words", 2)
+        );
+
+        // As many as asked for, across the worker's pages, and the rest from where they end.
+        let first = client.drafts(None, Some(230)).unwrap();
+        assert_eq!(ids(&first), expected(450, 221));
+        let rest = client.drafts(first.next_cursor.as_deref(), Some(5000)).unwrap();
+        assert_eq!(ids(&rest), expected(220, 1));
+        assert_eq!(rest.next_cursor, None);
+        assert_eq!(client.drafts(None, Some(0)).unwrap().drafts.len(), 1);
+    }
+
+    #[test]
+    fn an_older_worker_s_whole_drafts_are_listed_and_paged_by_time() {
+        // v0.14.0: each draft whole, and where the next page begins by time alone.
+        let (url, paths) = spawn_http_mock(|path| {
+            let whole = |id: &str, at: i64| serde_json::json!({ "id": id, "subject": "Plan", "text": "First go.\n> quoted", "attachments": [{ "id": "da_1", "filename": "a.pdf" }], "updated_at": at });
+            let page = match param(path, "before").as_deref() {
+                None => serde_json::json!({ "drafts": [whole("d_2", 2000)], "next_before": 2000 }),
+                Some("2000") => serde_json::json!({ "drafts": [whole("d_1", 1000)] }),
+                _ => return (400, r#"{"error":"before must be a time"}"#.into()),
+            };
+            (200, page.to_string())
+        });
+        let all = client(url).drafts(None, None).unwrap();
+        assert_eq!(
+            *paths.lock().unwrap(),
+            ["/api/drafts?limit=200", "/api/drafts?limit=200&before=2000"]
+        );
+        assert_eq!(
+            all.drafts.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+            ["d_2", "d_1"]
+        );
+        assert_eq!(
+            (all.drafts[0].snippet.as_str(), all.drafts[0].attachment_count),
+            ("First go.", 1)
         );
     }
 }

@@ -83,7 +83,7 @@ Encoding: JSON in/out, Unix ms timestamps, errors `{ "error": "message" }` with 
 | POST | `/api/senders/:email` | `{ "status": "approved"\|"blocked" }` | `{ "ok": true, "moved": n }`; `approved` moves screener+blocked to `inbox` (blocked returns unread); `blocked` moves screener to `blocked` |
 | GET | `/api/senders` | `?status=approved\|pending\|blocked` (default `approved`) | `{ "senders": [{ "email", "name", "status", "decided_at" }] }` |
 | POST | `/api/send` | see below | `{ "ok": true, "thread_id", "message", "warning"? }` (if `warning` is set, mail was sent but not stored: do not retry) |
-| GET | `/api/drafts` | optional `limit`, `before` (`updated_at` ms), `thread_id` | `{ "drafts": [Draft], "next_before"?: <ms> }` newest first (all when `limit` is omitted; `next_before` set on full paginated pages) |
+| GET | `/api/drafts` | optional `limit` (default 50, max 200), `cursor`, `thread_id` | `{ "drafts": [DraftSummary], "next_cursor"? }` newest first; pass `next_cursor` back as `cursor` until a page has none |
 | POST | `/api/drafts` | `send` fields (no `html`; only valid `from` required) or `forward_message_id`/`forward_thread_id` + `time_zone` | `{ "ok": true, "draft", "forwarded"?: { "messages", "attachments" } }`; validates `from`, addresses, `reply_to_message_id` (`404`), size (`413`) |
 | GET | `/api/drafts/:id` | | `{ "draft" }` |
 | PATCH | `/api/drafts/:id` | partial `from`, `to`, `cc`, `bcc`, `subject`, `text`, `keep_attachments` (IDs to keep; omit = all), `attachments` (to add) | `{ "ok": true, "draft" }`; `409` if draft is sending or held after uncertain send |
@@ -145,6 +145,8 @@ Email Routing rules per address are managed via Cloudflare's `cf` CLI (`cloudmai
 }
 ```
 
+- Lists return a `DraftSummary` for each draft, never the whole text or file records: the fields above without `text` and `attachments`, with `snippet` (the first 200 characters on one line, without quoted lines) and `attachment_count`. `to`, `cc` and `bcc` have at most 50 addresses each, and long subjects are cut. Read `GET /api/drafts/:id` before showing or changing a draft.
+- `next_cursor` is opaque. It names the last draft of the page by time and ID, so drafts saved in the same millisecond are each listed once. `next_before` and `before` (`updated_at` ms) still work for clients of v0.14.0 and earlier, but pass over drafts that share the time a page ended on.
 - Missing drafts return `404` with `"draft not found"`, unsupported methods `405` (never plain `"not found"`, which signals a pre-draft worker -> CLI `worker_outdated`).
 - If a draft's replied-to message is deleted, `reply_to_message_id` and `thread_id` become `null` and sending starts a new thread. Stored in D1 (`0008_drafts.sql`) and R2 under `draft/`.
 
@@ -178,7 +180,7 @@ Endpoints below also accept bearer tokens (except `/api/web/session` and `/api/w
 | GET | `/api/drafts/:id/schedule` | | `{ "state": "scheduled"\|"sending"\|"sent"\|"failed"\|"draft", "send_at", "error" }` |
 | DELETE | `/api/drafts/:id/schedule` | | `{ "ok": true }` (undo send); `409` once sending |
 | GET | `/api/web/session` | browser only | `{ "user": { "name" }, "signed_in_with": "cloudflare"\|"google", "email" }` |
-| GET | `/api/web/boot` | `?view=...&label=...` (browser only) | Single round-trip boot: `{ "user", "identities", "counts", "labels", "view", "threads" \| "senders" \| "drafts" }` |
+| GET | `/api/web/boot` | `?view=...&label=...` (browser only) | Single round-trip boot: `{ "user", "identities", "counts", "labels", "view", "threads" \| "senders" \| "drafts" }`; `drafts` is a page as in `GET /api/drafts`, with its `next_cursor` |
 | GET | `/api/web/logins` | admin | `{ "logins": [{ "email", "user", "source": "google" }] }` |
 | PUT | `/api/web/logins/:email` | `{ "user" }` (admin) | `{ "ok": true, "login" }`; `400` for admin |
 | DELETE | `/api/web/logins/:email` | admin | `{ "ok": true }` (`404` if absent) |
@@ -196,10 +198,10 @@ Remote MCP Streamable HTTP endpoint at `POST https://<web host>/mcp` (`worker/sr
 
 | Tools | Behavior |
 |---|---|
-| `list_threads`, `search_mail`, `read_thread` | List by folder (`inbox`, `screener`, `reply_later`, `set_aside`, `sent`, `drafts`, `archive`, `starred`) or `label` with `before`/`limit` (up to 200); full search refinements; read plain text + verification + attachments list + `reply_notes` (no mark-read), bounded to 24 KB per response with `message_id`/`offset` paging (`truncated`, `next`, `next_message_id`) |
+| `list_threads`, `search_mail`, `read_thread` | List by folder (`inbox`, `screener`, `reply_later`, `set_aside`, `sent`, `drafts`, `archive`, `starred`) or `label` with `before`/`limit` (up to 200; `drafts` pages with `cursor`); full search refinements; read plain text + verification + attachments list + `reply_notes` (no mark-read), bounded to 24 KB per response with `message_id`/`offset` paging (`truncated`, `next`, `next_message_id`) |
 | `mark_read`, `move_thread`, `star_thread`, `set_pile`, `label_thread`, `screen_sender` | Thread state, Reply Later / Set Aside piles, labels, approve/block sender |
 | `list_labels`, `create_label`, `list_mailboxes` | Labels with counts, create label, caller mailboxes with `reply_notes` |
-| `list_drafts`, `read_draft`, `create_draft`, `update_draft`, `discard_draft`, `draft_reply`, `draft_forward` | Draft CRUD, threaded reply draft (refused if reply draft already exists), forward draft |
+| `list_drafts`, `read_draft`, `create_draft`, `update_draft`, `discard_draft`, `draft_reply`, `draft_forward` | Draft CRUD (`list_drafts` gives summaries, 25 by default and up to 200, with `limit`/`cursor`; `read_draft` the whole draft), threaded reply draft (refused if reply draft already exists), forward draft |
 | `send_draft`, `send_message` | Sends under caller's rate limit |
 
 ### OAuth 2.1 (`worker/src/oauth.ts`)

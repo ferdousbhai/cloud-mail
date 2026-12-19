@@ -267,6 +267,7 @@ const S = {
   /** @type {Thread[]} */ threads: [],
   /** @type {any[]} */ screener: [],
   /** @type {any[]} */ drafts: [],
+  /** Where the drafts after those in `drafts` begin; null when there are none. @type {string|null} */ draftsCursor: null,
   loading: true,
   hasMore: false,
   /** The thread or sender or draft picked in the list. @type {string|null} */ selected: null,
@@ -729,8 +730,10 @@ const sortKey = (t) => t.sort_at ?? t.last_at;
 /** @param {ViewName} view @param {any[]} items @param {boolean} hasMore */
 function applyViewItems(view, items, hasMore) {
   if (view === "screener") S.screener = items ?? [];
-  else if (view === "drafts") S.drafts = items ?? [];
-  else {
+  else if (view === "drafts") {
+    S.drafts = items ?? [];
+    S.draftsCursor = null;
+  } else {
     S.threads = items ?? [];
     S.hasMore = Boolean(hasMore);
   }
@@ -774,7 +777,13 @@ async function loadList(more = false) {
     if (view === "screener") {
       S.screener = (await api("/api/screener")).senders;
     } else if (view === "drafts") {
-      S.drafts = (await api("/api/drafts")).drafts;
+      // Read again, the list keeps the pages it had, up to the 200 drafts the worker gives at once.
+      const page = more ? `limit=${limit}&cursor=${S.draftsCursor}` : `limit=${Math.max(limit, S.drafts.length)}`;
+      const got = await api(`/api/drafts?${page}`);
+      liveDone = true;
+      if (seq !== S.listSeq) return;
+      S.drafts = more ? [...S.drafts, ...got.drafts] : got.drafts;
+      S.draftsCursor = got.next_cursor ?? null;
     } else {
       let path;
       if (PILES.includes(view)) path = `/api/views/${view}?limit=${limit}${before}`;
@@ -869,12 +878,13 @@ function renderList() {
         "div",
         { class: "row", role: "listitem", onclick: () => openDraft(d.id) },
         h("div", { class: "from" }, d.to.length ? d.to.map(who).join(", ") : "(no recipient)"),
-        h("div", { class: "when" }, d.attachments.length ? icon("clip") : null, when(d.updated_at)),
+        h("div", { class: "when" }, d.attachment_count ? icon("clip") : null, when(d.updated_at)),
         h("div", { class: "subj" }, d.subject || "(no subject)"),
-        h("div", { class: "snip" }, d.text.slice(0, 160)),
+        h("div", { class: "snip" }, d.snippet),
       ),
     );
     if (!rows.length && !S.loading) rows = [empty("No drafts.", "What you write and don't send waits here.")];
+    if (S.draftsCursor) rows.push(h("button", { class: "more", onclick: () => loadList(true) }, "Show more"));
   } else {
     const threads = S.threads;
     if (S.view === "inbox") {
@@ -2692,6 +2702,7 @@ async function start() {
         idbSaveView(loc.view, loc.label, S.screener, false, epoch);
       } else if (loc.view === "drafts") {
         S.drafts = boot.drafts ?? [];
+        S.draftsCursor = boot.next_cursor ?? null;
         idbSaveView(loc.view, loc.label, S.drafts, false, epoch);
       } else {
         S.threads = boot.threads ?? [];

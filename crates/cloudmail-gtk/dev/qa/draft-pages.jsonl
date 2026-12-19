@@ -1,0 +1,47 @@
+# Drafts by the page. The stand-in worker writes 120 more drafts, all saved in one millisecond, after a search for
+# "worker drafts"; beside the one it has, that is two whole pages of the list and some of a third.
+{"do":"key","keys":"slash"}
+{"do":"type","text":"worker drafts"}
+{"do":"key","keys":"Return"}
+{"do":"wait","role":"label","name":"No matches.","visible":true}
+{"do":"key","keys":"Escape"}
+
+# The first page, and that there are more.
+{"do":"key","keys":"5"}
+{"do":"wait","role":"label","name":"50+ drafts","visible":true}
+{"do":"wait","role":"list-item","name":"Postcard 120","visible":true}
+
+# Each time the list is at its end the next page is under it, to the oldest draft of all: none twice, none passed over.
+{"do":"key","keys":"j"}
+{"do":"wait","role":"list-item","name":"Postcard 120","selected":true}
+{"do":"key","keys":"End"}
+{"do":"wait","role":"label","name":"100+ drafts","visible":true}
+{"do":"wait","role":"list-item","name":"Postcard 71","selected":true}
+{"do":"key","keys":"End"}
+{"do":"wait","role":"label","name":"121 drafts","visible":true}
+{"do":"key","keys":"End"}
+{"do":"wait","role":"list-item","name":"Lake photos, at last","selected":true}
+{"do":"shot","path":"draft-pages.png"}
+
+# Enter opens it whole, with its file: a row has only its first words.
+{"do":"key","keys":"Return"}
+{"do":"wait","role":"window","name":"Draft","visible":true}
+{"do":"wait","role":"text-box","name":"To","text":"Mika Lindqvist <mika@example.com>"}
+{"do":"wait","role":"button","name":"Remove lake-01.jpg","visible":true}
+
+# Changed and saved, the list is read again and keeps its pages, with that draft still the one chosen on the last.
+{"do":"focus","role":"text-box","name":"Subject"}
+{"do":"key","keys":"End"}
+{"do":"type","text":"!"}
+{"do":"key","keys":"Escape"}
+{"do":"wait","dialog":"Discard this draft and its attachments?"}
+{"do":"click","role":"button","name":"Save draft"}
+{"do":"wait","role":"window","name":"Draft","visible":false}
+{"do":"wait","role":"list-item","name":"Lake photos, at last!","selected":true}
+{"do":"wait","role":"label","name":"121 drafts","visible":true}
+
+# R starts the list over from its first page.
+{"do":"key","keys":"R"}
+{"do":"wait","role":"label","name":"50+ drafts","visible":true}
+{"do":"wait","role":"list-item","name":"Postcard 120","visible":true}
+{"do":"quit"}

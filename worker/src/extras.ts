@@ -4,7 +4,7 @@
  * attachment shown rather than downloaded. The admin's list of who may sign in to the web client is here too.
  * Every query is scoped by the caller's user_id.
  */
-import { buildDraftViews, listDraftsStmts, sendTaken } from "./drafts";
+import { type DraftListRow, draftPage, listDraftsStmt, sendTaken } from "./drafts";
 import {
   loadMessages,
   MAX_PAGE_LIMIT,
@@ -144,7 +144,7 @@ export async function webBoot(env: Env, u: Caller, url: URL, ctx?: ExecutionCont
   } else if (view === "screener") {
     stmts.push(screenerStmt(env, u.id));
   } else if (view === "drafts") {
-    stmts.push(...listDraftsStmts(env, u.id));
+    stmts.push(listDraftsStmt(env, u.id, { limit }));
   } else if (view === "sent") {
     stmts.push(
       env.DB.prepare(
@@ -196,7 +196,7 @@ export async function webBoot(env: Env, u: Caller, url: URL, ctx?: ExecutionCont
   } else if (view === "screener") {
     out.senders = (res[3].results as Record<string, unknown>[]).map((r) => ({ ...r, name: r.name ?? "" }));
   } else if (view === "drafts") {
-    out.drafts = buildDraftViews(res[3].results as never[], res[4].results as never[]);
+    Object.assign(out, draftPage(res[3].results as DraftListRow[], limit));
   } else if (res[3]) {
     const rows = res[3].results as ThreadRow[];
     const mapped = view === "sent" ? rows.map((t) => ({ ...threadSummary(t), last_at: t.last_sent_at as number })) : rows.map(threadSummary);

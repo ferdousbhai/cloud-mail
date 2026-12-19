@@ -2016,11 +2016,11 @@ fn markdown_is_a_table_for_a_list_and_a_document_for_a_thread() {
 
 // ---------- drafts ----------
 
-/// The default worker, keeping drafts as a current worker does.
+/// The default worker, keeping drafts as a current worker does, and listing at most three a page.
 fn drafts_worker() -> impl Fn(&Req) -> (u16, Vec<u8>, &'static str) + Send + Sync + 'static {
     let kept: Arc<Mutex<(usize, Vec<Value>)>> = Default::default();
     move |req: &Req| {
-        let p = req.path.as_str();
+        let (p, query) = req.path.split_once('?').unwrap_or((&req.path, ""));
         if p != "/api/drafts" && !p.starts_with("/api/drafts/") {
             return default_handler(req);
         }
@@ -2051,7 +2051,33 @@ fn drafts_worker() -> impl Fn(&Req) -> (u16, Vec<u8>, &'static str) + Send + Syn
         let mut kept = kept.lock().unwrap();
         let (n, drafts) = &mut *kept;
         match (req.method.as_str(), p) {
-            ("GET", "/api/drafts") => ok(json!({ "drafts": drafts })),
+            ("GET", "/api/drafts") => {
+                let param = |name: &str| query.split('&').find_map(|q| q.strip_prefix(name)?.strip_prefix('='));
+                let cursor = |d: &Value| format!("{}.{}", d["updated_at"], d["id"].as_str().unwrap());
+                let from = param("cursor").map_or(0, |c| drafts.iter().position(|d| cursor(d) == c).unwrap() + 1);
+                let limit = param("limit").unwrap().parse::<usize>().unwrap().min(3);
+                let to = (from + limit).min(drafts.len());
+                let listed: Vec<Value> = drafts[from..to]
+                    .iter()
+                    .map(|d| {
+                        let mut row = d.clone();
+                        let o = row.as_object_mut().unwrap();
+                        o.insert("snippet".into(), o["text"].clone());
+                        o.insert(
+                            "attachment_count".into(),
+                            json!(o["attachments"].as_array().unwrap().len()),
+                        );
+                        o.remove("text");
+                        o.remove("attachments");
+                        row
+                    })
+                    .collect();
+                let mut page = json!({ "drafts": listed });
+                if to < drafts.len() {
+                    page["next_cursor"] = json!(cursor(&drafts[to - 1]));
+                }
+                ok(page)
+            }
             ("POST", "/api/drafts") => {
                 *n += 1;
                 let b = &req.body;
@@ -2221,6 +2247,8 @@ fn a_draft_is_written_shown_changed_and_sent_only_when_asked() {
     assert_eq!(v["summary"], "1 draft");
     assert_eq!(v["data"][0]["snippet"], "First go.");
     assert!(v["data"][0].get("text").is_none(), "a listing carries no whole text");
+    assert_eq!(v["data"][0]["attachment_count"], 1);
+    assert!(v["meta"].get("next_cursor").is_none(), "{v}");
     assert_eq!(
         said(&sources),
         [
@@ -2349,6 +2377,62 @@ fn a_draft_is_written_shown_changed_and_sent_only_when_asked() {
     assert_eq!(json_out(&run(&["draft", "list"]))["summary"], "0 drafts");
     let _ = std::fs::remove_dir_all(&files);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn drafts_are_listed_whole_a_page_at_a_time_or_as_many_as_asked_for() {
+    let m = mock(drafts_worker());
+    for i in 1..=7 {
+        let o = cloudmail(
+            &m,
+            &["draft", "create", "--subject", &format!("Plan {i}"), "-m", "x"],
+            None,
+        );
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    }
+    let list = |args: &[&str]| json_out(&cloudmail(&m, &[&["draft", "list"], args].concat(), None));
+    let asked = || {
+        requests(&m)
+            .iter()
+            .filter(|r| r.path.starts_with("/api/drafts?"))
+            .count()
+    };
+
+    // All of them, across three pages of the worker's.
+    let v = list(&[]);
+    assert_eq!(ids(&v), ["d_7", "d_6", "d_5", "d_4", "d_3", "d_2", "d_1"]);
+    assert_eq!(v["summary"], "7 drafts");
+    assert!(v["meta"].get("next_cursor").is_none(), "{v}");
+    assert_eq!(asked(), 3);
+    let o = cloudmail(&m, &["draft", "list", "--count"], None);
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "7\n");
+
+    // As many as asked for, and the command that goes on from there.
+    let v = list(&["--limit", "4"]);
+    assert_eq!(ids(&v), ["d_7", "d_6", "d_5", "d_4"]);
+    let next = v["meta"]["next_cursor"].as_str().unwrap();
+    assert_eq!(next, "1790000000004.d_4");
+    let more = v["breadcrumbs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["action"] == "more")
+        .unwrap();
+    assert_eq!(
+        more["command"],
+        format!("cloudmail draft list --cursor {next} --limit 4")
+    );
+    let v = list(&["--cursor", next, "--limit", "4"]);
+    assert_eq!(ids(&v), ["d_3", "d_2", "d_1"]);
+    assert!(v["meta"].get("next_cursor").is_none(), "{v}");
+    assert!(
+        !v["breadcrumbs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["action"] == "more"),
+        "{v}"
+    );
 }
 
 #[test]

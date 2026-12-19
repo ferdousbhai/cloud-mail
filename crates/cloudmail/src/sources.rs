@@ -87,12 +87,12 @@ fn private_append(path: &Path) -> std::io::Result<std::fs::File> {
 }
 
 /// Say the drafts a command showed: each as a thread would be, from "Draft to <whom>".
-pub fn say_drafts(how: How, drafts: &[cloudmail_api::Draft]) {
+pub fn say_drafts(how: How, drafts: &[cloudmail_api::DraftSummary]) {
     let rows: Vec<ThreadSummary> = drafts.iter().map(draft_row).collect();
     say(how, &rows);
 }
 
-fn draft_row(d: &cloudmail_api::Draft) -> ThreadSummary {
+fn draft_row(d: &cloudmail_api::DraftSummary) -> ThreadSummary {
     let to = d.to_line();
     ThreadSummary {
         from: Some(cloudmail_api::Address {
@@ -103,7 +103,7 @@ fn draft_row(d: &cloudmail_api::Draft) -> ThreadSummary {
             }),
             email: String::new(),
         }),
-        ..d.summary()
+        ..d.row()
     }
 }
 

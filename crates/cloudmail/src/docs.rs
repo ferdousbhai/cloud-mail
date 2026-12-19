@@ -183,6 +183,7 @@ pub const EXAMPLES: &[(&str, &[&str])] = &[
             "cloudmail draft list",
             "cloudmail draft list --json",
             "cloudmail draft list --ids-only",
+            "cloudmail draft list --limit 20",
         ],
     ),
     (
@@ -928,11 +929,14 @@ Write without sending. Asked to write, draft or prepare a message, save a draft;
 
     cloudmail draft create --to bob@x.com --subject "Hi" -m "Hello" --json     # data: the draft, with its id
     cloudmail draft create --reply-to <thread-id> -m "Thursday works." --json  # a reply: addressed, quoted, threaded
-    cloudmail draft list --json            # data: [{id, from, to, cc, bcc, subject, snippet, attachments, updated_at}]
+    cloudmail draft list --json            # data: [{id, from, to, cc, bcc, subject, snippet, thread_id, attachment_count, updated_at}]
     cloudmail draft show <draft-id> --json # data: {id, from, to, cc, bcc, subject, text, thread_id, attachments, updated_at}
     cloudmail draft edit <draft-id> --subject "Hi again" -m "New text"         # only what is named changes
     cloudmail draft send <draft-id>        # sends it as it stands; only when asked to send
     cloudmail draft delete <draft-id> --yes
+
+`draft list` gives every draft by its first words; `draft show` gives one whole, with its files. `--limit N` stops after
+N, and `--cursor` with that answer's `meta.next_cursor` goes on from there.
 
 A draft is kept in your worker, and the desktop app lists it under Drafts, where it opens in the composer to
 change, send or discard. A thread whose `has_draft` is true has a reply waiting there (the draft's `thread_id` is

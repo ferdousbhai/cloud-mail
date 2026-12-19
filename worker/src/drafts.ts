@@ -13,19 +13,28 @@ import {
 } from "./api";
 import { forwardContent, type Forwarded, timeZone } from "./forward";
 import type { Caller } from "./users";
-import { type Address, byteLength, error, json, newId, parseAddressList, textToHtml } from "./util";
+import { type Address, byteLength, error, json, makeSnippet, newId, parseAddressList, textToHtml } from "./util";
 
-interface DraftRow {
+interface DraftHead {
   id: string;
   from_address: string;
   to_json: string;
   cc_json: string;
   bcc_json: string;
   subject: string;
-  text_body: string;
   reply_to_message_id: string | null;
   thread_id: string | null;
   updated_at: number;
+}
+
+interface DraftRow extends DraftHead {
+  text_body: string;
+}
+
+/** A draft as a list reads it: the start of its text, and how many files it has. */
+export interface DraftListRow extends DraftHead {
+  text_start: string;
+  attachment_count: number;
 }
 
 interface FileRow {
@@ -52,10 +61,23 @@ interface DraftBody {
   time_zone?: unknown;
 }
 
-const SELECT = `SELECT d.id, d.from_address, d.to_json, d.cc_json, d.bcc_json, d.subject, d.text_body, d.reply_to_message_id, d.updated_at,
-  (SELECT m.thread_id FROM messages m WHERE m.id = d.reply_to_message_id AND m.user_id = d.user_id) AS thread_id FROM drafts d`;
+const THREAD_ID = "(SELECT m.thread_id FROM messages m WHERE m.id = d.reply_to_message_id AND m.user_id = d.user_id) AS thread_id";
 
-function view(d: DraftRow, files: FileRow[]) {
+const SELECT = `SELECT d.id, d.from_address, d.to_json, d.cc_json, d.bcc_json, d.subject, d.text_body, d.reply_to_message_id, d.updated_at, ${THREAD_ID}
+  FROM drafts d`;
+
+/** The first 50 addresses of a column. */
+const addresses = (column: string) =>
+  `(SELECT json_group_array(json_object('name', substr(json_extract(value, '$.name'), 1, 200), 'email', substr(json_extract(value, '$.email'), 1, 320)))
+    FROM json_each(d.${column}) WHERE key < 50) AS ${column}`;
+
+/** Every column of a list is cut in D1, so that a page of drafts is small however large each of them is. */
+const SELECT_LISTED = `SELECT d.id, substr(d.from_address, 1, 500) AS from_address, ${addresses("to_json")}, ${addresses("cc_json")}, ${addresses("bcc_json")},
+  substr(d.subject, 1, 500) AS subject, substr(d.text_body, 1, 4000) AS text_start, d.reply_to_message_id, d.updated_at, ${THREAD_ID},
+  (SELECT COUNT(*) FROM draft_attachments a WHERE a.draft_id = d.id) AS attachment_count
+  FROM drafts d`;
+
+function head(d: DraftHead) {
   return {
     id: d.id,
     from: d.from_address,
@@ -63,58 +85,52 @@ function view(d: DraftRow, files: FileRow[]) {
     cc: JSON.parse(d.cc_json) as Address[],
     bcc: JSON.parse(d.bcc_json) as Address[],
     subject: d.subject,
-    text: d.text_body,
     // A reply whose answered message has since been deleted answers nothing any more: it is sent as a new message.
     reply_to_message_id: d.thread_id ? d.reply_to_message_id : null,
     thread_id: d.thread_id,
-    attachments: files.map((f) => ({ id: f.id, filename: f.filename, mime_type: f.mime_type, size: f.size, inline: false })),
     updated_at: d.updated_at,
   };
 }
 
-export function buildDraftViews(rows: DraftRow[], files: FileRow[]) {
-  const byDraft = new Map<string, FileRow[]>();
-  for (const f of files) {
-    let list = byDraft.get(f.draft_id);
-    if (!list) {
-      list = [];
-      byDraft.set(f.draft_id, list);
-    }
-    list.push(f);
-  }
-  return rows.map((d) => view(d, byDraft.get(d.id) ?? []));
+function view(d: DraftRow, files: FileRow[]) {
+  return {
+    ...head(d),
+    text: d.text_body,
+    attachments: files.map((f) => ({ id: f.id, filename: f.filename, mime_type: f.mime_type, size: f.size, inline: false })),
+  };
 }
 
 export interface DraftListOptions {
+  limit: number;
+  /** Only drafts after this one in the list, which its time and ID place: many may be saved in one millisecond. */
+  after?: { updatedAt: number; id: string };
   before?: number;
-  limit?: number;
   threadId?: string;
 }
 
-export function listDraftsStmts(env: Env, userId: string, opts: DraftListOptions = {}): [D1PreparedStatement, D1PreparedStatement] {
+/** A page of the user's drafts, newest first, and one row more when there is another page (`draftPage`). */
+export function listDraftsStmt(env: Env, userId: string, opts: DraftListOptions): D1PreparedStatement {
   const where = ["d.user_id = ?"];
   const binds: unknown[] = [userId];
   if (opts.threadId) {
     where.push("d.reply_to_message_id IN (SELECT id FROM messages WHERE thread_id = ? AND user_id = ?)");
     binds.push(opts.threadId, userId);
   }
+  if (opts.after) {
+    where.push("(d.updated_at, d.id) < (?, ?)");
+    binds.push(opts.after.updatedAt, opts.after.id);
+  }
   if (opts.before !== undefined) {
     where.push("d.updated_at < ?");
     binds.push(opts.before);
   }
-  const limitSql = opts.limit !== undefined ? " LIMIT ?" : "";
-  const allBinds = opts.limit !== undefined ? [...binds, opts.limit] : binds;
-  const filter = where.join(" AND ");
-  const filtered = opts.threadId !== undefined || opts.before !== undefined || opts.limit !== undefined;
-  const attachmentsStmt = filtered
-    ? env.DB.prepare(
-        `SELECT a.* FROM draft_attachments a WHERE a.draft_id IN (SELECT d.id FROM drafts d WHERE ${filter} ORDER BY d.updated_at DESC, d.rowid DESC${limitSql}) ORDER BY a.rowid`,
-      ).bind(...allBinds)
-    : env.DB.prepare("SELECT a.* FROM draft_attachments a JOIN drafts d ON d.id = a.draft_id WHERE d.user_id = ? ORDER BY a.rowid").bind(userId);
-  return [
-    env.DB.prepare(`${SELECT} WHERE ${filter} ORDER BY d.updated_at DESC, d.rowid DESC${limitSql}`).bind(...allBinds),
-    attachmentsStmt,
-  ];
+  return env.DB.prepare(`${SELECT_LISTED} WHERE ${where.join(" AND ")} ORDER BY d.updated_at DESC, d.id DESC LIMIT ?`).bind(...binds, opts.limit + 1);
+}
+
+export function draftPage(rows: DraftListRow[], limit: number) {
+  const drafts = rows.slice(0, limit).map((d) => ({ ...head(d), snippet: makeSnippet(d.text_start), attachment_count: d.attachment_count }));
+  const last = rows.length > limit ? drafts[limit - 1] : undefined;
+  return { drafts, next_cursor: last && `${last.updated_at}.${last.id}` };
 }
 
 async function find(env: Env, userId: string, id: string): Promise<{ row: DraftRow; files: FileRow[] } | null> {
@@ -297,24 +313,23 @@ export async function drafts(env: Env, u: Caller, req: Request, path: string, ur
   if (path === "/api/drafts") {
     if (method === "GET") {
       const params = (url ?? new URL(req.url)).searchParams;
-      const opts: DraftListOptions = {};
-      const threadId = params.get("thread_id")?.trim();
-      if (threadId) opts.threadId = threadId;
-      const rawBefore = params.get("before");
-      if (rawBefore !== null && rawBefore !== "") {
-        const before = Number(rawBefore);
-        if (!Number.isFinite(before)) return error("before must be a time in Unix milliseconds");
-        opts.before = before;
+      const limit = Math.max(1, Math.min(Math.trunc(Number(params.get("limit"))) || 50, MAX_PAGE_LIMIT));
+      const opts: DraftListOptions = { limit, threadId: params.get("thread_id")?.trim() };
+      const cursor = params.get("cursor");
+      if (cursor) {
+        const at = cursor.match(/^(\d{1,15})\.([\w-]+)$/);
+        if (!at) return error("cursor must be the next_cursor of the page before");
+        opts.after = { updatedAt: Number(at[1]), id: at[2] };
       }
-      const rawLimit = params.get("limit");
-      if (rawLimit !== null && rawLimit !== "") {
-        opts.limit = Math.max(1, Math.min(Math.trunc(Number(rawLimit)) || 50, MAX_PAGE_LIMIT));
+      const before = params.get("before");
+      if (before) {
+        opts.before = Number(before);
+        if (!Number.isFinite(opts.before)) return error("before must be a time in Unix milliseconds");
       }
-      const [rows, files] = await env.DB.batch(listDraftsStmts(env, u.id, opts));
-      const list = buildDraftViews(rows.results as DraftRow[], files.results as FileRow[]);
-      const last = list[list.length - 1];
-      const next_before = opts.limit !== undefined && list.length >= opts.limit && last ? last.updated_at : undefined;
-      return json(next_before !== undefined ? { drafts: list, next_before } : { drafts: list });
+      const rows = await listDraftsStmt(env, u.id, opts).all<DraftListRow>();
+      const page = draftPage(rows.results, limit);
+      // For a client from before `next_cursor`: a time alone, which passes over drafts saved in the same millisecond.
+      return json({ ...page, next_before: page.next_cursor && page.drafts[limit - 1].updated_at });
     }
     if (method !== "POST") return notAllowed();
     const big = oversized(req);

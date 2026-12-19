@@ -16,7 +16,7 @@ import { handleApi, MAX_PAGE_LIMIT } from "./api";
 import { forwardDate } from "./forward";
 import { isAccessToken, oauthCaller, unauthorized } from "./oauth";
 import { authenticate, type Caller } from "./users";
-import { type Address, byteLength, htmlToText, makeSnippet } from "./util";
+import { type Address, byteLength, htmlToText } from "./util";
 
 /** The versions of MCP this server speaks, newest first. */
 const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"];
@@ -297,18 +297,26 @@ interface Message {
   attachments: { id: string; filename: string; mime_type: string; size: number; inline: boolean }[];
 }
 
-interface Draft {
+interface DraftHead {
   id: string;
   from: string;
   to: Address[];
   cc: Address[];
   bcc: Address[];
   subject: string;
-  text: string;
   reply_to_message_id: string | null;
   thread_id: string | null;
-  attachments: { id: string; filename: string; size: number }[];
   updated_at: number;
+}
+
+interface Draft extends DraftHead {
+  text: string;
+  attachments: { id: string; filename: string; size: number }[];
+}
+
+interface ListedDraft extends DraftHead {
+  snippet: string;
+  attachment_count: number;
 }
 
 const person = (a: Address) => (a.name ? `${a.name} <${a.email}>` : a.email);
@@ -594,16 +602,22 @@ function readThreadPage(
   return next ? { ...base, ...pagingMeta(next, nextMessageId) } : base;
 }
 
-function draftSummary(d: Draft) {
+function draftSummary(d: ListedDraft) {
   return {
     id: d.id,
     to: people(d.to),
     subject: d.subject,
-    snippet: makeSnippet(d.text).slice(0, 140),
+    snippet: d.snippet.slice(0, 140),
     thread_id: d.thread_id ?? undefined,
     updated: iso(d.updated_at),
-    attachments: d.attachments.length || undefined,
+    attachments: d.attachment_count || undefined,
   };
+}
+
+async function listDrafts(c: Context, a: Args) {
+  const page = (a.cursor != null ? `&cursor=${enc(a.cursor)}` : "") + (a.before != null ? `&before=${a.before}` : "");
+  const r = await api<{ drafts: ListedDraft[]; next_cursor?: string }>(c, "GET", `/api/drafts?limit=${a.limit ?? 25}${page}`);
+  return { drafts: r.drafts.map(draftSummary), next_cursor: r.next_cursor };
 }
 
 function draftView(d: Draft) {
@@ -649,6 +663,7 @@ const ADDRESSES = (what: string): Prop => ({ type: "array", items: { type: "stri
 const FROM: Prop = { type: "string", description: "One of the person's own addresses (list_mailboxes); their first when left out." };
 const LIMIT: Prop = { type: "integer", minimum: 1, maximum: MAX_PAGE_LIMIT, default: 25, description: "How many threads, at most." };
 const BEFORE: Prop = { type: "integer", description: "To page on: the next_before of the page before." };
+const CURSOR: Prop = { type: "string", description: "To page on in drafts: the next_cursor of the page before." };
 
 const VIEWS = ["inbox", "reply_later", "set_aside"];
 const FOLDERS = ["inbox", "screener", "reply_later", "set_aside", "sent", "drafts", "archive", "starred"] as const;
@@ -686,9 +701,11 @@ export const TOOLS: Tool[] = [
       label: { type: "string", description: "A label's name or ID, instead of a folder (list_labels)." },
       limit: LIMIT,
       before: BEFORE,
+      cursor: CURSOR,
     }),
     annotations: READ,
     async run(c, a) {
+      if (a.cursor != null && a.folder !== "drafts") throw new ToolError("cursor is for the drafts folder: page on with before");
       const limit: number = a.limit ?? 25;
       const page = a.before != null ? `&before=${a.before}` : "";
       if (a.label != null) {
@@ -698,10 +715,7 @@ export const TOOLS: Tool[] = [
         return listed({ label: label.name }, r.threads, limit, (t) => t.last_at);
       }
       const folder: string = a.folder ?? "inbox";
-      if (folder === "drafts") {
-        const r = await api<{ drafts: Draft[]; next_before?: number }>(c, "GET", `/api/drafts?limit=${limit}${page}`);
-        return { folder, drafts: r.drafts.map(draftSummary), next_before: r.next_before };
-      }
+      if (folder === "drafts") return { folder, ...(await listDrafts(c, a)) };
       if (VIEWS.includes(folder)) {
         const r = await api<{ threads: Summary[] }>(c, "GET", `/api/views/${folder}?limit=${limit}${page}`);
         return listed({ folder }, r.threads, limit, (t) => t.sort_at);
@@ -892,13 +906,11 @@ export const TOOLS: Tool[] = [
   {
     name: "list_drafts",
     title: "List drafts",
-    description: "The person's drafts, newest first: messages written and not sent. A reply's draft names its thread_id.",
-    inputSchema: schema({}),
+    description:
+      "The person's drafts, newest first, a page at a time: messages written and not sent. Gives each one's first words; read it whole with read_draft. A reply's draft names its thread_id.",
+    inputSchema: schema({ limit: { ...LIMIT, description: "How many drafts, at most." }, cursor: CURSOR }),
     annotations: READ,
-    async run(c) {
-      const r = await api<{ drafts: Draft[] }>(c, "GET", "/api/drafts");
-      return { drafts: r.drafts.map(draftSummary) };
-    },
+    run: listDrafts,
   },
   {
     name: "read_draft",
@@ -968,7 +980,7 @@ export const TOOLS: Tool[] = [
       const tid = idOf(a.thread_id, "thread");
       const t = await api<{ thread: Summary; messages: Message[]; reply_notes: string }>(c, "GET", `/api/threads/${tid}`);
       if (t.thread.has_draft) {
-        const waiting = (await api<{ drafts: Draft[] }>(c, "GET", `/api/drafts?thread_id=${enc(tid)}`)).drafts.map((d) => d.id);
+        const waiting = (await api<{ drafts: ListedDraft[] }>(c, "GET", `/api/drafts?thread_id=${enc(tid)}`)).drafts.map((d) => d.id);
         if (waiting.length) throw new ToolError(`this thread has a reply in Drafts already (${waiting.join(", ")}): change it with update_draft, or discard it first`);
       }
       const target = [...t.messages].reverse().find((m) => !m.outgoing) ?? t.messages[t.messages.length - 1];

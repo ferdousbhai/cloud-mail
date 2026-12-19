@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { beforeEach, expect, test } from "bun:test";
 import { THREAD_BASE_COLUMNS, withHasDraft } from "../src/api";
+import { listDraftsStmt } from "../src/drafts";
 import { handleEmail } from "../src/ingest";
 import { addMailbox, d1, migrate, r2, request, watchers } from "./support";
 
@@ -68,6 +69,14 @@ test("0018_indexes.sql creates user_id-leading composite and partial indexes use
   expect(plan("SELECT email FROM senders WHERE user_id = ? AND status = ? ORDER BY decided_at DESC", "owner", "approved")).toContain(
     "senders_status_decided",
   );
+
+  // A page of drafts, the first or a later one, is read in the index's order: only drafts saved in one millisecond are sorted.
+  for (const after of [undefined, { updatedAt: 1000, id: "d_1" }]) {
+    const { sql, args } = listDraftsStmt(env, "owner", { limit: 50, after }) as unknown as { sql: string; args: unknown[] };
+    const page = plan(sql, ...args);
+    expect(page).toContain(after ? "drafts_user (user_id=? AND updated_at<?)" : "drafts_user (user_id=?)");
+    expect(page).not.toContain("B-TREE FOR ORDER BY");
+  }
 
   // Hoisting has_draft outside LIMIT evaluates the correlated subquery only on the bounded page.
   const hoisted = plan(

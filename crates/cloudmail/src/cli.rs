@@ -576,7 +576,14 @@ pub enum DraftCommand {
     /// Save a new message, or a reply (--reply-to), as a draft; nothing is sent
     Create(DraftCreateArgs),
     /// List drafts, newest first
-    List,
+    List {
+        /// Maximum number of drafts (default: all of them)
+        #[arg(long, short = 'n')]
+        limit: Option<u32>,
+        /// Only the drafts after an earlier page (its meta.next_cursor)
+        #[arg(long)]
+        cursor: Option<String>,
+    },
     /// Show a draft whole: who it is to, its text and its files
     Show {
         /// Draft ID (d_…)

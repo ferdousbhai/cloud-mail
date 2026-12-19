@@ -11,8 +11,8 @@ forwards as the worker does, and carries its files.
 
 A search for "worker down" takes it down: it answers the search, and from then on fails every read with 503, as a
 worker that cannot be reached would, until a search for "worker up". A search for "worker old" makes it a worker from
-before drafts, which knows no `/api/drafts`, until a search for "worker new". A script has no other way to tell it
-anything.
+before drafts, which knows no `/api/drafts`, until a search for "worker new". A search for "worker drafts" writes 120
+more drafts, all saved at once. A script has no other way to tell it anything.
 """
 
 import base64
@@ -133,6 +133,23 @@ DRAFTS = [
     }
 ]
 made = 1
+
+
+def list_drafts(query):
+    """A page of the drafts as the worker lists them: the newest first, each by its first words and how many files."""
+    ordered = sorted(DRAFTS, key=lambda d: (d["updated_at"], d["id"]), reverse=True)
+    if "cursor" in query:
+        at, _, draft_id = query["cursor"][0].partition(".")
+        ordered = [d for d in ordered if (d["updated_at"], d["id"]) < (int(at), draft_id)]
+    limit = min(int(query.get("limit", ["50"])[0]), 200)
+    page = {"drafts": [
+        {k: v for k, v in d.items() if k not in ("text", "attachments")}
+        | {"snippet": " ".join(d["text"].split())[:200], "attachment_count": len(d["attachments"])}
+        for d in ordered[:limit]
+    ]}
+    if len(ordered) > limit:
+        page["next_cursor"] = f"{ordered[limit - 1]['updated_at']}.{ordered[limit - 1]['id']}"
+    return page
 
 
 def people(given):
@@ -395,6 +412,10 @@ def answer(path, query):
     if path == "/api/threads" and words == ["worker", "push"]:
         push_armed = True
         return {"threads": []}
+    if path == "/api/threads" and words == ["worker", "drafts"]:
+        DRAFTS.extend({**DRAFTS[0], "id": f"dm{n:03}", "subject": f"Postcard {n}", "text": f"Wish you were here, {n}.", "attachments": [],
+                       "updated_at": NOW - HOUR} for n in range(1, 121))
+        return {"threads": []}
     if down:
         return DOWN
     if path == "/api/boot":
@@ -456,7 +477,7 @@ def answer(path, query):
     if old and path.startswith("/api/drafts"):
         return None
     if path == "/api/drafts":
-        return {"drafts": DRAFTS}
+        return list_drafts(query)
     if path.startswith("/api/drafts/"):
         found = [d for d in DRAFTS if d["id"] == path.rsplit("/", 1)[1]]
         return {"draft": found[0]} if found else MISSING

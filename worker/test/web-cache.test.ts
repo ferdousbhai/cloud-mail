@@ -687,7 +687,7 @@ function bootAppTab(opts: { idb: FakeIndexedDB; fetch: (url: string, init?: any)
   };
   sandbox.window = sandbox;
   const ctx = vm.createContext(sandbox);
-  vm.runInContext(`${APP_JS}\n;globalThis.__test = { S, els, go, openThread, act, signOut, signedOut, threadCache, threadPanes };`, ctx);
+  vm.runInContext(`${APP_JS}\n;globalThis.__test = { S, els, go, openThread, act, signOut, signedOut, threadCache, threadPanes, loadList, C: () => C };`, ctx);
   return { api: sandbox.__test, assigned };
 }
 
@@ -955,4 +955,61 @@ test("sw.js caches sanitized /api/messages/:id/body with exact CSP, separates im
   expect(expired.status).toBe(401);
   expect(idb.stores.get("bodies")!.rows.size).toBe(0);
   expect(idb.stores.get("meta")!.rows.size).toBe(0);
+});
+
+test("the web client lists drafts a page at a time from their summaries, and opens one by fetching it whole", async () => {
+  // 130 drafts saved in one millisecond, listed as the worker lists them: newest first, then by ID.
+  const ids = Array.from({ length: 130 }, (_, i) => `d_${String(129 - i).padStart(3, "0")}`);
+  const row = (id: string) => ({ id, from: "", to: [{ name: "Ann", email: "ann@example.com" }], cc: [], bcc: [], subject: `Subject ${id}`, snippet: `Start of ${id}`, attachment_count: id === "d_129" ? 2 : 0, reply_to_message_id: null, thread_id: null, updated_at: 1000 });
+  const page = (url: string) => {
+    const q = new URL(url, "https://mail.example.com").searchParams;
+    const from = q.get("cursor") ? ids.indexOf((q.get("cursor") as string).split(".")[1]) + 1 : 0;
+    const to = from + Math.min(Number(q.get("limit") ?? 50), 200);
+    return { drafts: ids.slice(from, to).map(row), ...(to < ids.length ? { next_cursor: `1000.${ids[to - 1]}` } : {}) };
+  };
+  const fetches: string[] = [];
+  const idb = new FakeIndexedDB();
+  const tab = bootAppTab({
+    idb,
+    location: "https://mail.example.com/drafts",
+    fetch: async (url, init = {}) => {
+      fetches.push(`${init.method ?? "GET"} ${url}`);
+      const respond = (data: unknown) => ({ ok: true, status: 200, statusText: "OK", type: "basic", json: async () => data });
+      if (url.startsWith("/api/web/boot")) return respond({ user: { name: "owner" }, identities: [], counts: { drafts: ids.length }, labels: [], view: "drafts", ...page("/api/drafts") });
+      if (url.startsWith("/api/drafts?")) return respond(page(url));
+      if (url.startsWith("/api/drafts/")) {
+        const { snippet, attachment_count, ...head } = row(url.slice("/api/drafts/".length));
+        return respond({ draft: { ...head, text: `${snippet}, and all the rest of it.`, attachments: [] } });
+      }
+      return respond({ counts: {}, labels: [] });
+    },
+  });
+  await flush();
+  const listed = () => tab.api.els.rows.querySelectorAll(".row").map((r: FakeElement) => r.querySelector(".subj")?.textContent.replace("Subject ", ""));
+  const more = () => tab.api.els.rows.querySelector(".more");
+  expect(listed()).toEqual(ids.slice(0, 50));
+  const top = tab.api.els.rows.querySelector(".row");
+  expect(top.querySelector(".snip").textContent).toBe("Start of d_129");
+  expect(top.querySelector(".when").querySelector("svg")).toBeTruthy();
+  // The list kept in the browser for the next start holds no draft's text.
+  expect(JSON.stringify([...(idb.stores.get("views")?.rows.values() ?? [])])).not.toContain("all the rest");
+
+  for (const shown of [100, 130]) {
+    more().listeners.click[0]({});
+    await flush();
+    expect(listed()).toEqual(ids.slice(0, shown));
+  }
+  expect(more()).toBeNull();
+
+  // A draft is fetched whole when it is opened, from the last page too.
+  fetches.length = 0;
+  tab.api.els.rows.querySelectorAll(".row")[129].listeners.click[0]({});
+  await flush();
+  expect(fetches).toEqual(["GET /api/drafts/d_000"]);
+  expect(tab.api.C().text).toBe("Start of d_000, and all the rest of it.");
+
+  // Read again, as after one is closed, the list keeps the pages that were on show.
+  await tab.api.loadList();
+  expect(listed()).toEqual(ids);
+  expect(more()).toBeNull();
 });

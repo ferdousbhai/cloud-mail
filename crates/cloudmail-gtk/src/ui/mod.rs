@@ -21,7 +21,8 @@ use webkit6::prelude::*;
 
 use crate::api::push::{PushEvent, PushStop, spawn_watcher};
 use crate::api::{
-    Boot, Client, Draft as Saved, Identities, Label, PendingSender, SearchQuery, ThreadDetail, ThreadSummary,
+    Boot, Client, Draft as Saved, DraftSummary, Identities, Label, PendingSender, SearchQuery, ThreadDetail,
+    ThreadSummary,
 };
 use crate::cache::LocalCache;
 use crate::config::{self, Config, FastConfig};
@@ -73,9 +74,36 @@ enum Trouble {
     Addresses,
 }
 
-/// What the worker gives a view: its threads, the senders waiting (the Screener), and, of a worker from before
-/// drafts asked for them, how to update it.
-type Loaded = (Vec<ThreadSummary>, Vec<PendingSender>, Option<String>);
+/// What the worker gives a view.
+#[derive(Default)]
+struct Loaded {
+    threads: Vec<ThreadSummary>,
+    /// The senders waiting, for the Screener.
+    senders: Vec<PendingSender>,
+    /// Where the next page of Drafts begins.
+    drafts_cursor: Option<String>,
+    /// How to update a worker from before drafts, asked for them.
+    outdated: Option<String>,
+}
+
+impl From<Vec<ThreadSummary>> for Loaded {
+    fn from(threads: Vec<ThreadSummary>) -> Self {
+        Self {
+            threads,
+            ..Default::default()
+        }
+    }
+}
+
+/// A page of drafts as rows of the list, and where the next one begins.
+fn drafts_page(client: &Client, cursor: Option<&str>, limit: u32) -> Result<Loaded, crate::api::Error> {
+    let page = client.drafts(cursor, Some(limit))?;
+    Ok(Loaded {
+        threads: page.drafts.iter().map(DraftSummary::row).collect(),
+        drafts_cursor: page.next_cursor,
+        ..Default::default()
+    })
+}
 
 impl Trouble {
     /// The whole sentence for this having failed with `error`, in the language of the moment.
@@ -295,6 +323,8 @@ pub struct Ui {
     nav_views: Vec<View>,
     /// The date of the oldest thread the worker has given the list on show, which the next page is asked from.
     oldest: Cell<Option<i64>>,
+    /// Where the next page of Drafts begins, which is not said by a date: drafts may share one.
+    drafts_cursor: RefCell<Option<String>>,
     /// What the window could not do in the background, and the line under the subtitle that says so.
     troubles: RefCell<BTreeMap<Trouble, String>>,
     trouble: gtk::Label,
@@ -937,6 +967,7 @@ impl Ui {
             identities: RefCell::new(None),
             nav_views,
             oldest: Cell::new(None),
+            drafts_cursor: Default::default(),
             troubles: RefCell::new(BTreeMap::new()),
             trouble,
             deleting: RefCell::new(Vec::new()),
@@ -2180,15 +2211,22 @@ impl Ui {
         let generation = self.list_gen.get() + 1;
         self.list_gen.set(generation);
         self.exhausted.set(false);
+        self.drafts_cursor.take();
         self.loading_more.set(false);
         self.list_loading.set(!soft);
         let query = self.query.borrow().clone();
         let refined = self.refined(None);
         let cache_key = self.view_cache_key(view);
+        // Read again, Drafts keeps the pages on show, and with them the row chosen on one.
+        let drafts = if soft {
+            PAGE.max(self.threads.borrow().len() as u32)
+        } else {
+            PAGE
+        };
         util::run_api(
             move || -> Result<Loaded, crate::api::Error> {
                 if let Some(refined) = refined {
-                    return Ok((client.search_threads(&refined)?, Vec::new(), None));
+                    return client.search_threads(&refined).map(Loaded::from);
                 }
                 match view {
                     View::Screener => {
@@ -2199,19 +2237,23 @@ impl Ui {
                         } else {
                             Vec::new()
                         };
-                        Ok((threads, senders, None))
+                        Ok(Loaded {
+                            threads,
+                            senders,
+                            ..Default::default()
+                        })
                     }
-                    View::Search => Ok((client.threads("inbox", Some(&query), None, PAGE)?, Vec::new(), None)),
-                    View::Drafts => match client.drafts() {
-                        Ok(drafts) => Ok((drafts.iter().map(Saved::summary).collect(), Vec::new(), None)),
+                    View::Search => client.threads("inbox", Some(&query), None, PAGE).map(Loaded::from),
+                    View::Drafts => match drafts_page(&client, None, drafts) {
                         // A worker from before drafts keeps none: the list is empty, under a line that says how
                         // to update it.
-                        Err(e) if e.kind == cloudmail_api::ErrorKind::WorkerOutdated => {
-                            Ok((Vec::new(), Vec::new(), Some(e.to_string())))
-                        }
-                        Err(e) => Err(e),
+                        Err(e) if e.kind == cloudmail_api::ErrorKind::WorkerOutdated => Ok(Loaded {
+                            outdated: Some(e.to_string()),
+                            ..Default::default()
+                        }),
+                        loaded => loaded,
                     },
-                    _ => Ok((client.threads(view.folder(), None, None, PAGE)?, Vec::new(), None)),
+                    _ => client.threads(view.folder(), None, None, PAGE).map(Loaded::from),
                 }
             },
             clone!(
@@ -2222,7 +2264,12 @@ impl Ui {
                         return;
                     }
                     match result {
-                        Ok((mut threads, senders, outdated)) => {
+                        Ok(Loaded {
+                            mut threads,
+                            senders,
+                            drafts_cursor,
+                            outdated,
+                        }) => {
                             ui.list_loading.set(false);
                             ui.oldest.set(threads.last().map(|t| t.last_at));
                             if view == View::Screener {
@@ -2238,8 +2285,7 @@ impl Ui {
                                 ui.set_trouble(Trouble::List, outdated);
                                 ui.rebuild_screener_rows(senders_changed);
                             } else {
-                                // Drafts come whole, not a page at a time.
-                                ui.exhausted.set(view == View::Drafts || threads.len() < PAGE as usize);
+                                ui.set_next_page(view, threads.len(), drafts_cursor);
                                 // A refresh while a delete waits out its undo still has the conversation; it stays
                                 // out of the list.
                                 let deleting = ui.deleting.borrow();
@@ -2305,13 +2351,26 @@ impl Ui {
         );
     }
 
+    /// Whether the list on show goes on after the page just loaded: Drafts says where, another list by a full page.
+    fn set_next_page(&self, view: View, loaded: usize, drafts_cursor: Option<String>) {
+        self.exhausted.set(match view {
+            View::Drafts => drafts_cursor.is_none(),
+            _ => loaded < PAGE as usize,
+        });
+        *self.drafts_cursor.borrow_mut() = drafts_cursor;
+    }
+
     fn load_more(self: &Rc<Self>) {
         let view = self.view.get();
-        if matches!(view, View::Screener | View::Drafts) || self.exhausted.get() || self.loading_more.get() {
+        if view == View::Screener || self.exhausted.get() || self.loading_more.get() {
             return;
         }
         let Some(client) = self.client() else { return };
         let Some(before) = self.oldest.get() else { return };
+        let cursor = self.drafts_cursor.borrow().clone();
+        if view == View::Drafts && cursor.is_none() {
+            return;
+        }
         self.loading_more.set(true);
         let generation = self.list_gen.get();
         let query = self.query.borrow().clone();
@@ -2319,23 +2378,30 @@ impl Ui {
         let cache_key = self.view_cache_key(view);
         util::run(
             move || {
+                if view == View::Drafts {
+                    return drafts_page(&client, cursor.as_deref(), PAGE);
+                }
                 if let Some(refined) = refined {
-                    return client.search_threads(&refined);
+                    return client.search_threads(&refined).map(Loaded::from);
                 }
                 let q = (view == View::Search).then_some(query.as_str());
-                client.threads(view.folder(), q, Some(before), PAGE)
+                client.threads(view.folder(), q, Some(before), PAGE).map(Loaded::from)
             },
             clone!(
                 #[weak(rename_to = ui)]
                 self,
-                move |result: Result<Vec<ThreadSummary>, String>| {
+                move |result: Result<Loaded, String>| {
                     ui.loading_more.set(false);
                     if ui.list_gen.get() != generation {
                         return;
                     }
                     match result {
-                        Ok(more) => {
-                            ui.exhausted.set(more.len() < PAGE as usize);
+                        Ok(Loaded {
+                            threads: more,
+                            drafts_cursor,
+                            ..
+                        }) => {
+                            ui.set_next_page(view, more.len(), drafts_cursor);
                             if let Some(last) = more.last() {
                                 ui.oldest.set(Some(last.last_at));
                             }
@@ -2967,7 +3033,6 @@ impl Ui {
         );
     }
 
-    /// A draft was saved, sent or deleted: Drafts is read again if it is on show.
     /// A draft was saved, sent or deleted: Drafts lists it, and another list marks the conversations it answers.
     pub fn drafts_changed(self: &Rc<Self>) {
         if self.view.get() != View::Screener {
@@ -4416,6 +4481,7 @@ fn subtitle_text(view: View, senders: usize, query: &str, count: usize, unread: 
         View::Screener => omui::trn!("{n} new senders · y lets them in, n blocks", senders),
         View::Search => omui::trn!("“{}” · {n} results", count, query),
         _ if count == 0 => String::new(),
+        View::Drafts if more => omui::trn!("{n}+ drafts", count),
         View::Drafts => omui::trn!("{n} drafts", count),
         _ => match (more, unread) {
             (false, 0) => omui::trn!("{n} conversations", count),
@@ -4494,6 +4560,8 @@ mod tests {
             subtitle_text(View::Inbox, 0, "", 1200, 3, true),
             "1,200+ conversations · 3 unread"
         );
+        assert_eq!(subtitle_text(View::Drafts, 0, "", 1, 0, false), "1 draft");
+        assert_eq!(subtitle_text(View::Drafts, 0, "", 50, 0, true), "50+ drafts");
         assert_eq!(
             subtitle_text(View::Screener, 1, "", 0, 0, false),
             "1 new sender · y lets them in, n blocks"

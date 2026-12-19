@@ -1,10 +1,8 @@
 //! Drafts: a message written and kept, which nothing sends until `draft send` (or the app's Send) is asked for.
 //! A draft is kept in the worker.
 
-use serde_json::json;
-
 use cloudmail_api::text::{Clock, format_addresses, human_size, long_time};
-use cloudmail_api::{Draft, DraftEdit, ErrorKind, SendRequest};
+use cloudmail_api::{Draft, DraftEdit, DraftPage, DraftSummary, ErrorKind, SendRequest};
 
 use crate::Ctx;
 use crate::cli::*;
@@ -21,7 +19,7 @@ const LIST_HINT: &str = "list drafts with `cloudmail draft list`";
 pub fn draft(ctx: &Ctx, cmd: DraftCommand) -> CliResult {
     match cmd {
         DraftCommand::Create(a) => create(ctx, &a),
-        DraftCommand::List => list(ctx),
+        DraftCommand::List { limit, cursor } => list(ctx, limit, cursor.as_deref()),
         DraftCommand::Show { id } => show(ctx, &id),
         DraftCommand::Edit(a) => edit(ctx, &a),
         DraftCommand::Send { id } => send(ctx, &id),
@@ -109,11 +107,11 @@ fn create(ctx: &Ctx, a: &DraftCreateArgs) -> CliResult {
         .crumbs(draft_crumbs(&saved.id)))
 }
 
-fn list(ctx: &Ctx) -> CliResult {
-    let drafts = ctx.client()?.drafts()?;
+fn list(ctx: &Ctx, limit: Option<u32>, cursor: Option<&str>) -> CliResult {
+    let DraftPage { drafts, next_cursor } = ctx.client()?.drafts(cursor, limit)?;
     sources::say_drafts(How::Listed, &drafts);
     let summary = plural(drafts.len(), "draft");
-    let crumbs = vec![
+    let mut crumbs = vec![
         crumb("show", "cloudmail draft show <draft-id>", "Read a draft whole"),
         crumb(
             "edit",
@@ -127,25 +125,22 @@ fn list(ctx: &Ctx) -> CliResult {
             "Write a new draft",
         ),
     ];
+    if let (Some(next), Some(limit)) = (&next_cursor, limit) {
+        let next = output::shell_arg(next);
+        crumbs.push(crumb(
+            "more",
+            &format!("cloudmail draft list --cursor {next} --limit {limit}"),
+            "Next page",
+        ));
+    }
     let mut resp = match ctx.mode {
-        Mode::Json | Mode::Quiet => {
-            // A listing gives each draft's first words; `draft show` reads one whole.
-            let data: Vec<serde_json::Value> = drafts
-                .iter()
-                .map(|d| {
-                    let mut v = serde_json::to_value(d).unwrap_or_default();
-                    if let Some(o) = v.as_object_mut() {
-                        o.remove("text");
-                        o.insert("snippet".into(), json!(cloudmail_api::text::snippet(&d.text, 200)));
-                    }
-                    v
-                })
-                .collect();
-            Response::new(&data, summary)
-        }
+        Mode::Json | Mode::Quiet => Response::new(&drafts, summary),
         _ => Response::from_value(serde_json::Value::Null, summary),
     }
     .crumbs(crumbs);
+    if let Some(next) = next_cursor {
+        resp = resp.meta("next_cursor", next);
+    }
     match ctx.mode {
         Mode::Human => {
             let clock = Clock::now();
@@ -161,7 +156,7 @@ fn list(ctx: &Ctx) -> CliResult {
                         to_line.as_str()
                     };
                     let mut subject = clean_line(&d.subject);
-                    if !d.attachments.is_empty() {
+                    if d.attachment_count > 0 {
                         subject.push_str(" 📎");
                     }
                     format!(
@@ -198,7 +193,7 @@ fn list(ctx: &Ctx) -> CliResult {
 
 fn show(ctx: &Ctx, id: &str) -> CliResult {
     let d = ctx.client()?.draft(id).map_err(missing("draft", id, LIST_HINT))?;
-    sources::say_drafts(How::Read, std::slice::from_ref(&d));
+    sources::say_drafts(How::Read, &[DraftSummary::from(&d)]);
     let summary = clean_line(&format!(
         "Draft \"{}\" {}{}, not sent",
         d.subject,

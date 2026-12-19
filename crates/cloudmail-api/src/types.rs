@@ -443,8 +443,45 @@ pub struct Draft {
     pub updated_at: i64,
 }
 
-impl Draft {
-    pub fn recipients(&self) -> impl Iterator<Item = &Address> {
+/// A draft as a list gives it: its first words and how many files it has. `Client::draft` gives it whole.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+#[serde(default)]
+pub struct DraftSummary {
+    pub id: String,
+    pub from: String,
+    /// The worker gives at most the first 50 of each list.
+    pub to: Vec<Address>,
+    pub cc: Vec<Address>,
+    pub bcc: Vec<Address>,
+    pub subject: String,
+    pub snippet: String,
+    pub thread_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_to_message_id: Option<String>,
+    pub attachment_count: usize,
+    pub updated_at: i64,
+}
+
+impl From<&Draft> for DraftSummary {
+    fn from(d: &Draft) -> Self {
+        Self {
+            id: d.id.clone(),
+            from: d.from.clone(),
+            to: d.to.clone(),
+            cc: d.cc.clone(),
+            bcc: d.bcc.clone(),
+            subject: d.subject.clone(),
+            snippet: crate::text::snippet(&d.text, 200),
+            thread_id: d.thread_id.clone(),
+            reply_to_message_id: d.reply_to_message_id.clone(),
+            attachment_count: d.attachments.len(),
+            updated_at: d.updated_at,
+        }
+    }
+}
+
+impl DraftSummary {
+    fn recipients(&self) -> impl Iterator<Item = &Address> {
         self.to.iter().chain(&self.cc).chain(&self.bcc)
     }
 
@@ -459,21 +496,28 @@ impl Draft {
     }
 
     /// The draft as a row among threads (folder `drafts`): `from` is whom it is to.
-    pub fn summary(&self) -> ThreadSummary {
+    pub fn row(&self) -> ThreadSummary {
         ThreadSummary {
             id: self.id.clone(),
             subject: self.subject.clone(),
             folder: "drafts".into(),
-            snippet: crate::text::snippet(&self.text, 200),
+            snippet: self.snippet.clone(),
             from: self.recipients().next().cloned(),
             to_address: Some(crate::text::bare_email(&self.from)).filter(|f| !f.is_empty()),
             message_count: 1,
             unread: false,
-            has_attachments: !self.attachments.is_empty(),
+            has_attachments: self.attachment_count > 0,
             last_at: self.updated_at,
             ..Default::default()
         }
     }
+}
+
+/// Some of the drafts, and where those after them begin, when there are more.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DraftPage {
+    pub drafts: Vec<DraftSummary>,
+    pub next_cursor: Option<String>,
 }
 
 /// A change to a draft: only the fields that are set change.
@@ -613,8 +657,9 @@ mod tests {
             ],
             ..Default::default()
         };
-        assert_eq!(draft.to_line(), "Ann +2");
-        let row = draft.summary();
+        let listed = DraftSummary::from(&draft);
+        assert_eq!(listed.to_line(), "Ann +2");
+        let row = listed.row();
         assert_eq!((row.folder.as_str(), row.snippet.as_str()), ("drafts", "First go."));
         assert_eq!(row.to_address.as_deref(), Some("me@example.org"));
         assert!(row.has_attachments && row.is_from("ann@x.com"));

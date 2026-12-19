@@ -501,17 +501,27 @@ test("MCP bounds read_thread responses and pages long messages, drafts, reply ch
   expect(dup.isError).toBe(true);
   expect(dup.text).toContain(reply.data.draft.id);
 
-  // Page through folder="drafts" using next_before.
-  const pageDrafts1 = (await tool(env, OWNER_TOKEN, "list_threads", { folder: "drafts", limit: 2 })).data;
-  expect(pageDrafts1.drafts.map((d: { id: string }) => d.id)).toEqual(["d_more_205", "d_more_204"]);
-  expect(pageDrafts1.next_before).toBe(1000 + 204 * 10);
-  const pageDrafts2 = (await tool(env, OWNER_TOKEN, "list_threads", { folder: "drafts", limit: 2, before: pageDrafts1.next_before })).data;
-  expect(pageDrafts2.drafts.map((d: { id: string }) => d.id)).toEqual(["d_more_203", "d_more_202"]);
-  expect(pageDrafts2.next_before).toBe(1000 + 202 * 10);
-  // Last page has no next_before.
-  const tail = (await tool(env, OWNER_TOKEN, "list_threads", { folder: "drafts", limit: 5, before: 700 })).data;
-  expect(tail.drafts.map((d: { id: string }) => d.id)).toEqual([made.data.draft.id, reply.data.draft.id]);
-  expect(tail.next_before).toBeUndefined();
+  // Both tools that list drafts page through them with next_cursor, and a draft's text is never in a list.
+  const order = [...Array.from({ length: 205 }, (_, i) => `d_more_${205 - i}`), made.data.draft.id, reply.data.draft.id];
+  for (const [name, args] of [["list_drafts", {}], ["list_threads", { folder: "drafts" }]] as const) {
+    const ids: string[] = [];
+    const sizes: number[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await tool(env, OWNER_TOKEN, name, { ...args, limit: 100, ...(cursor ? { cursor } : {}) });
+      expect(page.text).not.toContain("TAIL-MARKER");
+      expect(page.data.next_before).toBeUndefined();
+      ids.push(...page.data.drafts.map((d: { id: string }) => d.id));
+      sizes.push(page.data.drafts.length);
+      cursor = page.data.next_cursor;
+    } while (cursor);
+    expect(sizes).toEqual([100, 100, 7]);
+    expect(ids).toEqual(order);
+    expect((await tool(env, OWNER_TOKEN, name, args)).data.drafts).toHaveLength(25);
+  }
+  expect((await tool(env, OWNER_TOKEN, "list_drafts", { limit: 201 })).text).toBe("limit must be from 1 to 200");
+  expect((await tool(env, OWNER_TOKEN, "list_drafts", { cursor: "nope" })).text).toBe("cursor must be the next_cursor of the page before");
+  expect((await tool(env, OWNER_TOKEN, "list_threads", { cursor: "1000.d_more_1" })).text).toBe("cursor is for the drafts folder: page on with before");
 });
 
 /** Reconstructs every message in a thread by following read_thread's `next` cursor, asserting the byte budget on every page. */
